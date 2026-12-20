@@ -14,7 +14,8 @@ X-Header: {{secret_header_value}}
 
 ### (TESTED) - WORKING AS INTENDED
 # 2. User Authentication / Login (Public Access)
-# Authenticates user credentials. Returns JWT payload and sets HTTP-Only Cookies (access_token & refresh_token).
+# Authenticates user credentials. Returns user identity, assigned `roles`, profile state,
+# and JWT payload while setting HTTP-Only Cookies (`access_token` & `refresh_token`).
 # Try with seeded Super Admin credentials: username="superadmin1", plain_password="Admin@123456"
 # @name login
 POST {{host}}/api/public/auth/login

@@ -1,8 +1,9 @@
 import uuid
 import pytest
 from httpx import AsyncClient
+from sqlalchemy import select
 from core.settings import settings
-from modules.system.authentication.auth_model import User, UserStatus
+from modules.system.authentication.auth_model import Role, User, UserRole, UserStatus
 from modules.system.authentication.auth_service import AuthenticationService
 
 pwd_context = AuthenticationService.pwd_context
@@ -59,7 +60,7 @@ async def test_user_authentication_and_token_refresh_integration(async_client: A
     email = f"active_{unique_id}@example.com"
     plain_password = "Password123!"
 
-    # 1. Create active user directly in PostgreSQL
+    # 1. Create active user directly in PostgreSQL and attach a role
     active_user = User(
         username=username,
         email=email,
@@ -68,6 +69,17 @@ async def test_user_authentication_and_token_refresh_integration(async_client: A
         banned_until_time=None,
     )
     mock_postgres_session.add(active_user)
+    await mock_postgres_session.flush()
+
+    role_res = await mock_postgres_session.execute(
+        select(Role).where(Role.name == "STAFF_USER")
+    )
+    staff_role = role_res.scalars().first()
+    if staff_role is None:
+        staff_role = Role(name="STAFF_USER", description="Test staff role")
+        mock_postgres_session.add(staff_role)
+        await mock_postgres_session.flush()
+    mock_postgres_session.add(UserRole(user_id=active_user.id, role_id=staff_role.id))
     await mock_postgres_session.flush()
 
     headers = {settings.SECRET_HEADER_NAME: settings.SECRET_HEADER_VALUE}
@@ -86,6 +98,7 @@ async def test_user_authentication_and_token_refresh_integration(async_client: A
     auth_data = auth_res.json()
     assert auth_data["username"] == username
     assert auth_data["status"] == "ACTIVE"
+    assert auth_data["roles"] == ["STAFF_USER"]
 
     cookies = auth_res.cookies
     assert "access_token" in cookies

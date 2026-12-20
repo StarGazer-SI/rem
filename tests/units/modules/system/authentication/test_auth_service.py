@@ -221,6 +221,9 @@ async def test_authenticate_user_expired_ban_recovers_account():
     user.status = UserStatus.SUSPENDED
     user.password_hash = AuthenticationService.pwd_context.hash("Password123!")
     user.banned_until_time = datetime.now(timezone.utc) - timedelta(minutes=1)
+    staff_role = MagicMock()
+    staff_role.name = "STAFF_USER"
+    user.roles = [staff_role]
     mock_auth_repo.get_user_by_username.return_value = user
     mock_auth_repo.db = AsyncMock()
 
@@ -243,6 +246,7 @@ async def test_authenticate_user_expired_ban_recovers_account():
     response = await service.authenticate_user(cred)
 
     assert response is not None
+    assert response.roles == ["STAFF_USER"]
     assert user.banned_until_time is None
     assert user.status == UserStatus.ACTIVE
 

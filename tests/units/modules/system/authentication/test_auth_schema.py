@@ -1,6 +1,10 @@
 import pytest
 from pydantic import ValidationError
-from modules.system.authentication.auth_schema import UserRegistrationRequest, UserRegistrationResponse
+from modules.system.authentication.auth_schema import (
+    UserAuthenticationResponse,
+    UserRegistrationRequest,
+    UserRegistrationResponse,
+)
 from utils.schema_response import SchemaResponseDetails
 
 
@@ -89,3 +93,21 @@ def test_user_registration_response_serialization():
     assert data["status"] == "PENDING"
     assert "responseDetails" in data
     assert data["responseDetails"]["status"] is True
+
+
+def test_user_authentication_response_roles_serialization():
+    """Test UserAuthenticationResponse serializes assigned roles and defaults to empty list."""
+    default_res = UserAuthenticationResponse(username="john_doe", status="ACTIVE")
+    assert default_res.model_dump(by_alias=True)["roles"] == []
+
+    res = UserAuthenticationResponse(
+        session_id="123e4567-e89b-12d3-a456-426614174000",
+        user_id="123e4567-e89b-12d3-a456-426614174001",
+        username="admin_user",
+        status="ACTIVE",
+        roles=["ADMIN", "STAFF_USER"],
+        is_profile_completed=True,
+    )
+    data = res.model_dump(by_alias=True)
+    assert data["roles"] == ["ADMIN", "STAFF_USER"]
+    assert data["isProfileCompleted"] is True

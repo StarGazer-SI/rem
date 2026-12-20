@@ -38,6 +38,7 @@ class UserAuthenticationResponse(BaseSchema):
     username: str | None = None
     email: str | None = None
     status: str | None = None
+    roles: list[str] = Field(default_factory=list)
     is_profile_completed: bool = False
     # auth tokens on success
     auth_token_payload: AuthenticationTokenPayload | None = None 

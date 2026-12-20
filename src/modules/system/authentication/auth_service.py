@@ -354,6 +354,13 @@ class AuthenticationService:
                 is_profile_completed=is_profile_completed
             )
 
+            raw_roles = getattr(user, "roles", None) or []
+            user_roles: list[str] = [
+                str(r.name.value if hasattr(r.name, "value") else r.name)
+                for r in raw_roles
+                if getattr(r, "name", None)
+            ]
+
             logger.info("Returning all data...")
             return UserAuthenticationResponse(
                 session_id=str(new_session.id),
@@ -362,6 +369,7 @@ class AuthenticationService:
                 username=username,
                 email=user.email,
                 status=str(user.status.value) if hasattr(user.status, "value") else str(user.status),
+                roles=user_roles,
                 is_profile_completed=is_profile_completed,
                 auth_token_payload=AuthenticationTokenPayload(
                     # raw tokens
