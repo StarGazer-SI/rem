@@ -145,10 +145,11 @@ class TestExpandChunkContextService:
         self, mock_qdrant_client: MagicMock
     ) -> None:
         anchor_id = uuid4()
+        doc_id = uuid4()
         user_id = uuid4()
         mock_qdrant_client.retrieve = AsyncMock(return_value=[])
 
-        scope = ToolRequestScope(user_id=user_id)
+        scope = ToolRequestScope(user_id=user_id, document_ids=[doc_id])
         service = DocumentRetrievalService(
             repo=DocumentRetrievalRepository(qdrant=mock_qdrant_client),
             retrieval_guardrail=RetrievalGuardrail(),
@@ -157,6 +158,20 @@ class TestExpandChunkContextService:
         res = await service.expand_chunk_context(chunk_id=anchor_id)
         assert res.count == 0
         assert res.chunks == []
+
+    async def test_blocks_expand_when_no_documents_pinned(
+        self, mock_qdrant_client: MagicMock
+    ) -> None:
+        """Unpinned conversations cannot expand arbitrary chunk IDs from other chats."""
+        mock_qdrant_client.retrieve = AsyncMock()
+        service = DocumentRetrievalService(
+            repo=DocumentRetrievalRepository(qdrant=mock_qdrant_client),
+            retrieval_guardrail=RetrievalGuardrail(),
+            scope=ToolRequestScope(user_id=uuid4(), document_ids=None),
+        )
+        with pytest.raises(GuardrailError, match="No documents are pinned"):
+            await service.expand_chunk_context(chunk_id=uuid4())
+        mock_qdrant_client.retrieve.assert_not_awaited()
 
     async def test_blocks_expand_without_user_id_or_collection(
         self, mock_qdrant_client: MagicMock
@@ -190,7 +205,7 @@ class TestExpandChunkContextService:
         service = DocumentRetrievalService(
             repo=DocumentRetrievalRepository(qdrant=mock_qdrant_client),
             retrieval_guardrail=RetrievalGuardrail(),
-            scope=ToolRequestScope(user_id=user_a),
+            scope=ToolRequestScope(user_id=user_a, document_ids=[doc_id]),
         )
         res = await service.expand_chunk_context(chunk_id=anchor_id)
         assert res.count == 0

@@ -134,14 +134,21 @@ class IngestionPipelineService:
     # BULK CONFIRM UPLOADED DOCUMENTS
     # =============================================================================
     async def bulk_confirm_uploads(
-        self, uploads: list[ConfirmUploadRequest], user_id: UUID | None = None
+        self,
+        uploads: list[ConfirmUploadRequest],
+        user_id: UUID | None = None,
+        conversation_id: UUID | None = None,
+        folder_id: UUID | None = None,
     ) -> list[DocumentResponse]:
         """
         Confirm uploaded files in S3 and persist Document records in Postgres.
         1. Validate object existence and byte size via S3 HEAD.
-        2. Insert Document rows via repository and commit (rollback on failure).
+        2. Verify ownership of any target ``conversation_id`` / ``folder_id``.
+        3. Insert Document rows and auto-link them to the target conversation/folder
+           atomically in one transaction (rollback on failure).
         """
         uploaded_files: list[dict] = []
+        target_scopes: list[tuple[UUID | None, UUID | None]] = []
         for file in uploads:
             byte_size = await self.s3.get_file_byte_size(
                 object_key=file.storage_key
@@ -159,6 +166,12 @@ class IngestionPipelineService:
                         "storage_key": file.storage_key,
                     }
                 )
+                target_scopes.append(
+                    (
+                        file.conversation_id or conversation_id,
+                        file.folder_id or folder_id,
+                    )
+                )
             else:
                 logger.info("Skipping file not found or invalid size: %s", file.storage_key)
 
@@ -168,10 +181,59 @@ class IngestionPipelineService:
                 detail="No valid uploaded files found in storage.",
             )
 
+        distinct_conv_ids = list(
+            dict.fromkeys(cid for cid, _ in target_scopes if cid is not None)
+        )
+        distinct_folder_ids = list(
+            dict.fromkeys(fid for _, fid in target_scopes if fid is not None)
+        )
+        if (distinct_conv_ids or distinct_folder_ids) and user_id is None:
+            raise HTTPException(
+                status_code=401,
+                detail="Authenticated user_id is required to scope uploads to a conversation or folder.",
+            )
+
+        if user_id is not None:
+            for cid in distinct_conv_ids:
+                if not await self.ingestion_repo.verify_conversation_ownership(
+                    conversation_id=cid, user_id=user_id
+                ):
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Conversation {cid} not found.",
+                    )
+            for fid in distinct_folder_ids:
+                if not await self.ingestion_repo.verify_folder_ownership(
+                    folder_id=fid, user_id=user_id
+                ):
+                    raise HTTPException(
+                        status_code=404,
+                        detail=f"Folder {fid} not found.",
+                    )
+
         try:
             created_docs = await self.ingestion_repo.create_documents(
                 uploaded_files, user_id=user_id
             )
+            if user_id is not None:
+                conv_links = [
+                    (cid, doc.id)
+                    for doc, (cid, _) in zip(created_docs, target_scopes)
+                    if cid is not None
+                ]
+                folder_links = [
+                    (fid, doc.id)
+                    for doc, (_, fid) in zip(created_docs, target_scopes)
+                    if fid is not None
+                ]
+                if conv_links:
+                    await self.ingestion_repo.link_documents_to_conversations(
+                        conv_links, user_id=user_id
+                    )
+                if folder_links:
+                    await self.ingestion_repo.link_documents_to_folders(
+                        folder_links, user_id=user_id
+                    )
             await self.db.commit()
         except IntegrityError as exc:
             await self.db.rollback()
@@ -449,6 +511,13 @@ class IngestionPipelineService:
             f"Duplicate ({match_type}, "
             f"{score}%) of {existing_document_id}"
         )
+        parsed_existing_id: UUID | None = None
+        if existing_document_id:
+            try:
+                parsed_existing_id = UUID(str(existing_document_id))
+            except (ValueError, AttributeError):
+                parsed_existing_id = None
+
         ingested = await self._save_ingested_document(
             doc_id=doc.id,
             user_id=user_id,
@@ -459,6 +528,7 @@ class IngestionPipelineService:
             pdf_triage=pdf_triage,
             chunk_count=0,
             error_message=reason,
+            repoint_to_existing_doc_id=parsed_existing_id,
         )
 
         dedup = DedupResult(
@@ -647,6 +717,7 @@ class IngestionPipelineService:
         ingested_at: datetime | None = None,
         chunk_assets: list[dict] | None = None,
         tabular_tables: list[dict] | None = None,
+        repoint_to_existing_doc_id: UUID | None = None,
     ):
         try:
             ingested = await self.ingestion_repo.create_ingested_document(
@@ -670,6 +741,12 @@ class IngestionPipelineService:
             if tabular_tables:
                 await self.ingestion_repo.create_tabular_tables(
                     tabular_tables, user_id=user_id
+                )
+            if repoint_to_existing_doc_id is not None:
+                await self.ingestion_repo.repoint_duplicate_document_links(
+                    duplicate_doc_id=doc_id,
+                    existing_doc_id=repoint_to_existing_doc_id,
+                    user_id=user_id,
                 )
             await self.ingestion_repo.update_document_status(id=doc_id, new_status=status)
             await self.db.commit()

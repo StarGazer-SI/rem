@@ -1,10 +1,17 @@
 from uuid import UUID
 
 from fastapi import Depends
-from sqlalchemy import update, select
+from sqlalchemy import delete, select, update
+from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.db_session import get_async_db
+from modules.personal_chat.chat.model import (
+    Conversation,
+    ConversationDocument,
+    Folder,
+    FolderDocument,
+)
 from modules.rag.ingestion_pipeline.model import (
     AssetType,
     ChunkAsset,
@@ -146,3 +153,156 @@ class IngestionRepository:
 
         result = await self.db.execute(stmt)
         return (result.rowcount or 0) > 0
+
+    async def verify_conversation_ownership(
+        self, conversation_id: UUID, user_id: UUID
+    ) -> bool:
+        """Return True if ``conversation_id`` exists and belongs to ``user_id``."""
+        stmt = (
+            select(Conversation.id)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.owner_user_id == user_id,
+            )
+            .limit(1)
+        )
+        result = await self.db.execute(stmt)
+        return result.scalar_one_or_none() is not None
+
+    async def verify_folder_ownership(
+        self, folder_id: UUID, user_id: UUID
+    ) -> bool:
+        """Return True if ``folder_id`` exists and belongs to ``user_id``."""
+        stmt = (
+            select(Folder.id)
+            .where(
+                Folder.id == folder_id,
+                Folder.owner_user_id == user_id,
+            )
+            .limit(1)
+        )
+        result = await self.db.execute(stmt)
+        return result.scalar_one_or_none() is not None
+
+    async def link_documents_to_conversations(
+        self, links: list[tuple[UUID, UUID]], user_id: UUID
+    ) -> None:
+        """Idempotently link ``(conversation_id, document_id)`` pairs in Postgres."""
+        if not links:
+            return
+        values = [
+            {
+                "conversation_id": conv_id,
+                "document_id": doc_id,
+                "pinned_by_user_id": user_id,
+            }
+            for conv_id, doc_id in dict.fromkeys(links)
+        ]
+        stmt = pg_insert(ConversationDocument).values(values).on_conflict_do_nothing(
+            index_elements=["conversation_id", "document_id"]
+        )
+        await self.db.execute(stmt)
+        await self.db.flush()
+
+    async def link_documents_to_folders(
+        self, links: list[tuple[UUID, UUID]], user_id: UUID
+    ) -> None:
+        """Idempotently link ``(folder_id, document_id)`` pairs in Postgres."""
+        if not links:
+            return
+        values = [
+            {
+                "folder_id": folder_id,
+                "document_id": doc_id,
+                "pinned_by_user_id": user_id,
+            }
+            for folder_id, doc_id in dict.fromkeys(links)
+        ]
+        stmt = pg_insert(FolderDocument).values(values).on_conflict_do_nothing(
+            index_elements=["folder_id", "document_id"]
+        )
+        await self.db.execute(stmt)
+        await self.db.flush()
+
+    async def repoint_duplicate_document_links(
+        self,
+        *,
+        duplicate_doc_id: UUID,
+        existing_doc_id: UUID,
+        user_id: UUID | None = None,
+    ) -> None:
+        """Move conversation/folder links from a deduplicated upload onto the indexed ``existing_doc_id``.
+
+        Ensures re-uploading an identical file into a second conversation makes the
+        already-indexed Qdrant chunks immediately searchable in the new conversation
+        without duplicating vectors.
+        """
+        if duplicate_doc_id == existing_doc_id:
+            return
+
+        conv_rows = (
+            await self.db.execute(
+                select(
+                    ConversationDocument.conversation_id,
+                    ConversationDocument.pinned_by_user_id,
+                ).where(ConversationDocument.document_id == duplicate_doc_id)
+            )
+        ).all()
+        if conv_rows:
+            conv_values = [
+                {
+                    "conversation_id": conv_id,
+                    "document_id": existing_doc_id,
+                    "pinned_by_user_id": pinned_by or user_id,
+                }
+                for conv_id, pinned_by in conv_rows
+                if (pinned_by or user_id) is not None
+            ]
+            if conv_values:
+                await self.db.execute(
+                    pg_insert(ConversationDocument)
+                    .values(conv_values)
+                    .on_conflict_do_nothing(
+                        index_elements=["conversation_id", "document_id"]
+                    )
+                )
+            await self.db.execute(
+                delete(ConversationDocument).where(
+                    ConversationDocument.document_id == duplicate_doc_id
+                )
+            )
+
+        folder_rows = (
+            await self.db.execute(
+                select(
+                    FolderDocument.folder_id,
+                    FolderDocument.pinned_by_user_id,
+                ).where(FolderDocument.document_id == duplicate_doc_id)
+            )
+        ).all()
+        if folder_rows:
+            folder_values = [
+                {
+                    "folder_id": folder_id,
+                    "document_id": existing_doc_id,
+                    "pinned_by_user_id": pinned_by or user_id,
+                }
+                for folder_id, pinned_by in folder_rows
+                if (pinned_by or user_id) is not None
+            ]
+            if folder_values:
+                await self.db.execute(
+                    pg_insert(FolderDocument)
+                    .values(folder_values)
+                    .on_conflict_do_nothing(
+                        index_elements=["folder_id", "document_id"]
+                    )
+                )
+            await self.db.execute(
+                delete(FolderDocument).where(
+                    FolderDocument.document_id == duplicate_doc_id
+                )
+            )
+
+        if conv_rows or folder_rows:
+            await self.db.flush()

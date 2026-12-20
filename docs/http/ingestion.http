@@ -2,12 +2,16 @@
 # RAG DOCUMENT INGESTION PIPELINE API
 # ==============================================================================
 # Flow:
-#   STEP 0 -> Authenticate (sets access_token cookie & captures Bearer token)
-#   STEP 1 -> POST /api/public/signed-upload-urls  (generate presigned S3 PUT URLs)
-#   STEP 2 -> PUT  {{uploadUrl}}            (upload raw bytes directly to S3/MinIO)
-#   STEP 3 -> POST /api/private/confirm-uploads     (verify S3 objects, persist Document
-#             rows owned by the authenticated user_id, and trigger background
-#             ingestion into Qdrant collection `{prefix}_user_{user_id}`)
+#   STEP 0  -> Authenticate (sets access_token cookie & captures Bearer token)
+#   STEP 0B -> Create a conversation (optional; captures {{conversationId}} for
+#              automatic per-conversation document scoping — no manual pin needed)
+#   STEP 1  -> POST /api/public/signed-upload-urls  (generate presigned S3 PUT URLs)
+#   STEP 2  -> PUT  {{uploadUrl}}            (upload raw bytes directly to S3/MinIO)
+#   STEP 3  -> POST /api/private/confirm-uploads?conversation_id={{conversationId}}
+#              (verify S3 objects, persist Document rows owned by user_id, auto-link
+#              them to the conversation/folder, and trigger background ingestion into
+#              Qdrant collection `{prefix}_user_{user_id}`; duplicate re-uploads into
+#              another chat automatically repoint to the existing indexed document)
 # ==============================================================================
 
 
@@ -27,6 +31,26 @@ X-Header: {{secret_header_value}}
 
 ### Capture access token from Step 0 response (camelCase via BaseSchema)
 @accessToken = {{login.response.body.$.authTokenPayload.accessToken}}
+
+
+### =========================================================================
+### STEP 0B: Create a conversation to auto-scope uploaded documents (201 Created)
+### Run this (or paste an existing conversation UUID into @conversationId) so
+### Step 3 automatically attaches the upload to this chat with zero manual pinning.
+### =========================================================================
+# @name createConversation
+POST {{host}}/api/private/chat/conversations
+Content-Type: application/json
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+{
+  "title": "Ingestion Test Chat"
+}
+
+### Capture conversation ID from Step 0B response
+@conversationId = {{createConversation.response.body.$.id}}
+@folderId = 00000000-0000-0000-0000-000000000000
 
 
 ### =========================================================================
@@ -67,12 +91,59 @@ Content-Type: {{mimeType}}
 
 
 ### =========================================================================
-### STEP 3: Confirm uploaded files & trigger per-user background ingestion (201)
-### Extracts `user_id` from the verified JWT (`get_current_user_id`), persists
-### Document rows scoped to `user_id`, and indexes vectors into the user's
-### isolated Qdrant collection (`{QDRANT_COLLECTION_PREFIX}_user_{user_id}`).
+### STEP 3A: Confirm uploaded files & auto-scope to a conversation (201 Created)
+### Recommended flow: pass `?conversation_id={{conversationId}}` (and/or
+### `?folder_id={{folderId}}`) so uploaded documents are automatically linked to
+### that conversation in the same transaction — immediately searchable in this
+### chat and isolated from all other conversations.
 ### =========================================================================
-# @name confirmUploads
+# @name confirmUploadsForConversation
+POST {{host}}/api/private/confirm-uploads?conversation_id={{conversationId}}
+Content-Type: application/json
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+[
+  {
+    "source": "{{source}}",
+    "filename": "{{filename}}",
+    "fileType": "{{fileType}}",
+    "mimeType": "{{mimeType}}",
+    "storageKey": "{{storageKey}}"
+  }
+]
+
+
+### =========================================================================
+### STEP 3B: Confirm uploaded files with per-item conversationId / folderId (201)
+### Alternative to query params when a single batch targets specific chats/folders.
+### =========================================================================
+# @name confirmUploadsPerItemScope
+POST {{host}}/api/private/confirm-uploads
+Content-Type: application/json
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+[
+  {
+    "source": "{{source}}",
+    "filename": "{{filename}}",
+    "fileType": "{{fileType}}",
+    "mimeType": "{{mimeType}}",
+    "storageKey": "{{storageKey}}",
+    "conversationId": "{{conversationId}}",
+    "folderId": null
+  }
+]
+
+
+### =========================================================================
+### STEP 3C: Confirm uploaded files into user library only (no chat scope) (201)
+### Persists Document rows owned by `user_id` without attaching to any chat.
+### With fail-closed conversation scoping, these docs won't appear in chat
+### retrieval until linked to a conversation or folder.
+### =========================================================================
+# @name confirmUploadsUnscoped
 POST {{host}}/api/private/confirm-uploads
 Content-Type: application/json
 X-Header: {{secret_header_value}}
@@ -134,10 +205,30 @@ Authorization: Bearer {{accessToken}}
 ### =========================================================================
 ### NEGATIVE TEST 2: Invalid / unauthorized token on confirm-uploads (expected: 401)
 ### =========================================================================
-POST {{host}}/api/private/confirm-uploads
+POST {{host}}/api/private/confirm-uploads?conversation_id={{conversationId}}
 Content-Type: application/json
 X-Header: {{secret_header_value}}
 Authorization: Bearer invalid-token
+
+[
+  {
+    "source": "{{source}}",
+    "filename": "{{filename}}",
+    "fileType": "{{fileType}}",
+    "mimeType": "{{mimeType}}",
+    "storageKey": "{{storageKey}}"
+  }
+]
+
+
+### =========================================================================
+### NEGATIVE TEST 3: Nonexistent / unowned conversation_id (expected: 404)
+### Verifies cross-user conversation ID spoofing is rejected before DB writes.
+### =========================================================================
+POST {{host}}/api/private/confirm-uploads?conversation_id=00000000-0000-0000-0000-000000000000
+Content-Type: application/json
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
 
 [
   {

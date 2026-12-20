@@ -238,7 +238,8 @@ class SingleStepRouter:
         self,
         request: SingleStepRequest,
     ) -> list[RetrievedChunk]:
-        if request.user_id is None:
+        # Fail-closed conversation scoping: unpinned chats must not search other chats' documents.
+        if request.user_id is None or not request.document_ids:
             return []
 
         collection_name = settings.user_collection_name(request.user_id)

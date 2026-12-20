@@ -95,6 +95,14 @@ class ConfirmUploadRequest(BaseSchema):
     file_type: str = Field(min_length=1, max_length=32, description="File extension without leading dot.")
     mime_type: str = Field(min_length=1, max_length=128, description="Validated MIME type.")
     storage_key: str = Field(min_length=1, max_length=512, description="S3 file object key.")
+    conversation_id: UUID | None = Field(
+        default=None,
+        description="Optional conversation UUID to automatically scope this document to upon upload.",
+    )
+    folder_id: UUID | None = Field(
+        default=None,
+        description="Optional folder UUID to automatically scope this document to upon upload.",
+    )
 
         
 # =====================================================================

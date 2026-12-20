@@ -179,6 +179,7 @@ async def test_multi_step_plans_subqueries_deduplicates_retrieval_verifies_and_s
                 query="Compare the 2022 and 2024 remote work policies",
                 user_id=user_id,
                 thread_id=str(conv_id),
+                document_ids=[doc_2022, doc_2024],
                 memory_context=memory_ctx,
                 allowed_tool_names=set(),
             )
@@ -485,6 +486,7 @@ async def test_multi_step_resumes_exact_node_after_mcp_connection_error() -> Non
     from unittest.mock import patch
 
     graph_tid = f"ms-resume-{uuid4()}"
+    doc_id = uuid4()
     with patch("modules.router.personal_chat.multi_step.Client", return_value=_FlakyMCPClient()):
         with pytest.raises(ConnectionError, match="Temporary MCP outage"):
             await router.run(
@@ -492,6 +494,7 @@ async def test_multi_step_resumes_exact_node_after_mcp_connection_error() -> Non
                     query="Compare Q3 target",
                     user_id=user_id,
                     graph_thread_id=graph_tid,
+                    document_ids=[doc_id],
                 )
             )
 
@@ -504,6 +507,7 @@ async def test_multi_step_resumes_exact_node_after_mcp_connection_error() -> Non
                 query="Compare Q3 target",
                 user_id=user_id,
                 graph_thread_id=graph_tid,
+                document_ids=[doc_id],
                 resume_from_checkpoint=True,
             )
         )
@@ -513,3 +517,25 @@ async def test_multi_step_resumes_exact_node_after_mcp_connection_error() -> Non
     # retrieve_all was NEVER re-executed!
     assert retriever.retrieve.await_count == 1
     assert attempts["count"] == 2
+
+
+@pytest.mark.asyncio
+async def test_multi_step_returns_empty_without_retrieving_when_unpinned() -> None:
+    """Convo 2 with 0 pinned docs must not retrieve chunks from Convo 1's docs."""
+    retriever = SimpleNamespace(retrieve=AsyncMock())
+    router = MultiStepRouter(
+        client=MagicMock(),
+        retriever=retriever,
+        reranker=SimpleNamespace(rerank=AsyncMock()),
+        hydrator=SimpleNamespace(hydrate=AsyncMock()),
+        mcp_server=mcp,
+        tool_retriever=_offline_tool_retriever(),
+        checkpointer=InMemorySaver(),
+        retry_policy=None,
+    )
+    chunks = await router._retrieve_across_subqueries(
+        MultiStepRequest(query="what is policy about x?", user_id=uuid4(), document_ids=None),
+        ["policy about x"],
+    )
+    assert chunks == []
+    retriever.retrieve.assert_not_awaited()

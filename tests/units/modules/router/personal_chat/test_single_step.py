@@ -370,3 +370,25 @@ async def test_single_step_applies_adaptive_tool_retrieval_when_more_than_three_
     assert 1 <= len(sent_tools) <= 3
     sent_names = [t["function"]["name"] for t in sent_tools]
     assert "inspect_image" in sent_names
+
+
+@pytest.mark.asyncio
+async def test_single_step_returns_empty_without_retrieving_when_unpinned() -> None:
+    """Convo 2 with 0 pinned docs must not retrieve chunks from Convo 1's docs."""
+    retriever = SimpleNamespace(retrieve=AsyncMock())
+    reranker = SimpleNamespace(rerank=AsyncMock())
+    hydrator = SimpleNamespace(hydrate=AsyncMock())
+    router = SingleStepRouter(
+        client=SimpleNamespace(),
+        retriever=retriever,
+        reranker=reranker,
+        hydrator=hydrator,
+        mcp_server=mcp,
+    )
+    chunks = await router._retrieve_and_hydrate(
+        SingleStepRequest(query="what is policy about x?", user_id=uuid4(), document_ids=None)
+    )
+    assert chunks == []
+    retriever.retrieve.assert_not_awaited()
+    reranker.rerank.assert_not_awaited()
+    hydrator.hydrate.assert_not_awaited()

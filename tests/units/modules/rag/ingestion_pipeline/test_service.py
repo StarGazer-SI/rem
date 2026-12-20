@@ -418,6 +418,151 @@ class TestBulkConfirmUploads:
         mock_db.commit.assert_awaited_once()
         mock_db.rollback.assert_awaited_once()
 
+    async def test_happy_auto_links_confirmed_uploads_to_conversation_and_folder(
+        self,
+        service: IngestionPipelineService,
+        mock_repo: MagicMock,
+        mock_db: MagicMock,
+        mock_s3_client: MagicMock,
+    ) -> None:
+        mock_s3_client.head_object.side_effect = [
+            {"ContentLength": 1024},
+            {"ContentLength": 2048},
+        ]
+        mock_repo.verify_conversation_ownership = AsyncMock(return_value=True)
+        mock_repo.verify_folder_ownership = AsyncMock(return_value=True)
+        mock_repo.link_documents_to_conversations = AsyncMock()
+        mock_repo.link_documents_to_folders = AsyncMock()
+
+        user_id = uuid4()
+        batch_conv_id = uuid4()
+        item_folder_id = uuid4()
+
+        item1 = _confirm_item(filename="hr_policy.pdf")
+        item2 = _confirm_item(filename="q4_budget.pdf", folder_id=item_folder_id)
+
+        responses = await service.bulk_confirm_uploads(
+            [item1, item2],
+            user_id=user_id,
+            conversation_id=batch_conv_id,
+        )
+
+        assert len(responses) == 2
+        mock_repo.verify_conversation_ownership.assert_awaited_once_with(
+            conversation_id=batch_conv_id, user_id=user_id
+        )
+        mock_repo.verify_folder_ownership.assert_awaited_once_with(
+            folder_id=item_folder_id, user_id=user_id
+        )
+        mock_repo.link_documents_to_conversations.assert_awaited_once_with(
+            [(batch_conv_id, responses[0].id), (batch_conv_id, responses[1].id)],
+            user_id=user_id,
+        )
+        mock_repo.link_documents_to_folders.assert_awaited_once_with(
+            [(item_folder_id, responses[1].id)],
+            user_id=user_id,
+        )
+        mock_db.commit.assert_awaited_once()
+
+    async def test_sad_unowned_conversation_raises_404_before_creating_documents(
+        self,
+        service: IngestionPipelineService,
+        mock_repo: MagicMock,
+        mock_db: MagicMock,
+        mock_s3_client: MagicMock,
+    ) -> None:
+        mock_s3_client.head_object.return_value = {"ContentLength": 1024}
+        mock_repo.verify_conversation_ownership = AsyncMock(return_value=False)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await service.bulk_confirm_uploads(
+                [_confirm_item()],
+                user_id=uuid4(),
+                conversation_id=uuid4(),
+            )
+
+        assert exc_info.value.status_code == 404
+        mock_repo.create_documents.assert_not_awaited()
+        mock_db.commit.assert_not_awaited()
+
+    async def test_sad_unowned_folder_raises_404_before_creating_documents(
+        self,
+        service: IngestionPipelineService,
+        mock_repo: MagicMock,
+        mock_db: MagicMock,
+        mock_s3_client: MagicMock,
+    ) -> None:
+        mock_s3_client.head_object.return_value = {"ContentLength": 1024}
+        mock_repo.verify_folder_ownership = AsyncMock(return_value=False)
+
+        with pytest.raises(HTTPException) as exc_info:
+            await service.bulk_confirm_uploads(
+                [_confirm_item(folder_id=uuid4())],
+                user_id=uuid4(),
+            )
+
+        assert exc_info.value.status_code == 404
+        mock_repo.create_documents.assert_not_awaited()
+        mock_db.commit.assert_not_awaited()
+
+    async def test_duplicated_repoints_conversation_links_to_existing_document(
+        self,
+        service: IngestionPipelineService,
+        mock_repo: MagicMock,
+        mock_db: MagicMock,
+    ) -> None:
+        user_id = uuid4()
+        dup_doc_id = uuid4()
+        existing_doc_id = uuid4()
+        now = datetime.now(timezone.utc)
+
+        doc_resp = DocumentResponse(
+            id=dup_doc_id,
+            user_id=user_id,
+            source="s3://bucket/hr_policy.pdf",
+            filename="hr_policy.pdf",
+            file_type="pdf",
+            mime_type="application/pdf",
+            file_size_bytes=1024,
+            storage_key="rag/document/ts/hr_policy.pdf",
+            status=IngestionStatus.PENDING,
+            created_at=now,
+            updated_at=now,
+        )
+        mock_repo.create_ingested_document = AsyncMock(
+            return_value=IngestedDocument(
+                id=uuid4(),
+                user_id=user_id,
+                document_id=dup_doc_id,
+                collection_name=f"rem_user_{user_id}",
+                content_hash="abc123",
+                chunk_count=0,
+                error_message=f"Duplicate (exact, 100.0%) of {existing_doc_id}",
+                created_at=now,
+                updated_at=now,
+            )
+        )
+        mock_repo.update_document_status = AsyncMock(return_value=True)
+        mock_repo.repoint_duplicate_document_links = AsyncMock()
+
+        result = await service.duplicated(
+            doc=doc_resp,
+            collection_name=f"rem_user_{user_id}",
+            content_hash="abc123",
+            existing_document_id=str(existing_doc_id),
+            score=100.0,
+            match_type="exact",
+            user_id=user_id,
+        )
+
+        assert result.dedup.is_duplicate is True
+        mock_repo.repoint_duplicate_document_links.assert_awaited_once_with(
+            duplicate_doc_id=dup_doc_id,
+            existing_doc_id=existing_doc_id,
+            user_id=user_id,
+        )
+        mock_db.commit.assert_awaited_once()
+
 
 # =======================================================
 # IngestionPipelineService.run_ingestion_pipeline (Image Assets)

@@ -108,14 +108,17 @@ class TestSearchDocumentChunksService:
         assert "s3://project-storage/docs/new_fig.png" in scope.allowed_asset_keys
 
     async def test_returns_empty_when_all_candidates_already_seen(self) -> None:
-        seen = _chunk("Duplicate")
+        doc_id = uuid4()
+        seen = _chunk("Duplicate", document_id=doc_id)
         retriever = MagicMock()
         retriever.retrieve = AsyncMock(return_value=[seen])
         reranker = MagicMock()
         reranker.rerank = AsyncMock()
 
         scope = ToolRequestScope(
-            user_id=uuid4(), seen_chunk_ids={seen.chunk_id}
+            user_id=uuid4(),
+            document_ids=[doc_id],
+            seen_chunk_ids={seen.chunk_id},
         )
         service = DocumentRetrievalService(
             repo=DocumentRetrievalRepository(retriever=retriever, reranker=reranker),
@@ -155,21 +158,45 @@ class TestSearchDocumentChunksService:
         self, mock_s3_client: MagicMock
     ) -> None:
         user_a, user_b = uuid4(), uuid4()
-        chunk_a = _chunk("User A doc")
-        chunk_b = _chunk("User B doc")
+        doc_a, doc_b = uuid4(), uuid4()
+        chunk_a = _chunk("User A doc", document_id=doc_a)
+        chunk_b = _chunk("User B doc", document_id=doc_b)
         retriever = MagicMock()
         retriever.collection_name = None
         retriever.retrieve = AsyncMock(side_effect=[[chunk_a], [chunk_b]])
         repo = DocumentRetrievalRepository(retriever=retriever)
 
-        svc_a = DocumentRetrievalService(repo=repo, scope=ToolRequestScope(user_id=user_a))
-        svc_b = DocumentRetrievalService(repo=repo, scope=ToolRequestScope(user_id=user_b))
+        svc_a = DocumentRetrievalService(
+            repo=repo, scope=ToolRequestScope(user_id=user_a, document_ids=[doc_a])
+        )
+        svc_b = DocumentRetrievalService(
+            repo=repo, scope=ToolRequestScope(user_id=user_b, document_ids=[doc_b])
+        )
 
         await svc_a.search_document_chunks(rewritten_query="revenue")
         await svc_b.search_document_chunks(rewritten_query="revenue")
 
         assert retriever.retrieve.await_args_list[0].kwargs["collection_name"] == settings.user_collection_name(user_a)
         assert retriever.retrieve.await_args_list[1].kwargs["collection_name"] == settings.user_collection_name(user_b)
+
+    async def test_returns_empty_without_querying_when_no_documents_pinned(self) -> None:
+        """Convo 2 with 0 pinned docs must return 0 chunks instead of searching Convo 1's docs."""
+        retriever = MagicMock()
+        retriever.retrieve = AsyncMock(return_value=[_chunk("Convo 1 secret")])
+        reranker = MagicMock()
+        reranker.rerank = AsyncMock()
+
+        service = DocumentRetrievalService(
+            repo=DocumentRetrievalRepository(retriever=retriever, reranker=reranker),
+            retrieval_guardrail=RetrievalGuardrail(),
+            scope=ToolRequestScope(user_id=uuid4(), document_ids=None),
+        )
+
+        res = await service.search_document_chunks(rewritten_query="what is policy about x?")
+        assert res.count == 0
+        assert res.chunks == []
+        retriever.retrieve.assert_not_awaited()
+        reranker.rerank.assert_not_awaited()
 
 
 @pytest.mark.anyio

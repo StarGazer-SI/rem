@@ -77,6 +77,12 @@ class DocumentRetrievalService:
         )
 
         coll = self._collection_name_for_scope()
+        # Fail-closed conversation scoping: unpinned chats cannot expand arbitrary chunks.
+        if not params.document_ids:
+            raise GuardrailError(
+                "No documents are pinned to this conversation; chunk context expansion is not permitted."
+            )
+
         anchors = await self._repo.get_qdrant_chunks_by_ids(
             [params.chunk_id],
             user_id=self._scope.user_id if self._scope else None,
@@ -90,7 +96,8 @@ class DocumentRetrievalService:
             )
 
         anchor = anchors[0]
-        if params.document_ids and anchor.document_id not in params.document_ids:
+        allowed_docs = set(params.document_ids)
+        if anchor.document_id not in allowed_docs:
             raise GuardrailError(
                 "Requested chunk_id is outside the allowed document scope."
             )
@@ -117,9 +124,7 @@ class DocumentRetrievalService:
             user_id=self._scope.user_id if self._scope else None,
             collection_name=coll,
         )
-        if params.document_ids:
-            allowed_docs = set(params.document_ids)
-            neighbors = [c for c in neighbors if c.document_id in allowed_docs]
+        neighbors = [c for c in neighbors if c.document_id in allowed_docs]
 
         hydrated = await self._repo.hydrate_chunks(neighbors)
         if self._scope is not None:
@@ -147,6 +152,10 @@ class DocumentRetrievalService:
         )
 
         coll = self._collection_name_for_scope()
+        # Fail-closed conversation scoping: unpinned chats must not search other chats' documents.
+        if not params.document_ids:
+            return SearchChunksResponse(query=params.query, chunks=[], count=0)
+
         candidates = await self._repo.hybrid_search_chunks(
             query=params.query,
             top_k=params.top_k,
