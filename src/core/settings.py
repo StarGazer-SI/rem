@@ -186,6 +186,10 @@ class Settings(BaseSettings):
     ENVIRONMENT: Literal["dev", "prod", "test"] = "dev"
     LOG_LEVEL: str = "INFO"
     
+    # CORS SETTINGS (comma-separated explicit origins; wildcard '*' ignored with credentials)
+    CORS_DEV_ORIGIN: OptionalStr = None
+    CORS_PROD_ORIGIN: OptionalStr = None
+    
     API_DOCS_URL: OptionalStr = None
     API_REDOC_URL: OptionalStr = None
     OPENAPI_URL: OptionalStr = None

@@ -53,6 +53,10 @@ class JWTValidator(BaseHTTPMiddleware):
         if not settings.ENABLE_AUTH_MIDDLEWARE:
             return await call_next(request)
 
+        # Defense-in-depth: never block CORS preflight requests even if mounted standalone.
+        if request.method == "OPTIONS":
+            return await call_next(request)
+
         req_path = request.url.path
 
         # ----------------------------------------------------------------------

@@ -82,6 +82,7 @@ from modules.system.session.session_router import router as session_router
 # import Middlewares
 from core.logging_middleware import LoggingMiddleware
 from exceptions.exception_handlers import register_exception_handlers
+from middlewares.cors import register_cors_middleware
 from middlewares.jwt_validator import JWTValidator
 
 # Initialize Loguru logger configuration and intercept standard logging
@@ -242,10 +243,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Register global middleware (logging & request tracking)
+# Register global middleware (LIFO order: last added = outermost)
+# CORSMiddleware must be registered last so preflight OPTIONS bypass JWTValidator
+# and error responses (401/403/500) still carry CORS headers.
 app.add_middleware(LoggingMiddleware)
 if settings.ENABLE_AUTH_MIDDLEWARE:
     app.add_middleware(JWTValidator)
+register_cors_middleware(app)
 
 # Register global exception handlers
 register_exception_handlers(app)
