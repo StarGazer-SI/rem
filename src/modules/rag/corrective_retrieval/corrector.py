@@ -53,7 +53,11 @@ class CorrectiveRetriever:
         max_rewrites: int | None = None,
     ) -> None:
         self._client = client
-        self.model_name = model_name or settings.resolved_router_llm_model_name
+        self.model_name = (
+            model_name
+            or settings.ROUTER_LLM_MODEL_NAME
+            or settings.MAIN_LLM_MODEL_NAME
+        )
         self.manifest_builder = manifest_builder or SourceManifestBuilder()
         self.min_confidence = (
             min_confidence
