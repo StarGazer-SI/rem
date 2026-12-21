@@ -38,6 +38,11 @@ from modules.rag.retriever.asset_hydrator import AssetHydrator
 from modules.rag.retriever.document_reranker import DocumentReranker
 from modules.rag.retriever.document_retriever import DocumentRetriever
 from modules.rag.retriever.schema import RetrievedChunk
+from modules.router.guardrails import (
+    COMPLETION_FIRST_STOPPING_RULE,
+    StagnationTracker,
+    evaluate_tool_loop_guard,
+)
 from modules.router.personal_chat.multimodal import (
     build_multimodal_user_content,
     format_inline_documents_section,
@@ -67,6 +72,7 @@ _GROUNDED_SYSTEM_DIRECTIVE = (
     "- Use read-only precision tools only when needed (SQL aggregations on listed DuckDB tables, "
     "VLM inspection of listed S3 image assets, expanding chunk neighbors, targeted follow-up search, "
     "or `inspect_prev_turns` with exact turn UUIDs or 'Turn #N:' numbers when exact past wording matters).\n"
+    f"- {COMPLETION_FIRST_STOPPING_RULE}\n"
     "- Never fabricate numbers, policies, citations, or file contents.\n"
     "- INTERNAL NON-DISCLOSURE: Labels such as 'Turn #N', turn UUIDs, 'Conversation Memory', "
     "'Topic Brief', route names, raw tool names (e.g., `run_duckdb_sql`, `search_document_chunks`, "
@@ -92,7 +98,8 @@ class SingleStepState(TypedDict, total=False):
     selected_openai_tools: list[dict[str, Any]]
     messages: list[dict[str, Any]]
     pending_tool_calls: list[dict[str, Any]]
-    tool_calls_used: int
+    stagnation: StagnationTracker
+    force_final_synthesis: bool
     tool_traces: list[ToolCallTrace]
     answer_parts: list[str]
     response: SingleStepResponse
@@ -456,7 +463,7 @@ class SingleStepRouter:
                 configurable.get("authorized_tools") or []
             )
             selected_openai_tools: list[dict[str, Any]] = []
-            if authorized_tools and req.max_tool_calls > 0:
+            if authorized_tools:
                 tool_sel = await select_route_tools(
                     retriever=router._get_tool_retriever(),
                     authorized_tools=authorized_tools,
@@ -480,7 +487,8 @@ class SingleStepRouter:
                 "selected_openai_tools": selected_openai_tools,
                 "messages": messages,
                 "pending_tool_calls": [],
-                "tool_calls_used": 0,
+                "stagnation": StagnationTracker(),
+                "force_final_synthesis": False,
                 "tool_traces": [],
                 "answer_parts": [],
             }
@@ -501,11 +509,10 @@ class SingleStepRouter:
 
             messages = list(state.get("messages") or [])
             answer_parts = list(state.get("answer_parts") or [])
-            tool_calls_used = int(state.get("tool_calls_used") or 0)
-            remaining_tools = req.max_tool_calls - tool_calls_used
+            force_final = bool(state.get("force_final_synthesis", False))
             active_tools = (
                 openai_tools
-                if (remaining_tools > 0 and mcp_client is not None and openai_tools)
+                if (not force_final and mcp_client is not None and openai_tools)
                 else None
             )
 
@@ -572,7 +579,7 @@ class SingleStepRouter:
                     "pending_tool_calls": [],
                 }
 
-            if not accumulated_calls or mcp_client is None or remaining_tools <= 0:
+            if not accumulated_calls or mcp_client is None or force_final:
                 return {
                     "messages": messages,
                     "answer_parts": answer_parts,
@@ -581,11 +588,12 @@ class SingleStepRouter:
 
             ordered_calls = [
                 accumulated_calls[idx] for idx in sorted(accumulated_calls.keys())
-            ][:remaining_tools]
+            ]
+            prior_count = len(state.get("tool_traces") or [])
 
             assistant_tool_calls_payload = [
                 {
-                    "id": tc["id"] or f"call_{tool_calls_used + pos}",
+                    "id": tc["id"] or f"call_{prior_count + pos}",
                     "type": "function",
                     "function": {
                         "name": tc["name"],
@@ -624,11 +632,15 @@ class SingleStepRouter:
 
             messages = list(state.get("messages") or [])
             tool_traces = list(state.get("tool_traces") or [])
-            tool_calls_used = int(state.get("tool_calls_used") or 0)
+            stagnation = (
+                state["stagnation"].model_copy(deep=True)
+                if state.get("stagnation") is not None
+                else StagnationTracker()
+            )
+            force_final = bool(state.get("force_final_synthesis", False))
             pending = list(state.get("pending_tool_calls") or [])
 
             for tc_payload in pending:
-                tool_calls_used += 1
                 tool_name = tc_payload["function"]["name"]
                 raw_args = tc_payload["function"]["arguments"]
                 try:
@@ -651,6 +663,8 @@ class SingleStepRouter:
                 )
 
                 tc_start = time.perf_counter()
+                call_success = True
+                call_error: str | None = None
                 try:
                     call_res = await mcp_client.call_tool(tool_name, parsed_args)
                     serialized = _serialize_tool_result(call_res)
@@ -676,8 +690,10 @@ class SingleStepRouter:
                         )
                     )
                 except Exception as exc:
+                    call_success = False
                     tc_latency = (time.perf_counter() - tc_start) * 1000
                     err_msg = str(exc) or type(exc).__name__
+                    call_error = err_msg
                     serialized = json.dumps({"error": err_msg})
                     tool_traces.append(
                         ToolCallTrace(
@@ -710,10 +726,30 @@ class SingleStepRouter:
                     }
                 )
 
+                directive = evaluate_tool_loop_guard(
+                    tracker=stagnation,
+                    actor_id=_SINGLE_STEP_TAG,
+                    tool_name=tool_name,
+                    arguments=parsed_args,
+                    success=call_success,
+                    output=serialized,
+                    error=call_error,
+                )
+                if directive.observer_message:
+                    messages.append(
+                        {
+                            "role": "system",
+                            "content": directive.observer_message,
+                        }
+                    )
+                if directive.should_force_final_synthesis:
+                    force_final = True
+
             return {
                 "messages": messages,
                 "tool_traces": tool_traces,
-                "tool_calls_used": tool_calls_used,
+                "stagnation": stagnation,
+                "force_final_synthesis": force_final,
                 "pending_tool_calls": [],
             }
 
@@ -807,8 +843,13 @@ class SingleStepRouter:
             "route_start": route_start,
         }
 
+        tools_disabled_by_policy = (
+            request.allowed_tool_names is not None
+            and len(request.allowed_tool_names) == 0
+        )
+
         async with tool_request_scope(scope):
-            if request.max_tool_calls > 0:
+            if not tools_disabled_by_policy:
                 async with MultiServerMCPClient(
                     internal_server=self._get_mcp_server(),
                     resolved_tools=request.resolved_tools,
@@ -830,11 +871,12 @@ class SingleStepRouter:
                     async for event in self.graph.astream(
                         initial_state,
                         config={
+                            "recursion_limit": settings.AGENT_GRAPH_RECURSION_LIMIT,
                             "configurable": {
                                 "scope": scope,
                                 "mcp_client": mcp_client,
                                 "authorized_tools": authorized_tools,
-                            }
+                            },
                         },
                         stream_mode="custom",
                     ):
@@ -843,11 +885,12 @@ class SingleStepRouter:
                 async for event in self.graph.astream(
                     initial_state,
                     config={
+                        "recursion_limit": settings.AGENT_GRAPH_RECURSION_LIMIT,
                         "configurable": {
                             "scope": scope,
                             "mcp_client": None,
                             "authorized_tools": [],
-                        }
+                        },
                     },
                     stream_mode="custom",
                 ):

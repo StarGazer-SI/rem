@@ -37,8 +37,6 @@ class SendChatMessageRequest(BaseSchema):
         default=True,
         description="True for live SSE `text/event-stream`; False to await completion and return JSON.",
     )
-    max_tool_calls: int = Field(default=3, ge=0, le=5)
-    max_steps: int = Field(default=6, ge=1, le=10)
 
     @field_validator("content")
     @classmethod
@@ -61,8 +59,6 @@ class RegenerateMessageRequest(BaseSchema):
     """Request payload to regenerate an assistant reply as a new sibling branch."""
 
     stream: bool = Field(default=True)
-    max_tool_calls: int = Field(default=3, ge=0, le=5)
-    max_steps: int = Field(default=6, ge=1, le=10)
 
 
 class ResumeRunRequest(BaseSchema):

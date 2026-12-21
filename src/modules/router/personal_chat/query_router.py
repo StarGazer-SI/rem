@@ -474,7 +474,6 @@ class QueryRouter:
                 allowed_tool_names=req.allowed_tool_names,
                 resolved_tools=req.resolved_tools,
                 server_credentials=req.server_credentials,
-                max_tool_calls=req.max_tool_calls,
             )
 
             done_payload: dict[str, Any] | None = None
@@ -503,7 +502,6 @@ class QueryRouter:
                 allowed_tool_names=req.allowed_tool_names,
                 resolved_tools=req.resolved_tools,
                 server_credentials=req.server_credentials,
-                max_steps=req.max_steps,
                 per_step_timeout_sec=req.per_step_timeout_sec,
             )
 
@@ -636,7 +634,6 @@ class QueryRouter:
                 allowed_tool_names=request.allowed_tool_names,
                 resolved_tools=request.resolved_tools,
                 server_credentials=request.server_credentials,
-                max_steps=request.max_steps,
                 per_step_timeout_sec=request.per_step_timeout_sec,
             )
             async for event in self._get_multi_step_router().stream(ms_req):

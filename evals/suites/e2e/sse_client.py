@@ -409,17 +409,12 @@ class EvalSSEClient:
         self,
         conversation_id: UUID,
         content: str,
-        *,
-        max_tool_calls: int = 3,
-        max_steps: int = 6,
     ) -> CapturedTurnTrace:
         trace = await self._stream_post(
             f"/api/private/chat/conversations/{conversation_id}/messages",
             {
                 "content": content,
                 "stream": True,
-                "maxToolCalls": max_tool_calls,
-                "maxSteps": max_steps,
             },
         )
         return await self._enrich_trace_from_run_audit(conversation_id, trace)

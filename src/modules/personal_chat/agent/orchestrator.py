@@ -729,8 +729,6 @@ class ChatOrchestratorService:
             resolved_tools=resolved_tools,
             server_credentials=server_creds,
             approval_required_tools=hil_tools,
-            max_tool_calls=payload.max_tool_calls,
-            max_steps=payload.max_steps,
         )
 
         handle = self.run_manager.start_run(
@@ -883,8 +881,6 @@ class ChatOrchestratorService:
             resolved_tools=resolved_tools,
             server_credentials=server_creds,
             approval_required_tools=hil_tools,
-            max_tool_calls=payload.max_tool_calls,
-            max_steps=payload.max_steps,
         )
 
         handle = self.run_manager.start_run(

@@ -164,7 +164,7 @@ async def test_single_step_streams_retrieval_tokens_citations_and_done(
                 document_ids=[doc_id],
                 memory_context=memory_ctx,
                 custom_instructions="Respond in crisp bullet points.",
-                max_tool_calls=0,
+                allowed_tool_names=set(),
             )
         )
     ]
@@ -221,7 +221,7 @@ async def test_single_step_zero_chunks_injects_honesty_rule_and_marks_ungrounded
         SingleStepRequest(
             query="What is our Mars colonization policy?",
             user_id=uuid4(),
-            max_tool_calls=0,
+            allowed_tool_names=set(),
         )
     )
 
@@ -235,7 +235,7 @@ async def test_single_step_zero_chunks_injects_honesty_rule_and_marks_ungrounded
 
 
 @pytest.mark.anyio
-async def test_single_step_executes_real_fastmcp_tool_and_enforces_max_tool_calls(
+async def test_single_step_executes_real_fastmcp_tool_and_stops_autonomously(
     monkeypatch: pytest.MonkeyPatch,
     mock_redis_client: SimpleNamespace,
 ) -> None:
@@ -254,14 +254,14 @@ async def test_single_step_executes_real_fastmcp_tool_and_enforces_max_tool_call
     )
 
     openai_client = _make_openai_mock(monkeypatch)
-    # Round 1 requests inspect_prev_turns; Round 2 synthesizes final answer (tools=None because max_tool_calls=1)
+    # Round 1 requests inspect_prev_turns; Round 2 autonomously decides to stop and answer
     openai_client.chat.completions.create.side_effect = [
         _make_tool_call_stream(
             "call_1",
             "inspect_prev_turns",
             json.dumps({"turn_ids": [turn_uuid]}),
         ),
-        _make_text_stream("In Turn #2, we set the Redis lock TTL to 90 seconds."),
+        _make_text_stream("Earlier we set the Redis lock TTL to 90 seconds."),
     ]
 
     router = SingleStepRouter(
@@ -276,11 +276,10 @@ async def test_single_step_executes_real_fastmcp_tool_and_enforces_max_tool_call
         ev
         async for ev in router.stream(
             SingleStepRequest(
-                query="Remind me of the exact Redis lock TTL from Turn #2?",
+                query="Remind me of the exact Redis lock TTL from earlier?",
                 user_id=user_id,
                 thread_id=thread_id,
                 allowed_tool_names={"inspect_prev_turns"},
-                max_tool_calls=1,
             )
         )
     ]
@@ -302,12 +301,12 @@ async def test_single_step_executes_real_fastmcp_tool_and_enforces_max_tool_call
     assert done["tool_calls"][0]["tool_name"] == "inspect_prev_turns"
     assert done["tool_calls"][0]["success"] is True
 
-    # Round 1 had tools=[inspect_prev_turns]; Round 2 had no tools (max_tool_calls=1 exhausted)
+    # Both Round 1 and Round 2 keep tools available (no fixed cap); model chose to stop
     first_call_kwargs = openai_client.chat.completions.create.call_args_list[0].kwargs
     second_call_kwargs = openai_client.chat.completions.create.call_args_list[1].kwargs
     assert len(first_call_kwargs["tools"]) == 1
     assert first_call_kwargs["tools"][0]["function"]["name"] == "inspect_prev_turns"
-    assert "tools" not in second_call_kwargs
+    assert len(second_call_kwargs["tools"]) == 1
 
     # Verify tool response message injected into round 2 contains Redis content
     tool_messages = [
@@ -315,6 +314,120 @@ async def test_single_step_executes_real_fastmcp_tool_and_enforces_max_tool_call
     ]
     assert len(tool_messages) == 1
     assert "Redis lock TTL is 90 seconds." in tool_messages[0]["content"]
+
+
+@pytest.mark.anyio
+async def test_single_step_allows_six_distinct_productive_tool_calls_without_cap(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_redis_client: SimpleNamespace,
+) -> None:
+    user_id = uuid4()
+    thread_id = str(uuid4())
+    turn_ids = [str(uuid4()) for _ in range(6)]
+    for idx, tid in enumerate(turn_ids, start=1):
+        mock_redis_client.store[f"thread:{thread_id}:turn:{tid}"] = json.dumps(
+            {
+                "turn_id": tid,
+                "turn_index": idx,
+                "user_query": f"Q{idx}",
+                "assistant_answer": f"Fact #{idx} verified.",
+                "summary": f"Summary {idx}",
+            }
+        )
+
+    openai_client = _make_openai_mock(monkeypatch)
+    # 6 distinct tool calls (> old max_tool_calls=3 / le=5), then autonomous final answer
+    openai_client.chat.completions.create.side_effect = [
+        *[
+            _make_tool_call_stream(
+                f"call_{i}",
+                "inspect_prev_turns",
+                json.dumps({"turn_ids": [tid]}),
+            )
+            for i, tid in enumerate(turn_ids, start=1)
+        ],
+        _make_text_stream("All 6 facts verified and synthesized."),
+    ]
+
+    router = SingleStepRouter(
+        client=openai_client,
+        retriever=SimpleNamespace(retrieve=AsyncMock(return_value=[])),
+        reranker=SimpleNamespace(rerank=AsyncMock(return_value=[])),
+        hydrator=SimpleNamespace(hydrate=AsyncMock(return_value=[])),
+        mcp_server=mcp,
+    )
+    res = await router.run(
+        SingleStepRequest(
+            query="Cross-check all 6 earlier facts.",
+            user_id=user_id,
+            thread_id=thread_id,
+            allowed_tool_names={"inspect_prev_turns"},
+        )
+    )
+    assert len(res.tool_calls) == 6
+    assert "All 6 facts verified" in res.model_answer
+
+
+@pytest.mark.anyio
+async def test_single_step_stagnation_guard_warns_then_forces_graceful_final_report(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_redis_client: SimpleNamespace,
+) -> None:
+    user_id = uuid4()
+    thread_id = str(uuid4())
+    same_turn = str(uuid4())
+    mock_redis_client.store[f"thread:{thread_id}:turn:{same_turn}"] = json.dumps(
+        {
+            "turn_id": same_turn,
+            "turn_index": 1,
+            "user_query": "Q1",
+            "assistant_answer": "Unchanged detail.",
+            "summary": "S1",
+        }
+    )
+
+    openai_client = _make_openai_mock(monkeypatch)
+    # Model stubbornly repeats exact same call 3 times -> warn on 2nd, block on 3rd -> 4th synthesizes cleanly
+    same_args = json.dumps({"turn_ids": [same_turn]})
+    openai_client.chat.completions.create.side_effect = [
+        _make_tool_call_stream("call_1", "inspect_prev_turns", same_args),
+        _make_tool_call_stream("call_2", "inspect_prev_turns", same_args),
+        _make_tool_call_stream("call_3", "inspect_prev_turns", same_args),
+        _make_text_stream("I found the detail and stopped repeating further lookups."),
+    ]
+
+    router = SingleStepRouter(
+        client=openai_client,
+        retriever=SimpleNamespace(retrieve=AsyncMock(return_value=[])),
+        reranker=SimpleNamespace(rerank=AsyncMock(return_value=[])),
+        hydrator=SimpleNamespace(hydrate=AsyncMock(return_value=[])),
+        mcp_server=mcp,
+    )
+    res = await router.run(
+        SingleStepRequest(
+            query="Check turn 1",
+            user_id=user_id,
+            thread_id=thread_id,
+            allowed_tool_names={"inspect_prev_turns"},
+        )
+    )
+
+    assert len(res.tool_calls) == 3
+    assert "stopped repeating" in res.model_answer
+
+    # After 2nd identical call -> STAGNATION ALERT system nudge injected for Round 3
+    round3_msgs = openai_client.chat.completions.create.call_args_list[2].kwargs["messages"]
+    assert any(
+        m.get("role") == "system" and "STAGNATION ALERT" in str(m.get("content"))
+        for m in round3_msgs
+    )
+    # After 3rd identical call -> tools withdrawn on Round 4 and final blocker report prompt injected
+    round4_kwargs = openai_client.chat.completions.create.call_args_list[3].kwargs
+    assert "tools" not in round4_kwargs
+    assert any(
+        m.get("role") == "system" and "Tool execution has been halted" in str(m.get("content"))
+        for m in round4_kwargs["messages"]
+    )
 
 
 @pytest.mark.anyio
@@ -360,7 +473,6 @@ async def test_single_step_applies_adaptive_tool_retrieval_when_more_than_three_
                     ),
                 )
             ],
-            max_tool_calls=2,
         )
     )
 

@@ -182,3 +182,38 @@ async def test_list_messages_around_message_id_raises_404_when_missing() -> None
         repo.list_active_branch_messages_page.await_args.kwargs["around_message_id"]
         == target_id
     )
+
+
+def test_chat_request_schemas_remove_max_tool_calls_and_max_steps_but_ignore_legacy_keys() -> None:
+    from modules.personal_chat.agent.schema import (
+        RegenerateMessageRequest,
+        SendChatMessageRequest,
+    )
+    from modules.router.personal_chat.schema import (
+        MultiStepRequest,
+        RouterDispatchRequest,
+        SingleStepRequest,
+    )
+
+    for cls in (
+        SendChatMessageRequest,
+        RegenerateMessageRequest,
+        SingleStepRequest,
+        MultiStepRequest,
+        RouterDispatchRequest,
+    ):
+        assert "max_tool_calls" not in cls.model_fields
+        assert "max_steps" not in cls.model_fields
+
+    # Stale clients still sending camelCase legacy fields during rollout must not fail validation
+    parsed_send = SendChatMessageRequest.model_validate(
+        {"content": "Hello", "stream": True, "maxToolCalls": 3, "maxSteps": 6}
+    )
+    assert parsed_send.content == "Hello"
+    assert not hasattr(parsed_send, "max_tool_calls")
+    assert not hasattr(parsed_send, "max_steps")
+
+    parsed_regen = RegenerateMessageRequest.model_validate(
+        {"stream": False, "maxToolCalls": 2, "maxSteps": 4}
+    )
+    assert parsed_regen.stream is False

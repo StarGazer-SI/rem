@@ -43,7 +43,7 @@ from modules.router.personal_chat.single_step import (
     _chunks_to_citations,
     _serialize_tool_result,
 )
-from modules.router.personal_chat.stagnation import (
+from modules.router.guardrails import (
     StagnationStatus,
     StagnationTracker,
     canonical_hash,

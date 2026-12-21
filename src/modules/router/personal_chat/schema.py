@@ -332,12 +332,6 @@ class SingleStepRequest(BaseModel):
         exclude=True,
         description="In-memory decrypted per-server MCP credentials (never serialized or checkpointed).",
     )
-    max_tool_calls: int = Field(
-        default=3,
-        ge=0,
-        le=5,
-        description="Maximum precision tool calls allowed before forcing final synthesis.",
-    )
 
     @field_validator("query")
     @classmethod
@@ -463,11 +457,6 @@ class MultiStepRequest(BaseModel):
         repr=False,
         exclude=True,
         description="In-memory decrypted per-server MCP credentials (never serialized or checkpointed).",
-    )
-    max_steps: int | None = Field(
-        default=None,
-        ge=1,
-        description="Deprecated legacy field kept for API compatibility; stagnation & soft checkpoints govern termination.",
     )
     soft_cycle_checkpoint: int = Field(
         default_factory=lambda: settings.AGENT_SOFT_CYCLE_CHECKPOINT,
@@ -618,18 +607,6 @@ class RouterDispatchRequest(BaseModel):
         repr=False,
         exclude=True,
         description="In-memory decrypted per-server MCP credentials (never serialized or checkpointed).",
-    )
-    max_tool_calls: int = Field(
-        default=3,
-        ge=0,
-        le=5,
-        description="Tool call ceiling when dispatched to single_step.",
-    )
-    max_steps: int = Field(
-        default=6,
-        ge=1,
-        le=10,
-        description="Sequential step ceiling when dispatched to multi_step.",
     )
     per_step_timeout_sec: float = Field(
         default=20.0,
