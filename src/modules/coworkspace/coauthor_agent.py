@@ -31,6 +31,7 @@ from modules.rag.retriever.document_retriever import DocumentRetriever
 from modules.rag.retriever.schema import RetrievedChunk
 from modules.router.guardrails import (
     COMPLETION_FIRST_STOPPING_RULE,
+    END_GOAL_CONVERGENCE_RULE,
     SOURCE_PRIORITY_RULE,
     StagnationTracker,
     StreamToolCallAccumulator,
@@ -51,6 +52,7 @@ _COAUTHOR_SYSTEM_PROMPT = (
     "- For spreadsheets and charts, ALWAYS use actual resolved values and labels—NEVER output "
     "raw Excel cell ranges or formulas like `$B$1:$BC` or `=SUM(...)`.\n"
     f"- {COMPLETION_FIRST_STOPPING_RULE}\n"
+    f"- {END_GOAL_CONVERGENCE_RULE}\n"
     "- When the user asks to write, draft, rewrite, expand, correct, reformat, or add content/tables/charts/"
     "images to the document, call `apply_document_edit` (prefer `find_text` + `replace_with` for targeted "
     "or highlighted-selection edits, or `updated_markdown` for structural/full rewrites) and keep your "
@@ -769,6 +771,7 @@ class CoAuthorAgent:
                     actor_id=_COAUTHOR_ACTOR_ID,
                     tool_name=tool_name,
                     arguments=args,
+                    resource_key=str(req.document_id) if tool_name == "apply_document_edit" else None,
                     success=success,
                     output=output_str,
                     error=err_msg,

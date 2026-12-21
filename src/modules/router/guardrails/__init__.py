@@ -1,3 +1,9 @@
+from modules.router.guardrails.end_goal import (
+    CriterionStatus,
+    END_GOAL_CONVERGENCE_RULE,
+    EndGoalContract,
+    EndGoalCriterion,
+)
 from modules.router.guardrails.loop_guard import (
     COMPLETION_FIRST_STOPPING_RULE,
     SOURCE_PRIORITY_RULE,
@@ -23,6 +29,10 @@ __all__ = [
     "ActionFingerprint",
     "ActionKind",
     "COMPLETION_FIRST_STOPPING_RULE",
+    "CriterionStatus",
+    "END_GOAL_CONVERGENCE_RULE",
+    "EndGoalContract",
+    "EndGoalCriterion",
     "SOURCE_PRIORITY_RULE",
     "StagnationStatus",
     "StagnationTracker",

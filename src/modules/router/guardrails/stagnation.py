@@ -69,6 +69,15 @@ def normalize_error_signature(error: str | None) -> str | None:
     return cleaned[:200].lower()
 
 
+_WRITE_CHURN_TOOLS: frozenset[str] = frozenset(
+    {
+        "update_workspace_document",
+        "create_workspace_document",
+        "apply_document_edit",
+    }
+)
+
+
 class ActionFingerprint(BaseModel):
     """Serializable fingerprint of one agent/tool action & outcome."""
 
@@ -82,6 +91,10 @@ class ActionFingerprint(BaseModel):
     target_name: str = Field(
         default="",
         description="Tool name, worker goal label, or step target.",
+    )
+    resource_key: str | None = Field(
+        default=None,
+        description="Optional resource identifier (e.g., document_id) used to catch write-churn loops.",
     )
     args_hash: str = Field(
         description="Deterministic SHA-256 digest of canonicalized action arguments.",
@@ -103,6 +116,17 @@ class ActionFingerprint(BaseModel):
     def action_key(self) -> str:
         """Identity key for detecting repeated identical decisions/calls."""
         return f"{self.action_type}:{self.target_name}:{self.args_hash}"
+
+    @property
+    def resource_write_key(self) -> str | None:
+        """Identity key for detecting repeated writes/rewrites against the exact same resource."""
+        if (
+            self.action_type != "tool_call"
+            or not self.resource_key
+            or self.target_name not in _WRITE_CHURN_TOOLS
+        ):
+            return None
+        return f"write:{self.target_name}:{self.resource_key}"
 
     @property
     def error_key(self) -> str | None:
@@ -204,16 +228,19 @@ class StagnationTracker(BaseModel):
         actor_id: str,
         action_type: ActionKind,
         target_name: str = "",
+        resource_key: str | None = None,
         arguments: Any = None,
         success: bool = True,
         error: str | None = None,
         output: Any = None,
     ) -> StagnationVerdict:
         """Record an action/outcome for ``actor_id`` and return a graduated verdict."""
+        cleaned_resource = (resource_key or "").strip() or None
         fp = ActionFingerprint(
             actor_id=actor_id,
             action_type=action_type,
             target_name=target_name.strip(),
+            resource_key=cleaned_resource,
             args_hash=canonical_hash(arguments if arguments is not None else {}),
             success=bool(success),
             error_signature=normalize_error_signature(error) if not success else None,
@@ -249,6 +276,18 @@ class StagnationTracker(BaseModel):
                 else:
                     break
 
+        same_resource_writes = 0
+        if fp.resource_write_key is not None:
+            same_resource_writes = sum(
+                1 for item in actor_hist if item.resource_write_key == fp.resource_write_key
+            )
+
+        total_verify_retries = 0
+        if fp.action_type == "verify_retry":
+            total_verify_retries = sum(
+                1 for item in actor_hist if item.action_type == "verify_retry"
+            )
+
         consecutive_no_progress_control = 0
         if fp.action_type in ("verify_retry", "replan"):
             for item in reversed(actor_hist):
@@ -261,6 +300,19 @@ class StagnationTracker(BaseModel):
                     break
 
         effective_block = max(self.block_threshold, self.warn_threshold + 1)
+
+        if same_resource_writes >= effective_block:
+            return StagnationVerdict(
+                status=StagnationStatus.BLOCKED_STAGNANT,
+                actor_id=actor_id,
+                repeat_count=same_resource_writes,
+                total_cycles=len(actor_hist),
+                reason="same_resource_write_churn",
+                blocker_reason=(
+                    f"Stopped [{actor_id}] after {same_resource_writes} repeated writes "
+                    f"to the same resource (`{target_label}`) to prevent over-editing and output degradation."
+                ),
+            )
 
         if identical_action_repeats >= effective_block:
             return StagnationVerdict(
@@ -309,6 +361,34 @@ class StagnationTracker(BaseModel):
                 ),
             )
 
+        if total_verify_retries >= effective_block:
+            return StagnationVerdict(
+                status=StagnationStatus.BLOCKED_STAGNANT,
+                actor_id=actor_id,
+                repeat_count=total_verify_retries,
+                total_cycles=len(actor_hist),
+                reason="verify_retry_limit_reached",
+                blocker_reason=(
+                    f"Stopped [{actor_id}] after {total_verify_retries} verification rejections "
+                    "to enforce convergence on the locked end-goal."
+                ),
+            )
+
+        if same_resource_writes >= self.warn_threshold:
+            return StagnationVerdict(
+                status=StagnationStatus.WARN_REPETITIVE,
+                actor_id=actor_id,
+                repeat_count=same_resource_writes,
+                total_cycles=len(actor_hist),
+                reason="same_resource_write_churn",
+                warning_prompt=(
+                    f"CONVERGENCE WARNING [{actor_id}]: You have already written to this exact "
+                    f"resource {same_resource_writes} times via `{target_label}`. Do NOT keep "
+                    "rewriting or polishing it unless fixing a concrete factual error—finalize "
+                    "and summarize your completed outcome for the user."
+                ),
+            )
+
         if identical_action_repeats >= self.warn_threshold:
             return StagnationVerdict(
                 status=StagnationStatus.WARN_REPETITIVE,
@@ -353,6 +433,20 @@ class StagnationTracker(BaseModel):
                     target_label=target_label,
                     repeat_count=consecutive_no_progress_control,
                     kind="repeated verify/replan cycle with no new evidence",
+                ),
+            )
+
+        if total_verify_retries >= self.warn_threshold:
+            return StagnationVerdict(
+                status=StagnationStatus.WARN_REPETITIVE,
+                actor_id=actor_id,
+                repeat_count=total_verify_retries,
+                total_cycles=len(actor_hist),
+                reason="verify_retry_limit_reached",
+                warning_prompt=(
+                    f"CONVERGENCE WARNING [{actor_id}]: Verification has already requested "
+                    f"{total_verify_retries} adjustments. Make ONE final targeted adjustment "
+                    "strictly against the locked end-goal criteria and finalize."
                 ),
             )
 

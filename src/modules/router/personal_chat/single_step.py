@@ -45,6 +45,7 @@ from modules.rag.retriever.document_retriever import DocumentRetriever
 from modules.rag.retriever.schema import RetrievedChunk
 from modules.router.guardrails import (
     COMPLETION_FIRST_STOPPING_RULE,
+    END_GOAL_CONVERGENCE_RULE,
     SOURCE_PRIORITY_RULE,
     StagnationTracker,
     StreamToolCallAccumulator,
@@ -92,6 +93,7 @@ _GROUNDED_SYSTEM_DIRECTIVE = (
     "or `web_search` / `scrape_webpage` ONLY for current external updates or user-provided URLs when "
     "higher-priority sources do not already answer).\n"
     f"- {COMPLETION_FIRST_STOPPING_RULE}\n"
+    f"- {END_GOAL_CONVERGENCE_RULE}\n"
     "- For spreadsheets and charts, ALWAYS report actual resolved labels and numeric values; "
     "NEVER reply with raw Excel cell ranges or formulas like `$B$1:$BC` or `=SUM(...)`.\n"
     "- Never fabricate numbers, policies, citations, or file contents.\n"

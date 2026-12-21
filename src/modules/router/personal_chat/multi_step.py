@@ -41,7 +41,10 @@ from modules.rag.retriever.asset_hydrator import AssetHydrator
 from modules.rag.retriever.document_reranker import DocumentReranker
 from modules.rag.retriever.document_retriever import DocumentRetriever
 from modules.rag.retriever.schema import RetrievedChunk
-from modules.router.guardrails import SOURCE_PRIORITY_RULE
+from modules.router.guardrails import (
+    END_GOAL_CONVERGENCE_RULE,
+    SOURCE_PRIORITY_RULE,
+)
 from modules.router.personal_chat.child_labourer import ChildLabourer
 from modules.router.personal_chat.multimodal import (
     build_multimodal_user_content,
@@ -84,6 +87,7 @@ _SUBQUERY_SYSTEM_PROMPT = (
 _MULTI_STEP_SYNTHESIS_PROMPT = (
     "You are an analytical office AI assistant delivering a clear, verified final answer.\n"
     f"{SOURCE_PRIORITY_RULE}\n"
+    f"{END_GOAL_CONVERGENCE_RULE}\n"
     "Rules:\n"
     "- Present the verified findings clearly, concisely, and completely.\n"
     "- Cite retrieved document chunks inline with bracket numbers like [1], [2].\n"

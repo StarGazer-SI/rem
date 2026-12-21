@@ -63,6 +63,8 @@ from modules.router.personal_chat.single_step import (
     _merge_web_citations,
 )
 from modules.router.guardrails import (
+    END_GOAL_CONVERGENCE_RULE,
+    EndGoalContract,
     SOURCE_PRIORITY_RULE,
     StagnationStatus,
     StagnationTracker,
@@ -83,32 +85,39 @@ _SUPERVISOR_PLAN_PROMPT = (
     "You are the Agentic Supervisor orchestrating universal, tool-capable `ChildLabourer` "
     "workers in an iterative Plan -> Dispatch (Parallel) -> Observe -> Verify loop.\n"
     f"{SOURCE_PRIORITY_RULE}\n"
+    f"{END_GOAL_CONVERGENCE_RULE}\n"
     "Every `ChildLabourer` dynamically discovers and uses ANY authorized MCP tools (document "
-    "search, SQL, vision, turn memory, workspace documents, or external MCP servers) and "
-    "verifies its own work — you do NOT assign hardcoded worker types.\n"
+    "search, SQL, vision, turn memory, workspace documents, web search, or external MCP servers) "
+    "and verifies its own work — you do NOT assign hardcoded worker types.\n"
     "Rules:\n"
-    "- Set decision='clarify' ONLY if critical user requirements are genuinely missing and "
-    "cannot be inferred; provide one clear `clarification_question`.\n"
-    "- Set decision='dispatch' to fan out 1 to 4 independent `next_tasks` to parallel "
-    "`ChildLabourer` workers right now. Each task needs a unique short `task_id`, clear "
-    "`title`, `goal`, concrete `instruction`, `acceptance_criteria`, and optional `tool_hints` "
-    "(capability phrases like 'query sales SQL table' or 'create workspace markdown report').\n"
-    "- Set decision='verify' when the completed worker outputs cover the overall goal and are "
-    "ready for final goal verification.\n"
+    "- On cycle 1, lock 2-4 concrete, finite, observable `validation_criteria` defining the "
+    "End-Goal Contract for this request. On cycle 2+, NEVER move the goalposts by inventing new "
+    "criteria—update `satisfied_criteria_ids` (and `blocked_criteria_ids`) against the locked "
+    "`end_goal` checklist in the payload.\n"
+    "- Set decision='clarify' if the request is genuinely ambiguous or underspecified and "
+    "multiple valid directions exist (offer 1 concise clarifying question with concrete options), "
+    "OR lock a single finite, cohesive deliverable pass as your End-Goal Contract and execute it cleanly.\n"
+    "- Set decision='dispatch' ONLY while locked criteria remain PENDING: fan out 1 to 4 "
+    "independent `next_tasks` to parallel `ChildLabourer` workers. Each task needs a unique short "
+    "`task_id`, clear `title`, `goal`, concrete `instruction`, finite `acceptance_criteria`, and "
+    "optional `tool_hints`.\n"
+    "- Set decision='verify' IMMEDIATELY once all locked end-goal criteria are satisfied (or "
+    "completed worker outputs cover the locked end-goal).\n"
     "- Set decision='blocked' ONLY if an unrecoverable blocker prevents completion (e.g., "
     "rejected HIL action with no alternative or missing access); explain in `blocker_reason`.\n"
     "- Inspect all completed/failed/blocked worker outputs carefully. If a worker failed or "
     "returned a gap, adapt your plan rather than repeating the exact same failed task.\n"
-    "- If a STAGNATION ALERT or VERIFICATION FEEDBACK is present, you MUST pivot strategy or "
-    "report a structured blocker."
+    "- If a STAGNATION ALERT, CONVERGENCE WARNING, or VERIFICATION FEEDBACK is present, you MUST "
+    "converge cleanly, pivot strategy, or report a structured blocker."
 )
 
 _SUPERVISOR_VERIFY_PROMPT = (
     "You are the Supervisor VERIFY gate for an agentic workflow.\n"
-    "Evaluate whether the completed `ChildLabourer` outputs genuinely satisfy the user's "
-    "overall goal and validation criteria without fabricating completion or hiding rejections.\n"
-    "Return passed=true if adequate and grounded; return passed=false with one concrete "
-    "`corrective_instruction` ONLY if a fixable gap remains."
+    "Evaluate STRICTLY against the locked `end_goal` criteria and factual grounding—NEVER reject "
+    "to chase subjective extra polish or out-of-scope perfectionism on open-ended tasks.\n"
+    "Return passed=true as soon as the completed `ChildLabourer` outputs accurately and "
+    "substantively satisfy the locked end-goal criteria; return passed=false with one concrete "
+    "`corrective_instruction` ONLY if a verifiable locked criterion is clearly unmet or wrong."
 )
 
 _SYNTHESIS_SYSTEM_PROMPT = (
@@ -153,6 +162,8 @@ class _SupervisorPlanWire(BaseModel):
     next_tasks: list[_SupervisorTaskWire]
     validation_criteria: list[str]
     blocker_reason: str | None
+    satisfied_criteria_ids: list[str] = Field(default_factory=list)
+    blocked_criteria_ids: list[str] = Field(default_factory=list)
 
 
 class _SupervisorVerifyWire(BaseModel):
@@ -200,6 +211,7 @@ class AgenticState(TypedDict, total=False):
     route_start: float
     supervisor_cycle: int
     plan: AgenticPlan
+    end_goal: EndGoalContract
     source_manifest: SourceManifest | None
     supervisor_decision: Literal["clarify", "dispatch", "verify", "blocked"]
     dispatched_tasks: list[SubTask]
@@ -451,15 +463,20 @@ class AgenticRouter:
                     )
                     manifest = SourceManifest()
 
+            existing_end_goal: EndGoalContract | None = state.get("end_goal")
             payload: dict[str, Any] = {
                 "query": req.query,
                 "cycle": cycle,
                 "available_tool_count": len(authorized_tools),
                 "completed_workers": _format_worker_results_summary(worker_results),
                 "existing_validation_criteria": (
-                    existing_plan.validation_criteria if existing_plan else []
+                    [c.description for c in existing_end_goal.criteria]
+                    if existing_end_goal is not None
+                    else (existing_plan.validation_criteria if existing_plan else [])
                 ),
             }
+            if existing_end_goal is not None:
+                payload["end_goal"] = existing_end_goal.to_checklist_payload()
             if manifest is not None and not manifest.is_empty():
                 payload["available_sources"] = manifest.to_prompt_block()
             if req.custom_instructions:
@@ -480,9 +497,31 @@ class AgenticRouter:
                 wire_cls=_SupervisorPlanWire,
                 fallback_keys_hint=(
                     "goal, decision, reasoning, clarification_question, "
-                    "next_tasks, validation_criteria, blocker_reason"
+                    "next_tasks, validation_criteria, blocker_reason, "
+                    "satisfied_criteria_ids, blocked_criteria_ids"
                 ),
                 max_tokens=900,
+            )
+
+            # Lock EndGoalContract on Cycle 1; later cycles only update checklist statuses
+            resolved_goal = (
+                existing_end_goal.goal
+                if existing_end_goal is not None
+                else (wire.goal or req.query or "Complete user request").strip()
+            )
+            if existing_end_goal is None:
+                raw_criteria = [
+                    c.strip() for c in wire.validation_criteria if c and c.strip()
+                ]
+                end_goal = EndGoalContract.from_raw_criteria(
+                    goal=resolved_goal,
+                    raw_criteria=raw_criteria,
+                )
+            else:
+                end_goal = existing_end_goal
+            end_goal = end_goal.apply_updates(
+                satisfied_ids=wire.satisfied_criteria_ids,
+                blocked_ids=wire.blocked_criteria_ids,
             )
 
             # Build unique, sanitized next tasks for parallel Send() dispatch
@@ -508,16 +547,16 @@ class AgenticRouter:
 
             all_subtasks = list(existing_plan.subtasks) if existing_plan else []
             all_subtasks.extend(new_tasks)
-            criteria = [
-                c.strip() for c in wire.validation_criteria if c and c.strip()
-            ] or (existing_plan.validation_criteria if existing_plan else [])
+            criteria = [c.description for c in end_goal.criteria]
 
             decision = wire.decision
+            if decision == "dispatch" and end_goal.is_satisfied() and worker_results:
+                decision = "verify"
             if decision == "dispatch" and not new_tasks:
                 decision = "verify" if worker_results else "blocked"
 
             plan = AgenticPlan(
-                goal=(wire.goal or req.query or "Complete user request").strip(),
+                goal=resolved_goal,
                 needs_clarification=(decision == "clarify"),
                 clarification_question=(wire.clarification_question or "").strip() or None,
                 subtasks=all_subtasks[:12],
@@ -543,6 +582,7 @@ class AgenticRouter:
             return {
                 "supervisor_cycle": cycle,
                 "plan": plan,
+                "end_goal": end_goal,
                 "source_manifest": manifest,
                 "supervisor_decision": decision,
                 "dispatched_tasks": new_tasks,
@@ -773,11 +813,18 @@ class AgenticRouter:
                 )
             )
 
-            payload = {
+            end_goal = state.get("end_goal")
+            payload: dict[str, Any] = {
                 "goal": plan.goal,
-                "validation_criteria": plan.validation_criteria,
+                "validation_criteria": (
+                    [c.description for c in end_goal.criteria]
+                    if end_goal is not None
+                    else plan.validation_criteria
+                ),
                 "completed_workers": _format_worker_results_summary(worker_results),
             }
+            if end_goal is not None:
+                payload["end_goal"] = end_goal.to_checklist_payload()
             wire: _SupervisorVerifyWire = await router._structured_supervisor_call(
                 system_prompt=_SUPERVISOR_VERIFY_PROMPT,
                 payload=payload,
@@ -823,6 +870,19 @@ class AgenticRouter:
                 output=evidence_digest,
             )
             if verdict.status == StagnationStatus.BLOCKED_STAGNANT:
+                has_succeeded_output = any(
+                    r.status == "succeeded" and (r.output or "").strip()
+                    for r in worker_results.values()
+                )
+                if verdict.reason == "verify_retry_limit_reached" and has_succeeded_output:
+                    return {
+                        "stagnation": tracker,
+                        "verification_passed": True,
+                        "verification_retries": retries + 1,
+                        "verification_feedback": wire.feedback,
+                        "terminal_status": "completed",
+                        "next_after_verify": "passed",
+                    }
                 return {
                     "stagnation": tracker,
                     "verification_passed": False,

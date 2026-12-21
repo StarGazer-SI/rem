@@ -714,6 +714,15 @@ class ChatOrchestratorService:
                     model_name=model_name,
                     status=RunStatus.RUNNING,
                 )
+                # Anchor the new turn on the active branch immediately so even an abrupt
+                # cancel or server kill never causes the turn to vanish on hard refresh.
+                if hasattr(agent_repo, "update_conversation_after_turn"):
+                    await agent_repo.update_conversation_after_turn(
+                        conversation_id=conversation_id,
+                        active_leaf_message_id=assistant_msg.id,
+                        status=ConversationStatus.ACTIVE,
+                        increment_turn_count=False,
+                    )
                 await db.commit()
             except Exception:
                 await db.rollback()
@@ -866,6 +875,15 @@ class ChatOrchestratorService:
                     model_name=model_name,
                     status=RunStatus.RUNNING,
                 )
+                # Anchor the new turn on the active branch immediately so even an abrupt
+                # cancel or server kill never causes the turn to vanish on hard refresh.
+                if hasattr(agent_repo, "update_conversation_after_turn"):
+                    await agent_repo.update_conversation_after_turn(
+                        conversation_id=conversation_id,
+                        active_leaf_message_id=assistant_msg.id,
+                        status=ConversationStatus.ACTIVE,
+                        increment_turn_count=False,
+                    )
                 await db.commit()
             except Exception:
                 await db.rollback()
@@ -1713,19 +1731,35 @@ class ChatOrchestratorService:
         except asyncio.CancelledError:
             logger.info("Detached agent run={} explicitly cancelled.", run_id)
             partial_answer = "".join(answer_tokens).strip()
-            await self._finalize_terminated_run(
-                run_id=run_id,
-                assistant_message_id=assistant_message_id,
-                partial_answer=partial_answer,
-                msg_status=MessageStatus.CANCELLED,
-                run_status=RunStatus.CANCELLED,
-                error_message="Cancelled by user.",
-                start_ts=start_ts,
-            )
+            try:
+                await asyncio.shield(
+                    self._finalize_terminated_run(
+                        run_id=run_id,
+                        conversation_id=conversation_id,
+                        assistant_message_id=assistant_message_id,
+                        partial_answer=partial_answer,
+                        msg_status=MessageStatus.CANCELLED,
+                        run_status=RunStatus.CANCELLED,
+                        error_message="Cancelled by user.",
+                        start_ts=start_ts,
+                        route=selected_route,
+                        increment_turn_count=increment_turn_count,
+                        raw_citations=raw_citations,
+                    )
+                )
+            except asyncio.CancelledError:
+                pass
             await handle.publish(
                 event="error",
                 route=None,
-                data={"code": "RUN_CANCELLED", "message": "Generation cancelled by user."},
+                data={
+                    "code": "RUN_CANCELLED",
+                    "message": "Generation cancelled by user.",
+                    "run_id": str(run_id),
+                    "user_message_id": str(user_message_id),
+                    "assistant_message_id": str(assistant_message_id),
+                    "partial_answer": partial_answer,
+                },
             )
             await handle.mark_finished(None)
             raise
@@ -1755,6 +1789,7 @@ class ChatOrchestratorService:
             )
             await self._finalize_terminated_run(
                 run_id=run_id,
+                conversation_id=conversation_id,
                 assistant_message_id=assistant_message_id,
                 partial_answer=partial_answer,
                 msg_status=MessageStatus.FAILED,
@@ -1763,6 +1798,8 @@ class ChatOrchestratorService:
                 start_ts=start_ts,
                 route=selected_route,
                 checkpoint_state=error_checkpoint,
+                increment_turn_count=increment_turn_count,
+                raw_citations=raw_citations,
             )
             await handle.publish(
                 event="error",
@@ -1781,6 +1818,7 @@ class ChatOrchestratorService:
         self,
         *,
         run_id: UUID,
+        conversation_id: UUID | None = None,
         assistant_message_id: UUID,
         partial_answer: str,
         msg_status: MessageStatus,
@@ -1789,19 +1827,38 @@ class ChatOrchestratorService:
         start_ts: float,
         route: PipelineRoute | None = None,
         checkpoint_state: dict[str, Any] | None = None,
+        increment_turn_count: bool = True,
+        raw_citations: list[dict[str, Any]] | None = None,
     ) -> None:
-        """Short-lived cleanup transaction marking cancelled/failed, saving resumable checkpoint & releasing locks."""
+        """Short-lived cleanup transaction marking cancelled/failed, anchoring active leaf, saving partial citations & releasing locks."""
         try:
             session_factory = self._require_session_factory()
             async with session_factory() as db:
                 repo = AgentRunRepository(db=db)
+                terminated_meta: dict[str, Any] = {
+                    "run_id": str(run_id),
+                    "interrupted": True,
+                    "cancelled": msg_status == MessageStatus.CANCELLED,
+                }
+                if route is not None:
+                    terminated_meta["route"] = route.value
                 await repo.update_message(
                     message_id=assistant_message_id,
                     updates={
                         "content": partial_answer,
                         "status": msg_status,
+                        "token_count": count_tokens(partial_answer) if partial_answer else 0,
+                        "metadata_json": terminated_meta,
                     },
                 )
+                if raw_citations:
+                    try:
+                        await repo.bulk_create_citations(
+                            message_id=assistant_message_id,
+                            citations=raw_citations,
+                        )
+                    except Exception:
+                        pass
                 run_updates: dict[str, Any] = {
                     "status": run_status,
                     "error_message": error_message,
@@ -1816,6 +1873,13 @@ class ChatOrchestratorService:
                     run_id=run_id,
                     updates=run_updates,
                 )
+                if conversation_id is not None and hasattr(repo, "update_conversation_after_turn"):
+                    await repo.update_conversation_after_turn(
+                        conversation_id=conversation_id,
+                        active_leaf_message_id=assistant_message_id,
+                        status=ConversationStatus.ACTIVE,
+                        increment_turn_count=increment_turn_count,
+                    )
                 await repo.release_document_locks_for_run(run_id=run_id)
                 await db.commit()
         except Exception as exc:

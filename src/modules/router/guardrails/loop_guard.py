@@ -227,24 +227,32 @@ def evaluate_tool_loop_guard(
     actor_id: str,
     tool_name: str,
     arguments: Any,
+    resource_key: str | None = None,
     success: bool,
     output: Any = None,
     error: str | None = None,
 ) -> ToolLoopDirective:
     """Evaluate one tool call against ``StagnationTracker`` under completion-first rules.
 
-    Reusable across Phase 1 personal chat (`SingleStepRouter`, `ChildLabourer`) and
-    Phase 2+ workspace / group channel agents:
+    Reusable across Phase 1 personal chat (`SingleStepRouter`, `ChildLabourer`, `CoAuthorAgent`)
+    and Phase 2+ workspace / group channel agents:
     - ``OK``: productive progress -> keep tools enabled until the model decides to stop.
-    - ``WARN_REPETITIVE``: repeated identical call/error -> inject observer nudge so the model
-      pivots strategy OR stops and reports to the user.
+    - ``WARN_REPETITIVE``: repeated identical call/error or same-resource write churn -> inject
+      observer nudge so the model pivots strategy OR stops and reports to the user.
     - ``BLOCKED_STAGNANT`` / ``SOFT_CHECKPOINT``: stop calling tools and force one final
       synthesis round so the model reports findings & blockers cleanly.
     """
+    derived_resource = resource_key
+    if derived_resource is None and isinstance(arguments, dict):
+        raw_doc_id = arguments.get("document_id")
+        if raw_doc_id:
+            derived_resource = str(raw_doc_id)
+
     verdict = tracker.record_and_evaluate(
         actor_id=actor_id,
         action_type="tool_call",
         target_name=tool_name,
+        resource_key=derived_resource,
         arguments=arguments,
         success=success,
         error=error,

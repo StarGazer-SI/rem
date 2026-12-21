@@ -47,6 +47,8 @@ from modules.router.personal_chat.single_step import (
     _sync_web_disabled_flag,
 )
 from modules.router.guardrails import (
+    END_GOAL_CONVERGENCE_RULE,
+    EndGoalContract,
     SOURCE_PRIORITY_RULE,
     StagnationStatus,
     StagnationTracker,
@@ -67,24 +69,29 @@ _PLAN_STEP_SYSTEM_PROMPT = (
     "You are a universal ReAct task worker (`ChildLabourer`) operating in a "
     "Plan -> Discover Tools -> Act -> Observe -> Verify loop.\n"
     f"{SOURCE_PRIORITY_RULE}\n"
+    f"{END_GOAL_CONVERGENCE_RULE}\n"
     "Rules:\n"
-    "- Decide your next step based on the task goal, acceptance criteria, grounded chunks, "
-    "and all prior observations.\n"
-    "- Set decision='act' when you need to call one or more MCP tools (search documents, "
-    "expand context, run SQL, inspect images, inspect past turns, edit workspace docs, or "
-    "call external tools). Provide 1-3 short, action-oriented `tool_thoughts` describing "
-    "the exact tool capability you need right now.\n"
-    "- Set decision='verify' when your gathered evidence is sufficient to satisfy the goal "
-    "and acceptance criteria; provide your complete, grounded `draft_answer` preserving "
+    "- On cycle 1, define 2-4 concrete, finite, observable `end_goal_criteria` that specify "
+    "exactly what completes this task (never open-ended perfectionist loops). Once locked on "
+    "cycle 1, do NOT move the goalposts on later cycles.\n"
+    "- On every cycle, inspect `end_goal` checklist in the payload, list every criterion ID "
+    "(e.g., 'c1', 'c2') already fulfilled by observed evidence in `satisfied_criteria_ids` (or "
+    "`blocked_criteria_ids` if unrecoverably blocked), and check what remains PENDING.\n"
+    "- Set decision='act' ONLY while at least one locked criterion is still PENDING and needs "
+    "one or more MCP tools. Provide 1-3 short, action-oriented `tool_thoughts` describing the "
+    "exact tool capability needed right now.\n"
+    "- Set decision='verify' IMMEDIATELY once all locked end-goal criteria are satisfied (or "
+    "gathered evidence is sufficient); provide your complete, grounded `draft_answer` preserving "
     "exact numbers, dates, IDs, and inline [1]/[2] citations, written naturally for the end user "
     "(never mention internal turn numbers like 'Turn #1', raw tool names like `run_duckdb_sql`, "
-    "internal route/worker names, or storage URIs).\n"
+    "internal route/worker names, or storage URIs). For open-ended tasks, briefly mention 1-2 "
+    "optional follow-up directions the user can request next.\n"
     "- Set decision='blocked' ONLY if an unrecoverable blocker prevents completion (e.g., "
     "missing permissions, rejected HIL approval with no alternative, or missing required "
     "source data); provide a clear `blocker_reason`.\n"
-    "- If a STAGNATION ALERT or VERIFICATION FEEDBACK is present, you MUST change strategy "
-    "(new arguments, different tool, or report a structured blocker). NEVER repeat the same "
-    "failing or no-op call."
+    "- If a STAGNATION ALERT, CONVERGENCE WARNING, or VERIFICATION FEEDBACK is present, you MUST "
+    "either converge immediately to `verify` (if the end-goal is met) or pivot strategy. NEVER "
+    "repeat the same failing or redundant write/read call."
 )
 
 _ACT_SYSTEM_PROMPT = (
@@ -100,12 +107,12 @@ _ACT_SYSTEM_PROMPT = (
 _VERIFY_SYSTEM_PROMPT = (
     "You are the VERIFY gate of a ReAct task worker.\n"
     "Rules:\n"
-    "- Check whether `draft_answer` and the observed evidence genuinely satisfy the task "
-    "goal and every acceptance criterion without fabricating facts or hiding failures.\n"
-    "- Set passed=true if accurate, grounded, and complete.\n"
-    "- Set passed=false ONLY when there is a concrete, fixable gap or unverified claim, "
-    "and provide one actionable `adjustment_instruction` explaining what to fetch, verify, "
-    "or correct next."
+    "- Judge STRICTLY against the locked `end_goal` criteria and factual grounding—NEVER invent "
+    "new out-of-scope perfectionist requirements or ask for endless extra polish on open-ended tasks.\n"
+    "- Set passed=true as soon as `draft_answer` and observed evidence accurately, substantively, "
+    "and honestly fulfill the locked end-goal criteria.\n"
+    "- Set passed=false ONLY when a concrete, verifiable locked criterion is clearly unmet, "
+    "factually wrong, or missing required evidence, and provide one concrete `adjustment_instruction`."
 )
 
 
@@ -124,6 +131,18 @@ class _PlanStepWire(BaseModel):
     )
     blocker_reason: str | None = Field(
         description="Structured explanation when decision='blocked', else null."
+    )
+    end_goal_criteria: list[str] = Field(
+        default_factory=list,
+        description="Cycle 1 ONLY: 2-4 concrete, finite Done Criteria for this task; [] on cycle 2+.",
+    )
+    satisfied_criteria_ids: list[str] = Field(
+        default_factory=list,
+        description="IDs from locked end_goal.criteria (e.g. ['c1', 'c2']) now satisfied.",
+    )
+    blocked_criteria_ids: list[str] = Field(
+        default_factory=list,
+        description="IDs from locked end_goal.criteria that are unrecoverably blocked.",
     )
 
 
@@ -148,6 +167,7 @@ class ChildLabourerState(TypedDict, total=False):
     task: ChildLabourerInput
     started_at: float
     cycle_count: int
+    end_goal: EndGoalContract
     decision: Literal["act", "verify", "blocked"]
     current_reasoning: str
     tool_thoughts: list[str]
@@ -389,6 +409,7 @@ class ChildLabourer:
                 )
             )
 
+            existing_end_goal: EndGoalContract | None = state.get("end_goal")
             payload: dict[str, Any] = {
                 "task_id": task.task_id,
                 "title": task.title,
@@ -402,6 +423,8 @@ class ChildLabourer:
                 "context": worker._build_context_sections(task, chunks),
                 "observations": _format_observations_block(observations),
             }
+            if existing_end_goal is not None:
+                payload["end_goal"] = existing_end_goal.to_checklist_payload()
             if stagnation_warning:
                 payload["stagnation_alert"] = stagnation_warning
             if verification_feedback:
@@ -411,8 +434,24 @@ class ChildLabourer:
                 system_prompt=_PLAN_STEP_SYSTEM_PROMPT,
                 user_payload=payload,
                 wire_cls=_PlanStepWire,
-                fallback_keys_hint="decision, reasoning, tool_thoughts, draft_answer, blocker_reason",
+                fallback_keys_hint=(
+                    "decision, reasoning, tool_thoughts, draft_answer, blocker_reason, "
+                    "end_goal_criteria, satisfied_criteria_ids, blocked_criteria_ids"
+                ),
                 max_tokens=900,
+            )
+
+            # Lock the EndGoalContract once on Cycle 1; later cycles only update checklist statuses
+            if existing_end_goal is None:
+                end_goal = EndGoalContract.from_raw_criteria(
+                    goal=task.goal,
+                    raw_criteria=wire.end_goal_criteria or task.acceptance_criteria,
+                )
+            else:
+                end_goal = existing_end_goal
+            end_goal = end_goal.apply_updates(
+                satisfied_ids=wire.satisfied_criteria_ids,
+                blocked_ids=wire.blocked_criteria_ids,
             )
 
             decision = wire.decision
@@ -422,6 +461,12 @@ class ChildLabourer:
 
             draft_answer = (wire.draft_answer or "").strip() or state.get("draft_answer", "")
             blocker_reason = (wire.blocker_reason or "").strip() or None
+
+            # Deterministic break: if all locked end-goal criteria are already satisfied, stop acting
+            if decision == "act" and end_goal.is_satisfied() and (draft_answer or observations):
+                decision = "verify"
+                if not draft_answer and observations:
+                    draft_answer = observations[-1].output[:2500]
 
             _emit_event(
                 RouterStreamEvent(
@@ -434,6 +479,7 @@ class ChildLabourer:
                         "decision": decision,
                         "reasoning": wire.reasoning[:400],
                         "tool_thoughts": thoughts,
+                        "end_goal_resolved": end_goal.is_resolved(),
                         "latency_ms": (time.perf_counter() - step_start) * 1000,
                     },
                 )
@@ -442,6 +488,7 @@ class ChildLabourer:
             return {
                 "started_at": started_at,
                 "cycle_count": cycle_count,
+                "end_goal": end_goal,
                 "decision": decision,
                 "current_reasoning": wire.reasoning,
                 "tool_thoughts": thoughts,
@@ -940,10 +987,16 @@ class ChildLabourer:
             hit_soft_checkpoint = False
 
             for obs in recent:
+                res_key = (
+                    str(obs.arguments.get("document_id"))
+                    if isinstance(obs.arguments, dict) and obs.arguments.get("document_id")
+                    else None
+                )
                 verdict = tracker.record_and_evaluate(
                     actor_id=task.task_id,
                     action_type="tool_call" if obs.tool_name else "plan_step",
                     target_name=obs.tool_name or "reasoning",
+                    resource_key=res_key,
                     arguments=obs.arguments,
                     success=obs.success,
                     error=obs.error,
@@ -1072,13 +1125,20 @@ class ChildLabourer:
                 )
             )
 
+            end_goal = state.get("end_goal")
             payload = {
                 "goal": task.goal,
                 "instruction": task.instruction,
-                "acceptance_criteria": task.acceptance_criteria,
+                "acceptance_criteria": (
+                    [c.description for c in end_goal.criteria]
+                    if end_goal is not None
+                    else task.acceptance_criteria
+                ),
                 "draft_answer": draft,
                 "observations": _format_observations_block(observations),
             }
+            if end_goal is not None:
+                payload["end_goal"] = end_goal.to_checklist_payload()
             wire: _VerifyWorkWire = await worker._structured_call(
                 system_prompt=_VERIFY_SYSTEM_PROMPT,
                 user_payload=payload,
@@ -1110,9 +1170,12 @@ class ChildLabourer:
                     "next_after_verify": "passed",
                 }
 
-            # Track verify retries using evidence digest so zero-progress oscillation stops cleanly
+            # Track verify retries without cycle numbers so oscillation/perfectionism stops cleanly
             evidence_digest = canonical_hash(
-                [(o.cycle, o.tool_name, o.success, o.output[:200], o.error) for o in observations]
+                [
+                    (o.tool_name, o.success, canonical_hash(o.arguments), o.output[:200], o.error)
+                    for o in observations
+                ]
             )
             verdict = tracker.record_and_evaluate(
                 actor_id=task.task_id,
@@ -1123,6 +1186,24 @@ class ChildLabourer:
                 output=evidence_digest,
             )
             if verdict.status == StagnationStatus.BLOCKED_STAGNANT:
+                # If we hit verify retry convergence on a substantive draft (or locked end-goal is
+                # already satisfied), accept the best completed draft rather than discarding it.
+                converged_with_draft = len(draft) >= 20 and (
+                    verdict.reason == "verify_retry_limit_reached"
+                    or (
+                        verdict.reason == "zero_progress_oscillation"
+                        and end_goal is not None
+                        and end_goal.is_satisfied()
+                    )
+                )
+                if converged_with_draft:
+                    return {
+                        "stagnation": tracker,
+                        "verification_passed": True,
+                        "verification_feedback": wire.feedback,
+                        "status": "succeeded",
+                        "next_after_verify": "passed",
+                    }
                 return {
                     "stagnation": tracker,
                     "verification_passed": False,
