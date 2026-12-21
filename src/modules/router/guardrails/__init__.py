@@ -1,6 +1,7 @@
 from modules.router.guardrails.loop_guard import (
     COMPLETION_FIRST_STOPPING_RULE,
     SOURCE_PRIORITY_RULE,
+    StreamToolCallAccumulator,
     ToolLoopDirective,
     build_final_synthesis_blocker_prompt,
     evaluate_tool_loop_guard,
@@ -26,6 +27,7 @@ __all__ = [
     "StagnationStatus",
     "StagnationTracker",
     "StagnationVerdict",
+    "StreamToolCallAccumulator",
     "ToolLoopDirective",
     "build_final_synthesis_blocker_prompt",
     "canonical_hash",

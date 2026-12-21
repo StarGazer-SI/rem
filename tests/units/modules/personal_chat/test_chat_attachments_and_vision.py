@@ -682,3 +682,251 @@ async def test_query_router_and_snapshot_direct_vision_no_tool_no_rag() -> None:
     assert "[Attached File: notes.md]" in sys_prompt
     assert "Launch date is May 15." in sys_prompt
     assert "No document chunks were retrieved" not in sys_prompt
+
+
+@pytest.mark.asyncio
+async def test_gemini_auto_inlines_base64_and_single_step_image_error_and_citation_handling(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from modules.mcp_server.resources.image_vision.repository import (
+        requires_base64_image_delivery,
+        should_inline_vlm_image,
+    )
+    from modules.rag.retriever.schema import RetrievedChunk
+    from modules.router.personal_chat.single_step import (
+        _GENERATION_ERROR_FALLBACK_ANSWER,
+        _NO_EVIDENCE_FALLBACK_ANSWER,
+    )
+
+    # 1. Gemini OpenAI-compat endpoint forces base64 in "auto" mode even with public Supabase S3
+    monkeypatch.setattr(settings, "VLM_IMAGE_DELIVERY", "auto")
+    monkeypatch.setattr(
+        settings,
+        "S3_ENDPOINT_URL",
+        "https://example.storage.supabase.co/storage/v1/s3",
+    )
+    monkeypatch.setattr(settings, "S3_PUBLIC_ENDPOINT_URL", None)
+    assert requires_base64_image_delivery(
+        "https://generativelanguage.googleapis.com/v1beta/openai/"
+    )
+    assert (
+        should_inline_vlm_image(
+            provider_url="https://generativelanguage.googleapis.com/v1beta/openai/"
+        )
+        is True
+    )
+    assert should_inline_vlm_image(provider_url="https://api.openai.com/v1") is False
+
+    unrelated_chunk = RetrievedChunk(
+        chunk_id=uuid4(),
+        document_id=uuid4(),
+        content="Unrelated figure from older PDF.",
+        source="Copy of 1804.01189v2.pdf",
+        page=4,
+        chunk_type="image",
+        score=0.72,
+    )
+    img_attachment = InlineImageAttachment(
+        filename="diagram.png",
+        mime_type="image/png",
+        image_url="data:image/png;base64,AAAA",
+    )
+
+    # 2. LLM generation error is NEVER masked as _NO_EVIDENCE_FALLBACK_ANSWER and emits 0 citations
+    failing_client = MagicMock()
+    failing_client.chat.completions.create = AsyncMock(
+        side_effect=RuntimeError("400 Invalid image URL")
+    )
+    ss_fail = SingleStepRouter(client=failing_client)
+    fail_events = [
+        ev
+        async for ev in ss_fail.stream(
+            SingleStepRequest(
+                query="Can you explain to me the diagram.",
+                chunks=[unrelated_chunk],
+                inline_images=[img_attachment],
+            )
+        )
+    ]
+    done_fail = [ev for ev in fail_events if ev.event == "done"][-1]
+    assert done_fail.data["model_answer"] == _GENERATION_ERROR_FALLBACK_ANSWER
+    assert done_fail.data["model_answer"] != _NO_EVIDENCE_FALLBACK_ANSWER
+    assert not any(ev.event == "citations" for ev in fail_events)
+    assert done_fail.data["citations"] == []
+
+    # 3. Direct image answer without [N] PDF citations omits unrelated background PDF sources
+    async def _ok_stream(**kwargs):
+        async def _gen():
+            yield SimpleNamespace(
+                choices=[
+                    SimpleNamespace(
+                        delta=SimpleNamespace(
+                            content="This diagram shows an Inference Server communicating over HTTP with three clients.",
+                            tool_calls=None,
+                        )
+                    )
+                ]
+            )
+
+        return _gen()
+
+    ok_client = MagicMock()
+    ok_client.chat.completions.create = AsyncMock(side_effect=_ok_stream)
+    ss_ok = SingleStepRouter(client=ok_client)
+    ok_req = SingleStepRequest(
+        query="Can you explain to me the diagram.",
+        chunks=[unrelated_chunk],
+        inline_images=[img_attachment],
+    )
+    assert "### Directly Attached Image(s)" in ss_ok._build_system_prompt(
+        ok_req, chunks=[unrelated_chunk]
+    )
+    ok_events = [ev async for ev in ss_ok.stream(ok_req)]
+    done_ok = [ev for ev in ok_events if ev.event == "done"][-1]
+    assert "Inference Server" in done_ok.data["model_answer"]
+    assert done_ok.data["citations"] == []
+    assert done_ok.data["grounded"] is True
+
+
+def test_stream_tool_call_accumulator_and_cross_provider_schema_sanitization() -> None:
+    from modules.mcp_server.tool_retrieval.schema import sanitize_openai_parameters_schema
+    from modules.router.guardrails import StreamToolCallAccumulator
+
+    # Case 1: Gemini parallel tool calls all arriving on index=0 (or None) with distinct IDs
+    acc = StreamToolCallAccumulator()
+    acc.feed(
+        [
+            SimpleNamespace(
+                index=0,
+                id="call_a",
+                function=SimpleNamespace(
+                    name="inspect_image",
+                    arguments='{"asset_key": "s3://b/1.png", "question": "q1"}',
+                ),
+            )
+        ]
+    )
+    acc.feed(
+        [
+            SimpleNamespace(
+                index=0,
+                id="call_b",
+                function=SimpleNamespace(
+                    name="inspect_image",
+                    arguments='{"asset_key": "s3://b/2.png", "question": "q2"}',
+                ),
+            )
+        ]
+    )
+    calls = acc.to_openai_tool_calls()
+    assert len(calls) == 2
+    assert calls[0]["function"]["name"] == "inspect_image"
+    assert calls[1]["function"]["name"] == "inspect_image"
+    assert '"s3://b/1.png"' in calls[0]["function"]["arguments"]
+    assert '"s3://b/2.png"' in calls[1]["function"]["arguments"]
+
+    # Case 2: Ollama/Gemini parallel calls with index=None & id=None and complete JSON objects
+    acc_noid = StreamToolCallAccumulator()
+    acc_noid.feed(
+        [
+            SimpleNamespace(
+                index=None,
+                id=None,
+                function=SimpleNamespace(name="inspect_image", arguments='{"a": 1}'),
+            ),
+            SimpleNamespace(
+                index=None,
+                id=None,
+                function=SimpleNamespace(name="inspect_prev_turns", arguments='{"b": 2}'),
+            ),
+        ]
+    )
+    calls_noid = acc_noid.to_openai_tool_calls()
+    assert [c["function"]["name"] for c in calls_noid] == [
+        "inspect_image",
+        "inspect_prev_turns",
+    ]
+
+    # Case 3: Repeated full tool name on continuation chunk does NOT concatenate into name+name
+    acc_rep = StreamToolCallAccumulator()
+    acc_rep.feed(
+        [
+            SimpleNamespace(
+                index=0,
+                id="c1",
+                function=SimpleNamespace(name="inspect_image", arguments='{"a":'),
+            )
+        ]
+    )
+    acc_rep.feed(
+        [
+            SimpleNamespace(
+                index=0,
+                id="c1",
+                function=SimpleNamespace(name="inspect_image", arguments=' 1}'),
+            )
+        ]
+    )
+    calls_rep = acc_rep.to_openai_tool_calls()
+    assert len(calls_rep) == 1
+    assert calls_rep[0]["function"]["name"] == "inspect_image"
+    assert calls_rep[0]["function"]["arguments"] == '{"a": 1}'
+
+    # Case 4: Cross-provider schema sanitizer flattens Pydantic v2 anyOf nullable fields
+    raw_pydantic_schema = {
+        "type": "object",
+        "title": "WebSearchArgs",
+        "additionalProperties": False,
+        "properties": {
+            "query": {"type": "string", "title": "Query"},
+            "time_range": {
+                "anyOf": [{"enum": ["d", "w", "m", "y"], "type": "string"}, {"type": "null"}],
+                "default": None,
+                "description": "Recency filter",
+            },
+        },
+        "required": ["query"],
+    }
+    clean = sanitize_openai_parameters_schema(raw_pydantic_schema)
+    assert "anyOf" not in str(clean)
+    assert "additionalProperties" not in clean
+    assert "title" not in clean
+    assert clean["properties"]["time_range"]["type"] == "string"
+    assert clean["properties"]["time_range"]["enum"] == ["d", "w", "m", "y"]
+
+    # Case 5: Gemini thinking-model extra_content (thought_signature) is preserved on tool_calls
+    acc_sig = StreamToolCallAccumulator()
+    acc_sig.feed(
+        [
+            SimpleNamespace(
+                index=0,
+                id="call_gem_1",
+                model_extra={"extra_content": {"google": {"thought_signature": "sig_abc123"}}},
+                function=SimpleNamespace(name="inspect_prev_turns", arguments='{"turn_numbers": [25]}'),
+            )
+        ]
+    )
+    gem_calls = acc_sig.to_openai_tool_calls()
+    assert gem_calls[0]["extra_content"] == {"google": {"thought_signature": "sig_abc123"}}
+
+
+@pytest.mark.asyncio
+async def test_inspect_prev_turns_accepts_turn_numbers_alias() -> None:
+    from modules.mcp_server.resources.turn_memory.tool import inspect_prev_turns_tool
+
+    fake_svc = MagicMock()
+    fake_svc.inspect_prev_turns = AsyncMock(return_value="ok")
+    res = await inspect_prev_turns_tool(
+        turn_ids=None,
+        turn_numbers=[25],
+        thread_id=None,
+        service=fake_svc,
+    )
+    assert res == "ok"
+    fake_svc.inspect_prev_turns.assert_awaited_once_with(
+        turn_ids=["25"],
+        thread_id=None,
+    )
+
+
+

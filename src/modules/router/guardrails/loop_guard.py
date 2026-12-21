@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import json
 from typing import Any
 
 from clients.web_search_client import WEB_TOOL_NAMES, is_web_search_available
@@ -47,6 +48,136 @@ def filter_active_openai_tools(
         for tool in openai_tools
         if str((tool.get("function") or {}).get("name") or "") not in WEB_TOOL_NAMES
     ]
+
+
+def _is_complete_json_object(raw: str) -> bool:
+    s = (raw or "").strip()
+    if not s or not (s.startswith("{") and s.endswith("}")):
+        return False
+    try:
+        return isinstance(json.loads(s), dict)
+    except (json.JSONDecodeError, ValueError):
+        return False
+
+
+class StreamToolCallAccumulator:
+    """Provider-agnostic accumulator for OpenAI-compatible streaming `delta.tool_calls`.
+
+    Handles all known provider quirks without corrupting tool names or JSON arguments:
+    - Standard OpenAI / Azure / OpenRouter (`index=0, 1, 2...` with incremental chunks).
+    - Google Gemini OpenAI-compat (`index=0` or `None` on every parallel call with distinct `id`s).
+    - Local Ollama / llama.cpp / vLLM (multiple complete calls emitted on `index=0` with no `id`).
+    - Gateways that repeat the full `function.name` on continuation chunks for the same call.
+    """
+
+    def __init__(self) -> None:
+        self._calls: list[dict[str, Any]] = []
+        self._by_id: dict[str, dict[str, Any]] = {}
+        self._by_index: dict[int, dict[str, Any]] = {}
+
+    @staticmethod
+    def _extract_extra_content(tc_delta: Any) -> dict[str, Any] | None:
+        extra = getattr(tc_delta, "extra_content", None)
+        if isinstance(extra, dict) and extra:
+            return dict(extra)
+        model_extra = getattr(tc_delta, "model_extra", None)
+        if isinstance(model_extra, dict):
+            nested = model_extra.get("extra_content")
+            if isinstance(nested, dict) and nested:
+                return dict(nested)
+        return None
+
+    def feed(self, tc_deltas: list[Any] | None) -> None:
+        for tc_delta in tc_deltas or []:
+            raw_idx = getattr(tc_delta, "index", None)
+            idx = int(raw_idx) if raw_idx is not None else 0
+            tc_id = str(getattr(tc_delta, "id", None) or "").strip()
+            fn = getattr(tc_delta, "function", None)
+            fn_name = str(getattr(fn, "name", None) or "") if fn is not None else ""
+            fn_args = str(getattr(fn, "arguments", None) or "") if fn is not None else ""
+            extra_content = self._extract_extra_content(tc_delta)
+
+            entry: dict[str, Any] | None = None
+
+            # 1. Exact ID match takes highest priority
+            if tc_id and tc_id in self._by_id:
+                entry = self._by_id[tc_id]
+            else:
+                existing = self._by_index.get(idx)
+                if existing is not None:
+                    # Distinct non-empty ID on same index (Gemini parallel tool-call quirk!)
+                    distinct_id = bool(tc_id and existing["id"] and tc_id != existing["id"])
+                    # New function name arriving after an already-complete JSON call (Ollama/Gemini quirk!)
+                    new_complete_call = bool(
+                        fn_name
+                        and existing["name"]
+                        and _is_complete_json_object(existing["arguments"])
+                    )
+                    if not distinct_id and not new_complete_call:
+                        entry = existing
+
+            if entry is None:
+                entry = {"id": tc_id, "name": "", "arguments": "", "extra_content": None}
+                self._calls.append(entry)
+                self._by_index[idx] = entry
+                if tc_id:
+                    self._by_id[tc_id] = entry
+            elif tc_id and not entry["id"]:
+                entry["id"] = tc_id
+                self._by_id[tc_id] = entry
+
+            if extra_content and not entry.get("extra_content"):
+                entry["extra_content"] = extra_content
+
+            if fn_name:
+                # Guard against gateways repeating the complete tool name on continuation chunks
+                if not entry["name"]:
+                    entry["name"] = fn_name
+                elif fn_name == entry["name"]:
+                    pass
+                else:
+                    entry["name"] += fn_name
+
+            if fn_args:
+                entry["arguments"] += fn_args
+
+    def has_calls(self) -> bool:
+        return bool(self._calls)
+
+    def to_openai_tool_calls(
+        self,
+        *,
+        id_prefix: str = "call",
+        start_offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        """Return OpenAI-format assistant `tool_calls` with guaranteed valid JSON arguments."""
+        payload: list[dict[str, Any]] = []
+        for pos, tc in enumerate(self._calls):
+            raw_args = (tc["arguments"] or "").strip()
+            if not raw_args:
+                safe_args = "{}"
+            else:
+                try:
+                    parsed = json.loads(raw_args)
+                    safe_args = (
+                        json.dumps(parsed, ensure_ascii=False)
+                        if isinstance(parsed, dict)
+                        else "{}"
+                    )
+                except (json.JSONDecodeError, ValueError):
+                    safe_args = "{}"
+            item: dict[str, Any] = {
+                "id": tc["id"] or f"{id_prefix}_{start_offset + pos}",
+                "type": "function",
+                "function": {
+                    "name": tc["name"].strip(),
+                    "arguments": safe_args,
+                },
+            }
+            if tc.get("extra_content"):
+                item["extra_content"] = tc["extra_content"]
+            payload.append(item)
+        return payload
 
 
 def filter_active_catalog_tools(

@@ -6,6 +6,87 @@ from pydantic import BaseModel, Field
 from modules.mcp_server.model import MCPApprovalMode, MCPToolRisk
 
 
+_UNSUPPORTED_SCHEMA_KEYS: frozenset[str] = frozenset(
+    {
+        "$schema",
+        "$defs",
+        "definitions",
+        "title",
+        "additionalProperties",
+        "default",
+        "exclusiveMinimum",
+        "exclusiveMaximum",
+    }
+)
+
+
+def sanitize_openai_parameters_schema(schema: dict[str, Any] | None) -> dict[str, Any]:
+    """Normalize Pydantic v2 JSON Schema into strict cross-provider OpenAI function schema.
+
+    Flattens nullable `anyOf`/`oneOf` unions (`[{"type": "string"}, {"type": "null"}]` ->
+    `{"type": "string"}`), resolves local `$ref` pointers, and strips keywords rejected by
+    strict OpenAI-compatible gateways (e.g., Google Gemini, Ollama, vLLM).
+    """
+    if not isinstance(schema, dict) or not schema:
+        return {"type": "object", "properties": {}}
+
+    defs = schema.get("$defs") or schema.get("definitions") or {}
+
+    def _clean(node: Any) -> Any:
+        if isinstance(node, list):
+            return [_clean(item) for item in node]
+        if not isinstance(node, dict):
+            return node
+
+        # Resolve local $ref
+        ref = node.get("$ref")
+        if isinstance(ref, str) and ref.startswith("#/"):
+            ref_name = ref.rsplit("/", 1)[-1]
+            target = defs.get(ref_name)
+            if isinstance(target, dict):
+                merged = dict(target)
+                for k, v in node.items():
+                    if k != "$ref":
+                        merged[k] = v
+                return _clean(merged)
+
+        # Flatten nullable anyOf / oneOf unions
+        for union_key in ("anyOf", "oneOf"):
+            variants = node.get(union_key)
+            if isinstance(variants, list) and variants:
+                non_null = [
+                    v
+                    for v in variants
+                    if not (isinstance(v, dict) and v.get("type") == "null")
+                ]
+                chosen = non_null[0] if non_null else {"type": "string"}
+                merged = dict(chosen) if isinstance(chosen, dict) else {"type": "string"}
+                for k, v in node.items():
+                    if k not in (union_key, "default", "title"):
+                        merged.setdefault(k, v)
+                return _clean(merged)
+
+        out: dict[str, Any] = {}
+        for k, v in node.items():
+            if k in _UNSUPPORTED_SCHEMA_KEYS:
+                continue
+            if k == "properties" and isinstance(v, dict):
+                out["properties"] = {pk: _clean(pv) for pk, pv in v.items()}
+            elif k == "items":
+                out["items"] = _clean(v)
+            else:
+                out[k] = _clean(v)
+        return out
+
+    cleaned = _clean(schema)
+    if not isinstance(cleaned, dict):
+        return {"type": "object", "properties": {}}
+    cleaned.setdefault("type", "object")
+    if cleaned.get("type") == "object":
+        cleaned.setdefault("properties", {})
+    return cleaned
+
+
 class ToolCatalogItem(BaseModel):
     """Canonical internal representation of an authorized MCP tool for indexing and routing."""
 
@@ -48,15 +129,13 @@ class ToolCatalogItem(BaseModel):
         }
 
     def to_openai_tool_schema(self) -> dict[str, Any]:
-        """OpenAI function-calling schema for single-tool argument binding."""
+        """Cross-provider OpenAI function-calling schema for tool argument binding."""
         return {
             "type": "function",
             "function": {
                 "name": self.tool_name,
                 "description": self.description,
-                "parameters": dict(
-                    self.input_schema or {"type": "object", "properties": {}}
-                ),
+                "parameters": sanitize_openai_parameters_schema(self.input_schema),
             },
         }
 

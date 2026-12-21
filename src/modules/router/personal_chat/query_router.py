@@ -67,7 +67,8 @@ _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _ROUTER_SYSTEM_INSTRUCTION = (
     "Classify the user's office chat query into the lightest capable route.\n"
     "Routes:\n"
-    "- snapshot: greetings, pleasantries, rephrasing, basic math, or static general knowledge needing no files/tools.\n"
+    "- snapshot: greetings, pleasantries, rephrasing, basic math, static general knowledge needing no files/tools, "
+    "OR explaining/reading/analyzing a directly attached image (`has_inline_images=true`) when the user is not asking to cross-reference uploaded documents.\n"
     "- single_step: direct question about internal docs, policies, tables, images, or prior thread details.\n"
     "- multi_step: comparing/synthesizing multiple documents, revisions, or iterative multi-tool investigation.\n"
     "- agentic: multi-deliverable workflows, drafting/editing workspace documents, or external side-effecting actions/HIL.\n"
@@ -78,7 +79,8 @@ _ROUTER_SYSTEM_INSTRUCTION = (
 _ROUTER_SYSTEM_INSTRUCTION_WITH_WEB = (
     "Classify the user's office chat query into the lightest capable route.\n"
     "Routes:\n"
-    "- snapshot: greetings, pleasantries, rephrasing, basic math, or timeless static general knowledge needing no files, web search, or tools.\n"
+    "- snapshot: greetings, pleasantries, rephrasing, basic math, timeless static general knowledge needing no files/web/tools, "
+    "OR explaining/reading/analyzing a directly attached image (`has_inline_images=true`) when the user is not asking to cross-reference uploaded documents.\n"
     "- single_step: direct question about internal docs, policies, tables, images, prior thread details, OR current/live web updates, recent news, real-time external facts, or a URL pasted by the user.\n"
     "- multi_step: comparing/synthesizing multiple documents or web sources, revisions, or iterative multi-tool investigation.\n"
     "- agentic: multi-deliverable workflows, drafting/editing workspace documents, or external side-effecting actions/HIL.\n"

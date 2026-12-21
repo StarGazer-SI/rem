@@ -91,14 +91,26 @@ class TestVLMImageDeliveryResolution:
         monkeypatch.setattr(repo_mod.settings, "S3_PUBLIC_ENDPOINT_URL", None)
         assert repo_mod.should_inline_vlm_image() is False
 
-        # Both private/VPC (self-hosted MinIO + self-hosted vLLM) -> presigned URL
-        monkeypatch.setattr(
-            repo_mod.settings, "S3_ENDPOINT_URL", "http://minio.corp.internal:9000"
-        )
-        monkeypatch.setattr(
-            repo_mod.settings, "VLM_PROVIDER_URL", "http://vllm.corp.internal:8000/v1"
-        )
-        assert repo_mod.should_inline_vlm_image() is False
+        # Local/self-hosted inference servers (Ollama, llama.cpp, VPC vLLM) ALWAYS inline base64 in auto mode
+        # regardless of whether S3 is local MinIO or public cloud S3 (works air-gapped & avoids URL fetch errors)
+        for local_vlm in (
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:8080/v1",
+            "http://host.docker.internal:11434/v1",
+            "http://vllm.corp.internal:8000/v1",
+        ):
+            monkeypatch.setattr(repo_mod.settings, "VLM_PROVIDER_URL", local_vlm)
+            monkeypatch.setattr(
+                repo_mod.settings, "S3_ENDPOINT_URL", "http://minio.corp.internal:9000"
+            )
+            assert repo_mod.should_inline_vlm_image() is True
+
+            monkeypatch.setattr(
+                repo_mod.settings,
+                "S3_ENDPOINT_URL",
+                "https://example.storage.supabase.co/storage/v1/s3",
+            )
+            assert repo_mod.should_inline_vlm_image() is True
 
         # Explicit overrides always win regardless of URLs
         monkeypatch.setattr(repo_mod.settings, "VLM_IMAGE_DELIVERY", "base64")

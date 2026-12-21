@@ -464,8 +464,13 @@ class AttachmentContextLoader:
         if s3 is None:
             return None
 
+        target_provider_url = (
+            settings.LLM_PROVIDER_URL
+            if settings.MAIN_LLM_SUPPORTS_VISION
+            else settings.resolved_vlm_provider_url
+        )
         try:
-            if should_inline_vlm_image():
+            if should_inline_vlm_image(provider_url=target_provider_url):
                 raw_bytes, content_type = await s3.download_bytes(candidate.storage_key)
                 if not raw_bytes:
                     return None

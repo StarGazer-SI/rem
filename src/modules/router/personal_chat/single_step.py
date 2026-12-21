@@ -38,6 +38,7 @@ from modules.rag.corrective_retrieval import (
     CorrectiveRetriever,
     SourceManifest,
 )
+from modules.rag.document_source.schema import extract_cited_indices
 from modules.rag.retriever.asset_hydrator import AssetHydrator
 from modules.rag.retriever.document_reranker import DocumentReranker
 from modules.rag.retriever.document_retriever import DocumentRetriever
@@ -46,6 +47,7 @@ from modules.router.guardrails import (
     COMPLETION_FIRST_STOPPING_RULE,
     SOURCE_PRIORITY_RULE,
     StagnationTracker,
+    StreamToolCallAccumulator,
     evaluate_tool_loop_guard,
     filter_active_openai_tools,
 )
@@ -68,6 +70,13 @@ _MAX_TOOL_RESULT_CHARS = 12_000
 _NO_EVIDENCE_FALLBACK_ANSWER = (
     "I couldn't find strong supporting evidence in your internal documents for this question. "
     "Please verify the relevant files are uploaded or share more details so I can help."
+)
+_GENERATION_ERROR_FALLBACK_ANSWER = (
+    "I ran into an error while generating a response. Please try again, or verify your "
+    "model and attachment settings."
+)
+_RATE_LIMIT_ERROR_FALLBACK_ANSWER = (
+    "The AI provider is temporarily rate-limited. Please wait a moment and try again."
 )
 
 _GROUNDED_SYSTEM_DIRECTIVE = (
@@ -122,6 +131,7 @@ class SingleStepState(TypedDict, total=False):
     force_final_synthesis: bool
     tool_traces: list[ToolCallTrace]
     answer_parts: list[str]
+    generation_error: str | None
     response: SingleStepResponse
 
 
@@ -494,6 +504,17 @@ class SingleStepRouter:
         sections: list[str] = [_GROUNDED_SYSTEM_DIRECTIVE]
 
         has_inline_evidence = bool(request.inline_documents or request.inline_images)
+        if request.inline_images:
+            img_names = ", ".join(img.filename for img in request.inline_images[:5])
+            sections.append(
+                "### Directly Attached Image(s)\n"
+                f"The user attached image(s) directly in this message ({img_names}). "
+                "They are ALREADY visible in your current vision input—do NOT call `inspect_image` "
+                "for directly attached images (only use `inspect_image` for `s3_asset_key` figures "
+                "from retrieved documents). For earlier turns or previously discussed images, use "
+                "Conversation Memory or `inspect_prev_turns`. Ignore any retrieved background "
+                "document chunks that are unrelated to the user's question, and do NOT cite them."
+            )
         if not chunks and not has_inline_evidence:
             if manifest_block:
                 sections.append(_MANIFEST_INSPECTION_ADDENDUM)
@@ -735,7 +756,7 @@ class SingleStepRouter:
             )
 
             round_text: list[str] = []
-            accumulated_calls: dict[int, dict[str, str]] = {}
+            tool_acc = StreamToolCallAccumulator()
 
             try:
                 stream = await router._create_stream(
@@ -763,24 +784,10 @@ class SingleStepRouter:
                             )
                         )
 
-                    tc_deltas = getattr(delta, "tool_calls", None) or []
-                    for tc_delta in tc_deltas:
-                        idx = getattr(tc_delta, "index", 0) or 0
-                        entry = accumulated_calls.setdefault(
-                            idx,
-                            {"id": "", "name": "", "arguments": ""},
-                        )
-                        if getattr(tc_delta, "id", None):
-                            entry["id"] = tc_delta.id
-                        fn = getattr(tc_delta, "function", None)
-                        if fn is not None:
-                            if getattr(fn, "name", None):
-                                entry["name"] += fn.name
-                            if getattr(fn, "arguments", None):
-                                entry["arguments"] += fn.arguments
+                    tool_acc.feed(getattr(delta, "tool_calls", None))
             except Exception as exc:
                 logger.error(
-                    "Single-step generation round failed (%s: %s).",
+                    "Single-step generation round failed ({}: {}).",
                     type(exc).__name__,
                     exc,
                 )
@@ -795,31 +802,21 @@ class SingleStepRouter:
                     "messages": messages,
                     "answer_parts": answer_parts,
                     "pending_tool_calls": [],
+                    "generation_error": f"{type(exc).__name__}: {exc}",
                 }
 
-            if not accumulated_calls or mcp_client is None or force_final:
+            if not tool_acc.has_calls() or mcp_client is None or force_final:
                 return {
                     "messages": messages,
                     "answer_parts": answer_parts,
                     "pending_tool_calls": [],
                 }
 
-            ordered_calls = [
-                accumulated_calls[idx] for idx in sorted(accumulated_calls.keys())
-            ]
             prior_count = len(state.get("tool_traces") or [])
-
-            assistant_tool_calls_payload = [
-                {
-                    "id": tc["id"] or f"call_{prior_count + pos}",
-                    "type": "function",
-                    "function": {
-                        "name": tc["name"],
-                        "arguments": tc["arguments"] or "{}",
-                    },
-                }
-                for pos, tc in enumerate(ordered_calls)
-            ]
+            assistant_tool_calls_payload = tool_acc.to_openai_tool_calls(
+                id_prefix="call",
+                start_offset=prior_count,
+            )
             messages.append(
                 {
                     "role": "assistant",
@@ -956,6 +953,7 @@ class SingleStepRouter:
                     {
                         "role": "tool",
                         "tool_call_id": tc_payload["id"],
+                        "name": tool_name,
                         "content": serialized,
                     }
                 )
@@ -995,28 +993,25 @@ class SingleStepRouter:
             config: RunnableConfig | None = None,
         ) -> dict[str, Any]:
             writer = get_stream_writer()
+            req = state["request"]
             configurable = (config or {}).get("configurable") or {}
             scope: ToolRequestScope | None = configurable.get("scope")
             chunks = list(state.get("chunks") or [])
             answer_parts = list(state.get("answer_parts") or [])
             tool_traces = list(state.get("tool_traces") or [])
+            generation_error = state.get("generation_error")
             route_start = float(state.get("route_start") or time.perf_counter())
 
-            citations = _merge_web_citations(_chunks_to_citations(chunks), scope)
-            if citations:
-                writer(
-                    RouterStreamEvent(
-                        event="citations",
-                        route=PipelineRoute.SINGLE_STEP,
-                        data={
-                            "citations": [c.model_dump(mode="json") for c in citations]
-                        },
-                    )
-                )
-
             final_answer = "".join(answer_parts).strip()
-            if not final_answer:
-                final_answer = _NO_EVIDENCE_FALLBACK_ANSWER
+
+            if generation_error and not final_answer:
+                citations: list[Citation] = []
+                is_rate_limit = "RateLimitError" in generation_error or "429" in generation_error
+                final_answer = (
+                    _RATE_LIMIT_ERROR_FALLBACK_ANSWER
+                    if is_rate_limit
+                    else _GENERATION_ERROR_FALLBACK_ANSWER
+                )
                 writer(
                     RouterStreamEvent(
                         event="token",
@@ -1024,11 +1019,39 @@ class SingleStepRouter:
                         data={"delta": final_answer},
                     )
                 )
+            else:
+                if req.inline_images and chunks and final_answer and not extract_cited_indices(final_answer):
+                    # User attached image(s) directly and the model answered purely from them
+                    # without citing background RAG chunks; omit unrelated document citations.
+                    citations = _merge_web_citations([], scope)
+                else:
+                    citations = _merge_web_citations(_chunks_to_citations(chunks), scope)
+
+                if citations:
+                    writer(
+                        RouterStreamEvent(
+                            event="citations",
+                            route=PipelineRoute.SINGLE_STEP,
+                            data={
+                                "citations": [c.model_dump(mode="json") for c in citations]
+                            },
+                        )
+                    )
+
+                if not final_answer:
+                    final_answer = _NO_EVIDENCE_FALLBACK_ANSWER
+                    writer(
+                        RouterStreamEvent(
+                            event="token",
+                            route=PipelineRoute.SINGLE_STEP,
+                            data={"delta": final_answer},
+                        )
+                    )
 
             response = SingleStepResponse(
                 route=PipelineRoute.SINGLE_STEP,
                 model_answer=final_answer,
-                grounded=bool(chunks),
+                grounded=bool(citations) or bool(req.inline_images and not generation_error),
                 citations=citations,
                 tool_calls=tool_traces,
                 model_name=router.model_name,

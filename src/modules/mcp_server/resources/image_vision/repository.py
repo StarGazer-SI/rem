@@ -71,15 +71,36 @@ def is_private_or_local_url(endpoint_url: str | None) -> bool:
     return any(host.endswith(suffix) for suffix in _PRIVATE_DNS_SUFFIXES)
 
 
-def should_inline_vlm_image() -> bool:
+_BASE64_REQUIRED_PROVIDER_HOSTS: tuple[str, ...] = (
+    "generativelanguage.googleapis.com",
+    "aiplatform.googleapis.com",
+    "api.anthropic.com",
+)
+
+
+def requires_base64_image_delivery(provider_url: str | None) -> bool:
+    """Return True for LLM/VLM endpoints whose OpenAI-compatible API requires inline data URIs."""
+    cleaned = (provider_url or "").strip()
+    if not cleaned:
+        return False
+    parsed = urlparse(cleaned if "://" in cleaned else f"https://{cleaned}")
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    return any(
+        host == h or host.endswith(f".{h}") for h in _BASE64_REQUIRED_PROVIDER_HOSTS
+    )
+
+
+def should_inline_vlm_image(provider_url: str | None = None) -> bool:
     """Resolve whether VLM images should be sent as inline base64 or presigned URLs.
 
     - ``"base64"``: always inline.
     - ``"presigned_url"``: always send presigned URLs.
-    - ``"auto"``: inline when the external S3 endpoint (``S3_PUBLIC_ENDPOINT_URL``
-      or ``S3_ENDPOINT_URL``) is private/loopback/RFC1918/internal DNS while the
-      VLM endpoint (``resolved_vlm_provider_url``) is publicly hosted; otherwise
-      send presigned URLs.
+    - ``"auto"``: environment- and provider-agnostic resolution — inline base64 whenever:
+      1. The target provider requires data URIs (e.g., Google Gemini, Vertex AI, Anthropic),
+      2. The target provider is local/self-hosted/private (e.g., Ollama, llama.cpp, LM Studio,
+         local vLLM — avoids outbound HTTP fetches and works air-gapped), OR
+      3. The external S3 endpoint is private/local (unreachable from cloud providers).
+      Only public S3 + public URL-capable cloud providers (e.g., OpenAI/OpenRouter) use presigned URLs.
     """
     mode = settings.VLM_IMAGE_DELIVERY
     if mode == "base64":
@@ -88,9 +109,11 @@ def should_inline_vlm_image() -> bool:
         return False
 
     external_s3_url = settings.resolved_s3_public_endpoint_url
-    vlm_url = settings.resolved_vlm_provider_url
-    return is_private_or_local_url(external_s3_url) and not is_private_or_local_url(
-        vlm_url
+    target_provider_url = provider_url or settings.resolved_vlm_provider_url
+    return (
+        requires_base64_image_delivery(target_provider_url)
+        or is_private_or_local_url(target_provider_url)
+        or is_private_or_local_url(external_s3_url)
     )
 
 

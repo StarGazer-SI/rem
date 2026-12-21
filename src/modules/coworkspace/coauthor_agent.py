@@ -33,6 +33,7 @@ from modules.router.guardrails import (
     COMPLETION_FIRST_STOPPING_RULE,
     SOURCE_PRIORITY_RULE,
     StagnationTracker,
+    StreamToolCallAccumulator,
     evaluate_tool_loop_guard,
     filter_active_openai_tools,
 )
@@ -535,7 +536,7 @@ class CoAuthorAgent:
             active_tools = openai_tools if (openai_tools and not force_final) else None
 
             round_text: list[str] = []
-            accumulated_calls: dict[int, dict[str, str]] = {}
+            tool_acc = StreamToolCallAccumulator()
 
             kwargs: dict[str, Any] = {
                 "model": agent.model_name,
@@ -563,41 +564,18 @@ class CoAuthorAgent:
                     answer_parts.append(content_delta)
                     writer(CoAuthorEvent(event="token", data={"delta": content_delta}))
 
-                for tc_delta in getattr(delta, "tool_calls", None) or []:
-                    idx = getattr(tc_delta, "index", 0) or 0
-                    entry = accumulated_calls.setdefault(
-                        idx, {"id": "", "name": "", "arguments": ""}
-                    )
-                    if getattr(tc_delta, "id", None):
-                        entry["id"] = tc_delta.id
-                    fn = getattr(tc_delta, "function", None)
-                    if fn is not None:
-                        if getattr(fn, "name", None):
-                            entry["name"] += fn.name
-                        if getattr(fn, "arguments", None):
-                            entry["arguments"] += fn.arguments
+                tool_acc.feed(getattr(delta, "tool_calls", None))
 
-            if not accumulated_calls or force_final:
+            if not tool_acc.has_calls() or force_final:
                 return {
                     "messages": messages,
                     "answer_parts": answer_parts,
                     "pending_tool_calls": [],
                 }
 
-            ordered_calls = [
-                accumulated_calls[i] for i in sorted(accumulated_calls.keys())
-            ]
-            tc_payload = [
-                {
-                    "id": tc["id"] or f"coauthor_call_{uuid4().hex[:8]}",
-                    "type": "function",
-                    "function": {
-                        "name": tc["name"],
-                        "arguments": tc["arguments"] or "{}",
-                    },
-                }
-                for tc in ordered_calls
-            ]
+            tc_payload = tool_acc.to_openai_tool_calls(
+                id_prefix=f"coauthor_call_{uuid4().hex[:6]}",
+            )
             messages.append(
                 {
                     "role": "assistant",
@@ -782,6 +760,7 @@ class CoAuthorAgent:
                     {
                         "role": "tool",
                         "tool_call_id": tc["id"],
+                        "name": tool_name,
                         "content": output_str,
                     }
                 )
