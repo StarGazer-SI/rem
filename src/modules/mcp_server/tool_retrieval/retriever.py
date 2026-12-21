@@ -7,6 +7,7 @@ from uuid import NAMESPACE_OID, UUID, uuid5
 
 from loguru import logger
 
+from clients.web_search_client import WEB_TOOL_NAMES, is_web_search_available
 from core.settings import settings
 from modules.mcp_server.model import MCPApprovalMode, MCPToolRisk, MCPTransport
 from modules.mcp_server.registry.schema import ResolvedToolEntry
@@ -89,14 +90,19 @@ def build_authorized_catalog(
     raw_mcp_tools: Sequence[Any] = (),
     route_tag: str | None = None,
     allowed_tool_names: set[str] | None = None,
+    exclude_tool_names: set[str] | None = None,
     approval_required_tools: set[str] | None = None,
 ) -> list[ToolCatalogItem]:
     """Normalize either pre-resolved RBAC tool entries or raw FastMCP tools into `ToolCatalogItem`s.
 
     Shared by `SingleStepRouter`, `MultiStepRouter`, and `AgenticRouter` so route tag
-    filtering, schema extraction, and HIL approval flags stay consistent across all tiers.
+    filtering, offline web-tool suppression, schema extraction, and HIL approval flags
+    stay consistent across all tiers.
     """
     hil_set = approval_required_tools or set()
+    excluded = set(exclude_tool_names or set())
+    if not is_web_search_available():
+        excluded.update(WEB_TOOL_NAMES)
     items: list[ToolCatalogItem] = []
     seen_ids: set[str] = set()
 
@@ -135,6 +141,8 @@ def build_authorized_catalog(
                     is_enabled_globally=True,
                 )
 
+            if item.tool_name in excluded or bare_name in excluded:
+                continue
             if (
                 allowed_tool_names is not None
                 and item.tool_name not in allowed_tool_names
@@ -159,6 +167,8 @@ def build_authorized_catalog(
             continue
         tname = str(getattr(raw, "name", "") or "").strip()
         if not tname:
+            continue
+        if tname in excluded:
             continue
         if allowed_tool_names is not None and tname not in allowed_tool_names:
             continue

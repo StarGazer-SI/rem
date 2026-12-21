@@ -230,16 +230,31 @@ class SnapshotResponse(BaseModel):
 
 
 class Citation(BaseModel):
-    """Lightweight grounding reference pointing back to a retrieved chunk."""
+    """Lightweight grounding reference pointing back to a retrieved chunk or external web source."""
 
     citation_index: int | None = Field(
         default=None,
         ge=1,
         description="1-based index matching the inline `[N]` anchor shown to the model.",
     )
-    chunk_id: UUID = Field(description="Chunk ID that supported the answer.")
+    citation_type: str | None = Field(
+        default=None,
+        description="Optional explicit citation modality (text_chunk, image_asset, tabular_sql, external_url).",
+    )
+    chunk_id: UUID | None = Field(
+        default=None,
+        description="Chunk ID that supported the answer (None for external_url web citations).",
+    )
     document_id: UUID | None = Field(default=None, description="Parent document ID.")
-    source: str | None = Field(default=None, description="Document source URI or filename.")
+    source: str | None = Field(default=None, description="Document source URI, filename, or URL.")
+    external_url: str | None = Field(
+        default=None,
+        description="Direct public HTTP/HTTPS URL for external_url web citations.",
+    )
+    source_title: str | None = Field(
+        default=None,
+        description="Human-readable page/article title for external_url web citations.",
+    )
     page: int | None = Field(default=None, description="Page or sheet number.")
     path: str | None = Field(default=None, description="Section hierarchy path.")
     section_path: str | None = Field(
@@ -248,13 +263,13 @@ class Citation(BaseModel):
     )
     excerpt: str | None = Field(
         default=None,
-        description="Verbatim text/table excerpt from the retrieved document chunk.",
+        description="Verbatim text/table excerpt from the retrieved document chunk or web snippet.",
     )
     bbox: list[int] | None = Field(
         default=None,
         description="Optional visual bounding box for PDF/image highlight.",
     )
-    chunk_type: str = Field(default="text", description="Chunk type: text | table | image | code.")
+    chunk_type: str = Field(default="text", description="Chunk type: text | table | image | code | external_url.")
     score: float | None = Field(default=None, description="Reranker or fusion score.")
 
 

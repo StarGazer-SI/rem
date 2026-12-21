@@ -28,6 +28,7 @@ from tenacity import (
 )
 
 from clients.openai_client import get_llm_client, parse_structured_completion
+from clients.web_search_client import is_web_search_available
 from core.settings import settings
 from modules.model_memory.personal_chat.schema import (
     ConversationMemoryPort,
@@ -66,13 +67,32 @@ _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
 _ROUTER_SYSTEM_INSTRUCTION = (
     "Classify the user's office chat query into the lightest capable route.\n"
     "Routes:\n"
-    "- snapshot: greetings, pleasantries, rephrasing, basic math, or general knowledge needing no files/tools.\n"
+    "- snapshot: greetings, pleasantries, rephrasing, basic math, or static general knowledge needing no files/tools.\n"
     "- single_step: direct question about internal docs, policies, tables, images, or prior thread details.\n"
     "- multi_step: comparing/synthesizing multiple documents, revisions, or iterative multi-tool investigation.\n"
     "- agentic: multi-deliverable workflows, drafting/editing workspace documents, or external side-effecting actions/HIL.\n"
     "When unsure between snapshot and single_step, choose single_step. "
     "Consider recent context hints so short follow-ups stay in the right tier."
 )
+
+_ROUTER_SYSTEM_INSTRUCTION_WITH_WEB = (
+    "Classify the user's office chat query into the lightest capable route.\n"
+    "Routes:\n"
+    "- snapshot: greetings, pleasantries, rephrasing, basic math, or timeless static general knowledge needing no files, web search, or tools.\n"
+    "- single_step: direct question about internal docs, policies, tables, images, prior thread details, OR current/live web updates, recent news, real-time external facts, or a URL pasted by the user.\n"
+    "- multi_step: comparing/synthesizing multiple documents or web sources, revisions, or iterative multi-tool investigation.\n"
+    "- agentic: multi-deliverable workflows, drafting/editing workspace documents, or external side-effecting actions/HIL.\n"
+    "When unsure between snapshot and single_step, choose single_step. "
+    "Consider recent context hints so short follow-ups stay in the right tier."
+)
+
+
+def _get_router_system_instruction() -> str:
+    return (
+        _ROUTER_SYSTEM_INSTRUCTION_WITH_WEB
+        if is_web_search_available()
+        else _ROUTER_SYSTEM_INSTRUCTION
+    )
 
 
 class _RoutingLLMResponse(BaseModel):
@@ -222,13 +242,14 @@ class QueryRouter:
         reraise=True,
     )
     async def _classify_llm(self, request: RoutingRequest) -> _RoutingLLMResponse:
+        system_instruction = _get_router_system_instruction()
         messages = [
-            {"role": "system", "content": _ROUTER_SYSTEM_INSTRUCTION},
+            {"role": "system", "content": system_instruction},
             {"role": "user", "content": self._build_user_payload(request)},
         ]
 
         fallback_instruction = (
-            f"{_ROUTER_SYSTEM_INSTRUCTION}\n"
+            f"{system_instruction}\n"
             'Return ONLY JSON with keys: "route", "confidence", "reason", "needs_clarification".'
         )
         parsed, raw_content = await parse_structured_completion(

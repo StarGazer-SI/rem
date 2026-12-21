@@ -1,8 +1,12 @@
 from modules.router.guardrails.loop_guard import (
     COMPLETION_FIRST_STOPPING_RULE,
+    SOURCE_PRIORITY_RULE,
     ToolLoopDirective,
     build_final_synthesis_blocker_prompt,
     evaluate_tool_loop_guard,
+    filter_active_catalog_tools,
+    filter_active_openai_tools,
+    is_web_disabled_for_scope,
 )
 from modules.router.guardrails.stagnation import (
     ActionFingerprint,
@@ -18,6 +22,7 @@ __all__ = [
     "ActionFingerprint",
     "ActionKind",
     "COMPLETION_FIRST_STOPPING_RULE",
+    "SOURCE_PRIORITY_RULE",
     "StagnationStatus",
     "StagnationTracker",
     "StagnationVerdict",
@@ -25,5 +30,8 @@ __all__ = [
     "build_final_synthesis_blocker_prompt",
     "canonical_hash",
     "evaluate_tool_loop_guard",
+    "filter_active_catalog_tools",
+    "filter_active_openai_tools",
+    "is_web_disabled_for_scope",
     "normalize_error_signature",
 ]

@@ -232,6 +232,8 @@ _CLIENT_TOOL_LABELS: dict[str, tuple[str, str]] = {
     "apply_document_edit": ("Updating document...", "Updated document"),
     "embed_existing_image": ("Embedding image...", "Embedded image"),
     "generate_chart_image": ("Generating chart...", "Generated chart"),
+    "web_search": ("Searching the web...", "Searched the web"),
+    "scrape_webpage": ("Reading webpage...", "Read webpage"),
 }
 
 _CLIENT_STEP_LABELS: dict[str, tuple[str, str]] = {
@@ -1167,6 +1169,15 @@ class ChatOrchestratorService:
             enriched_internal.append(entry)
 
             chunk_id_val = entry.get("chunk_id") or entry.get("qdrant_chunk_id")
+            external_url = entry.get("external_url") or (
+                entry.get("source")
+                if str(entry.get("citation_type") or entry.get("chunk_type") or "").lower()
+                in ("external_url", "url", "web")
+                else None
+            )
+            source_title = entry.get("source_title")
+            entry["external_url"] = external_url
+            entry["source_title"] = source_title
             client_sse.append(
                 {
                     "citationIndex": cit_idx,
@@ -1183,6 +1194,8 @@ class ChatOrchestratorService:
                     "bbox": bbox,
                     "citedInAnswer": cited_in_answer,
                     "relevanceScore": entry.get("score") if entry.get("score") is not None else entry.get("relevance_score"),
+                    "externalUrl": external_url,
+                    "sourceTitle": source_title,
                 }
             )
 
@@ -1448,6 +1461,8 @@ class ChatOrchestratorService:
                     "section_path": c.get("section_path") or c.get("path"),
                     "bbox": c.get("bbox"),
                     "cited_in_answer": c["cited_in_answer"],
+                    "external_url": c.get("external_url"),
+                    "source_title": c.get("source_title"),
                 }
 
             final_model = str(done_payload.get("model_name") or model_name)
@@ -1649,6 +1664,8 @@ class ChatOrchestratorService:
                     cited_in_answer=bool(
                         raw_cit_by_idx.get(c.citation_index, {}).get("cited_in_answer", True)
                     ),
+                    external_url=raw_cit_by_idx.get(c.citation_index, {}).get("external_url"),
+                    source_title=raw_cit_by_idx.get(c.citation_index, {}).get("source_title"),
                 )
                 for c in persisted_cits
             ]

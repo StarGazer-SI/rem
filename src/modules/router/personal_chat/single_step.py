@@ -44,8 +44,10 @@ from modules.rag.retriever.document_retriever import DocumentRetriever
 from modules.rag.retriever.schema import RetrievedChunk
 from modules.router.guardrails import (
     COMPLETION_FIRST_STOPPING_RULE,
+    SOURCE_PRIORITY_RULE,
     StagnationTracker,
     evaluate_tool_loop_guard,
+    filter_active_openai_tools,
 )
 from modules.router.personal_chat.multimodal import (
     build_multimodal_user_content,
@@ -70,13 +72,16 @@ _NO_EVIDENCE_FALLBACK_ANSWER = (
 
 _GROUNDED_SYSTEM_DIRECTIVE = (
     "You are an accurate office AI assistant.\n"
+    f"{SOURCE_PRIORITY_RULE}\n"
     "Rules:\n"
     "- Ground factual claims in the provided Retrieved Document Context and Conversation Memory.\n"
     "- Cite document chunks using bracket numbers like [1], [2] when answering from documents.\n"
     "- Use read-only precision tools only when needed (SQL aggregations on listed DuckDB tables, "
     "VLM inspection of listed S3 image assets, browsing document outlines/sections when search misses, "
     "expanding chunk neighbors, targeted follow-up search, "
-    "or `inspect_prev_turns` with exact turn UUIDs or 'Turn #N:' numbers when exact past wording matters).\n"
+    "`inspect_prev_turns` with exact turn UUIDs or 'Turn #N:' numbers when exact past wording matters, "
+    "or `web_search` / `scrape_webpage` ONLY for current external updates or user-provided URLs when "
+    "higher-priority sources do not already answer).\n"
     f"- {COMPLETION_FIRST_STOPPING_RULE}\n"
     "- For spreadsheets and charts, ALWAYS report actual resolved labels and numeric values; "
     "NEVER reply with raw Excel cell ranges or formulas like `$B$1:$BC` or `=SUM(...)`.\n"
@@ -170,6 +175,62 @@ def _chunks_to_citations(chunks: list[RetrievedChunk]) -> list[Citation]:
             )
         )
     return citations
+
+
+def _merge_web_citations(
+    base_citations: list[Citation],
+    scope: ToolRequestScope | None,
+) -> list[Citation]:
+    """Append deduplicated `external_url` citations captured on `ToolRequestScope`."""
+    if scope is None or not getattr(scope, "web_citations", None):
+        return base_citations
+    merged = list(base_citations)
+    seen_urls: set[str] = {
+        str(c.external_url or "").rstrip("/").lower()
+        for c in merged
+        if c.external_url
+    }
+    for entry in scope.web_citations:
+        if not isinstance(entry, dict):
+            continue
+        url = str(entry.get("external_url") or "").strip()
+        if not url:
+            continue
+        norm = url.rstrip("/").lower()
+        if norm in seen_urls:
+            continue
+        seen_urls.add(norm)
+        title = str(entry.get("source_title") or url).strip()[:240]
+        excerpt = str(entry.get("excerpt") or "").strip()[:800] or None
+        merged.append(
+            Citation(
+                citation_index=len(merged) + 1,
+                citation_type="external_url",
+                chunk_id=None,
+                document_id=None,
+                source=url,
+                external_url=url,
+                source_title=title,
+                excerpt=excerpt,
+                chunk_type="external_url",
+            )
+        )
+    return merged
+
+
+def _sync_web_disabled_flag(
+    serialized_output: str,
+    scope: ToolRequestScope | None,
+) -> None:
+    """Propagate `web_disabled: true` from tool output onto `scope` so web tools vanish immediately."""
+    if scope is None or not serialized_output or "web_disabled" not in serialized_output:
+        return
+    try:
+        parsed = json.loads(serialized_output)
+        if isinstance(parsed, dict) and parsed.get("web_disabled") is True:
+            scope.web_tools_disabled = True
+    except json.JSONDecodeError:
+        pass
 
 
 _WORKSPACE_DOC_WRITE_TOOLS: frozenset[str] = frozenset(
@@ -656,10 +717,12 @@ class SingleStepRouter:
             req = state["request"]
             configurable = (config or {}).get("configurable") or {}
             mcp_client = configurable.get("mcp_client")
-            openai_tools: list[dict[str, Any]] = (
+            scope: ToolRequestScope | None = configurable.get("scope")
+            openai_tools: list[dict[str, Any]] = filter_active_openai_tools(
                 state.get("selected_openai_tools")
                 if state.get("selected_openai_tools") is not None
-                else (configurable.get("openai_tools") or [])
+                else (configurable.get("openai_tools") or []),
+                scope,
             )
 
             messages = list(state.get("messages") or [])
@@ -784,6 +847,7 @@ class SingleStepRouter:
             writer = get_stream_writer()
             configurable = (config or {}).get("configurable") or {}
             mcp_client = configurable.get("mcp_client")
+            scope: ToolRequestScope | None = configurable.get("scope")
 
             messages = list(state.get("messages") or [])
             tool_traces = list(state.get("tool_traces") or [])
@@ -823,6 +887,7 @@ class SingleStepRouter:
                 try:
                     call_res = await mcp_client.call_tool(tool_name, parsed_args)
                     serialized = _serialize_tool_result(call_res)
+                    _sync_web_disabled_flag(serialized, scope)
                     tc_latency = (time.perf_counter() - tc_start) * 1000
                     tool_traces.append(
                         ToolCallTrace(
@@ -916,20 +981,28 @@ class SingleStepRouter:
 
             return {
                 "messages": messages,
+                "selected_openai_tools": filter_active_openai_tools(
+                    state.get("selected_openai_tools"), scope
+                ),
                 "tool_traces": tool_traces,
                 "stagnation": stagnation,
                 "force_final_synthesis": force_final,
                 "pending_tool_calls": [],
             }
 
-        def finalize(state: SingleStepState) -> dict[str, Any]:
+        def finalize(
+            state: SingleStepState,
+            config: RunnableConfig | None = None,
+        ) -> dict[str, Any]:
             writer = get_stream_writer()
+            configurable = (config or {}).get("configurable") or {}
+            scope: ToolRequestScope | None = configurable.get("scope")
             chunks = list(state.get("chunks") or [])
             answer_parts = list(state.get("answer_parts") or [])
             tool_traces = list(state.get("tool_traces") or [])
             route_start = float(state.get("route_start") or time.perf_counter())
 
-            citations = _chunks_to_citations(chunks)
+            citations = _merge_web_citations(_chunks_to_citations(chunks), scope)
             if citations:
                 writer(
                     RouterStreamEvent(

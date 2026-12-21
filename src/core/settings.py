@@ -201,7 +201,16 @@ class Settings(BaseSettings):
     ENABLE_REDIS: bool = True
     ENABLE_LANGGRAPH_CHECKPOINTER: bool = True
     ENABLE_AUTH_MIDDLEWARE: bool = True
+    ENABLE_WEB_SEARCH: bool = True
     GREETINGS_FILE_PATH: OptionalStr = None
+
+    # NATIVE WEB SEARCH (DuckDuckGo ddgs) & WEBPAGE SCRAPING
+    WEB_SEARCH_REGION: str = "wt-wt"
+    WEB_SEARCH_SAFESEARCH: Literal["on", "moderate", "off"] = "moderate"
+    WEB_REQUEST_TIMEOUT_SEC: float = 12.0
+    WEB_OFFLINE_COOLDOWN_SEC: int = 300
+    WEB_SCRAPE_MAX_CHARS: int = 12_000
+    WEB_SCRAPE_MAX_BYTES: int = 2_000_000
     
     # SYSTEM
     # SECURITY

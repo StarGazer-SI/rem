@@ -463,6 +463,8 @@ class ChatService:
                     bbox=bbox_val if isinstance(bbox_val, list) else None,
                     cited_in_answer=True if cited_flag is None else bool(cited_flag),
                     image_url=signed_urls.get(cit.id),
+                    external_url=per_cit_dict.get("external_url"),
+                    source_title=per_cit_dict.get("source_title"),
                 )
             )
         return items

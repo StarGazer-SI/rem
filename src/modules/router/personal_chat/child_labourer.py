@@ -42,12 +42,16 @@ from modules.router.personal_chat.single_step import (
     SingleStepRouter,
     _chunks_to_citations,
     _maybe_extract_document_event,
+    _merge_web_citations,
     _serialize_tool_result,
+    _sync_web_disabled_flag,
 )
 from modules.router.guardrails import (
+    SOURCE_PRIORITY_RULE,
     StagnationStatus,
     StagnationTracker,
     canonical_hash,
+    filter_active_catalog_tools,
 )
 from shares.route_enums import PipelineRoute
 
@@ -62,6 +66,7 @@ _TRANSIENT_LLM_ERRORS = (
 _PLAN_STEP_SYSTEM_PROMPT = (
     "You are a universal ReAct task worker (`ChildLabourer`) operating in a "
     "Plan -> Discover Tools -> Act -> Observe -> Verify loop.\n"
+    f"{SOURCE_PRIORITY_RULE}\n"
     "Rules:\n"
     "- Decide your next step based on the task goal, acceptance criteria, grounded chunks, "
     "and all prior observations.\n"
@@ -84,6 +89,7 @@ _PLAN_STEP_SYSTEM_PROMPT = (
 
 _ACT_SYSTEM_PROMPT = (
     "You are executing the ACT step of a ReAct task worker.\n"
+    f"{SOURCE_PRIORITY_RULE}\n"
     "Rules:\n"
     "- Use the provided authorized tools to execute the current reasoning step precisely.\n"
     "- You may call multiple independent tools in parallel when appropriate.\n"
@@ -466,8 +472,10 @@ class ChildLabourer:
             thoughts = list(state.get("tool_thoughts") or [])
             chunks = list(state.get("chunks") or [])
             configurable = (config or {}).get("configurable") or {}
-            authorized_tools: list[ToolCatalogItem] = (
-                configurable.get("authorized_tools") or []
+            scope: ToolRequestScope | None = configurable.get("scope")
+            authorized_tools: list[ToolCatalogItem] = filter_active_catalog_tools(
+                configurable.get("authorized_tools") or [],
+                scope,
             )
             if not authorized_tools:
                 return {"selected_tool_names": []}
@@ -532,8 +540,10 @@ class ChildLabourer:
 
             configurable = (config or {}).get("configurable") or {}
             mcp_client = configurable.get("mcp_client")
-            authorized_tools: list[ToolCatalogItem] = (
-                configurable.get("authorized_tools") or []
+            scope: ToolRequestScope | None = configurable.get("scope")
+            authorized_tools: list[ToolCatalogItem] = filter_active_catalog_tools(
+                configurable.get("authorized_tools") or [],
+                scope,
             )
             authorized_map: dict[str, ToolCatalogItem] = {
                 t.tool_name: t for t in authorized_tools
@@ -781,6 +791,7 @@ class ChildLabourer:
                         timeout=task.per_step_timeout_sec,
                     )
                     serialized = _serialize_tool_result(call_res)
+                    _sync_web_disabled_flag(serialized, scope)
                     tc_latency = (time.perf_counter() - tc_start) * 1000
                     tool_traces.append(
                         ToolCallTrace(
@@ -1137,12 +1148,17 @@ class ChildLabourer:
                 return "plan_step"
             return "finalize_worker"
 
-        def finalize_worker(state: ChildLabourerState) -> dict[str, Any]:
+        def finalize_worker(
+            state: ChildLabourerState,
+            config: RunnableConfig | None = None,
+        ) -> dict[str, Any]:
             task = state["task"]
             started_at = float(state.get("started_at") or time.perf_counter())
             observations = list(state.get("observations") or [])
             chunks = list(state.get("chunks") or [])
             tool_traces = list(state.get("tool_traces") or [])
+            configurable = (config or {}).get("configurable") or {}
+            scope: ToolRequestScope | None = configurable.get("scope")
             status: Literal["succeeded", "blocked", "failed"] = state.get(
                 "status", "succeeded"
             )
@@ -1170,7 +1186,7 @@ class ChildLabourer:
                 cycles_used=int(state.get("cycle_count") or 0),
                 tool_calls=tool_traces,
                 observations=observations,
-                citations=_chunks_to_citations(chunks),
+                citations=_merge_web_citations(_chunks_to_citations(chunks), scope),
                 chunks=chunks,
                 latency_ms=(time.perf_counter() - started_at) * 1000,
             )

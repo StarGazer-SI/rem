@@ -14,6 +14,7 @@ from openai import AsyncOpenAI
 from pydantic import BaseModel, Field
 
 from clients.openai_client import get_llm_client
+from clients.web_search_client import is_web_search_available
 from core.settings import settings
 from modules.coworkspace.assets import COWORK_ASSET_SCHEME, render_chart_png
 from modules.coworkspace.schema import CoAuthorMode
@@ -30,8 +31,10 @@ from modules.rag.retriever.document_retriever import DocumentRetriever
 from modules.rag.retriever.schema import RetrievedChunk
 from modules.router.guardrails import (
     COMPLETION_FIRST_STOPPING_RULE,
+    SOURCE_PRIORITY_RULE,
     StagnationTracker,
     evaluate_tool_loop_guard,
+    filter_active_openai_tools,
 )
 
 _COAUTHOR_ACTOR_ID = "cowork_coauthor"
@@ -40,6 +43,7 @@ _MAX_TOOL_RESULT_CHARS = 12_000
 _COAUTHOR_SYSTEM_PROMPT = (
     "You are an expert collaborative office CoAuthor working side-by-side with the user on a "
     "living office document (rendered visually like Word/Google Docs; exported to .docx and .pdf).\n"
+    f"{SOURCE_PRIORITY_RULE}\n"
     "Rules:\n"
     "- Ground factual claims, numbers, and tables in the conversation's uploaded sources (use "
     "read-only research, outline, section-reading, SQL, and vision tools as needed).\n"
@@ -69,6 +73,8 @@ _COWORK_TOOL_LABELS: dict[str, tuple[str, str]] = {
     "browse_document_outline": ("Reviewing document outline...", "Reviewed document outline"),
     "read_document_section": ("Reading document section...", "Read document section"),
     "inspect_image": ("Inspecting image...", "Inspected image"),
+    "web_search": ("Searching the web...", "Searched the web"),
+    "scrape_webpage": ("Reading webpage...", "Read webpage"),
 }
 
 _LOCAL_COWORK_OPENAI_TOOLS: list[dict[str, Any]] = [
@@ -196,6 +202,8 @@ _READ_ONLY_RESEARCH_TOOLS: frozenset[str] = frozenset(
         "read_document_section",
         "run_duckdb_sql",
         "inspect_image",
+        "web_search",
+        "scrape_webpage",
     }
 )
 
@@ -510,11 +518,19 @@ class CoAuthorAgent:
                 "answer_parts": [],
             }
 
-        async def generate(state: _CoAuthorState) -> dict[str, Any]:
+        async def generate(
+            state: _CoAuthorState,
+            config: RunnableConfig | None = None,
+        ) -> dict[str, Any]:
             writer = get_stream_writer()
+            configurable = (config or {}).get("configurable") or {}
+            scope: ToolRequestScope | None = configurable.get("scope")
             messages = list(state.get("messages") or [])
             answer_parts = list(state.get("answer_parts") or [])
-            openai_tools = list(state.get("openai_tools") or [])
+            openai_tools = filter_active_openai_tools(
+                list(state.get("openai_tools") or []),
+                scope,
+            )
             force_final = bool(state.get("force_final_synthesis", False))
             active_tools = openai_tools if (openai_tools and not force_final) else None
 
@@ -734,6 +750,14 @@ class CoAuthorAgent:
                     elif mcp_client is not None:
                         res = await mcp_client.call_tool(tool_name, args)
                         output_str = _serialize_mcp_result(res)
+                        scope_ref: ToolRequestScope | None = configurable.get("scope")
+                        if scope_ref is not None and "web_disabled" in output_str:
+                            try:
+                                parsed_out = json.loads(output_str)
+                                if isinstance(parsed_out, dict) and parsed_out.get("web_disabled") is True:
+                                    scope_ref.web_tools_disabled = True
+                            except json.JSONDecodeError:
+                                pass
                     else:
                         success = False
                         err_msg = f"Tool '{tool_name}' is unavailable."
@@ -775,11 +799,16 @@ class CoAuthorAgent:
                 if directive.should_force_final_synthesis:
                     force_final = True
 
+            scope: ToolRequestScope | None = configurable.get("scope")
             return {
                 "working_content": working_content,
                 "document_edited": document_edited,
                 "change_summary": change_summary,
                 "messages": messages,
+                "openai_tools": filter_active_openai_tools(
+                    list(state.get("openai_tools") or []),
+                    scope,
+                ),
                 "stagnation": stagnation,
                 "force_final_synthesis": force_final,
                 "pending_tool_calls": [],
@@ -815,7 +844,7 @@ class CoAuthorAgent:
         final_state: dict[str, Any] = {}
 
         async with tool_request_scope(scope):
-            if request.pinned_document_ids:
+            if request.pinned_document_ids or is_web_search_available():
                 from modules.mcp_server.dispatcher import MultiServerMCPClient
 
                 async with MultiServerMCPClient(

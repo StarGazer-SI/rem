@@ -184,6 +184,14 @@ class MessageCitationItem(BaseSchema):
         default=None,
         description="Optional short-lived presigned S3 download URL for image_asset citations.",
     )
+    external_url: str | None = Field(
+        default=None,
+        description="Direct public HTTP/HTTPS URL for external_url web citations.",
+    )
+    source_title: str | None = Field(
+        default=None,
+        description="Page/article title for external_url web citations.",
+    )
 
 
 class MessageAttachmentItem(BaseSchema):

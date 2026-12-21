@@ -60,8 +60,10 @@ from modules.router.personal_chat.schema import (
 from modules.router.personal_chat.single_step import (
     SingleStepRouter,
     _chunks_to_citations,
+    _merge_web_citations,
 )
 from modules.router.guardrails import (
+    SOURCE_PRIORITY_RULE,
     StagnationStatus,
     StagnationTracker,
     canonical_hash,
@@ -80,6 +82,7 @@ _TRANSIENT_LLM_ERRORS = (
 _SUPERVISOR_PLAN_PROMPT = (
     "You are the Agentic Supervisor orchestrating universal, tool-capable `ChildLabourer` "
     "workers in an iterative Plan -> Dispatch (Parallel) -> Observe -> Verify loop.\n"
+    f"{SOURCE_PRIORITY_RULE}\n"
     "Every `ChildLabourer` dynamically discovers and uses ANY authorized MCP tools (document "
     "search, SQL, vision, turn memory, workspace documents, or external MCP servers) and "
     "verifies its own work — you do NOT assign hardcoded worker types.\n"
@@ -110,6 +113,7 @@ _SUPERVISOR_VERIFY_PROMPT = (
 
 _SYNTHESIS_SYSTEM_PROMPT = (
     "You are an office AI assistant delivering a clear, complete final response.\n"
+    f"{SOURCE_PRIORITY_RULE}\n"
     "Rules:\n"
     "- Combine all verified findings cleanly and cite document chunks inline as [1], [2].\n"
     "- For spreadsheets and charts, ALWAYS report actual resolved labels and numeric values; "
@@ -878,7 +882,10 @@ class AgenticRouter:
             )
             return {"response": response}
 
-        async def synthesize_final(state: AgenticState) -> dict[str, Any]:
+        async def synthesize_final(
+            state: AgenticState,
+            config: RunnableConfig | None = None,
+        ) -> dict[str, Any]:
             writer = get_stream_writer()
             req = state["request"]
             plan = state.get("plan")
@@ -962,7 +969,9 @@ class AgenticRouter:
                     )
                 )
 
-            citations = _chunks_to_citations(chunks)
+            configurable = (config or {}).get("configurable") or {}
+            scope: ToolRequestScope | None = configurable.get("scope")
+            citations = _merge_web_citations(_chunks_to_citations(chunks), scope)
             if citations:
                 writer(
                     RouterStreamEvent(
