@@ -64,6 +64,11 @@ from modules.personal_chat.chat.service import (
     ChatService,
     get_personal_memory_service,
 )
+from modules.rag.document_source.schema import (
+    build_highlight_snippet,
+    extract_cited_indices,
+    strip_invalid_citation_markers,
+)
 from modules.rag.ingestion_pipeline.model import IngestionStatus
 from modules.rag.ingestion_pipeline.schema import is_image_mime_type
 from modules.router.personal_chat.multimodal import DEFAULT_ATTACHMENT_PROMPT
@@ -1076,6 +1081,111 @@ class ChatOrchestratorService:
     # Detached Background Worker (Survives HTTP Disconnect / Tab Switch)
     # ------------------------------------------------------------------
 
+    async def _enrich_citations_isolated(
+        self,
+        *,
+        owner_user_id: UUID,
+        raw_citations: list[dict[str, Any]],
+        answer_text: str,
+    ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        """Enrich raw router citations with human filenames, verbatim excerpts, and client SSE dicts.
+
+        Returns ``(enriched_internal_citations, client_sse_citations)`` using a short-lived DB
+        lookup for Document metadata without holding any session across streaming.
+        """
+        if not raw_citations:
+            return [], []
+
+        doc_ids: list[UUID] = []
+        for c in raw_citations:
+            raw_did = c.get("document_id")
+            if raw_did:
+                try:
+                    doc_ids.append(UUID(str(raw_did)))
+                except (ValueError, TypeError):
+                    pass
+
+        docs_by_id: dict[UUID, Any] = {}
+        if doc_ids:
+            try:
+                session_factory = self._require_session_factory()
+                async with session_factory() as db:
+                    chat_repo = ChatRepository(db=db)
+                    if hasattr(chat_repo, "get_owned_documents_by_ids"):
+                        docs = await chat_repo.get_owned_documents_by_ids(
+                            owner_user_id=owner_user_id,
+                            document_ids=doc_ids,
+                        )
+                        docs_by_id = {d.id: d for d in docs}
+            except Exception as exc:
+                logger.warning(
+                    "Citation document metadata hydration skipped ({}: {}).",
+                    type(exc).__name__,
+                    exc,
+                )
+
+        cited_indices = extract_cited_indices(answer_text)
+        enriched_internal: list[dict[str, Any]] = []
+        client_sse: list[dict[str, Any]] = []
+
+        for pos, raw in enumerate(raw_citations, start=1):
+            entry = dict(raw)
+            raw_idx = entry.get("citation_index")
+            cit_idx = int(raw_idx) if isinstance(raw_idx, int) and raw_idx >= 1 else pos
+            entry["citation_index"] = cit_idx
+
+            doc_uuid: UUID | None = None
+            if entry.get("document_id"):
+                try:
+                    doc_uuid = UUID(str(entry["document_id"]))
+                except (ValueError, TypeError):
+                    doc_uuid = None
+            doc = docs_by_id.get(doc_uuid) if doc_uuid is not None else None
+
+            doc_filename = (
+                getattr(doc, "filename", None)
+                if doc is not None
+                else entry.get("document_filename")
+            )
+            file_type = getattr(doc, "file_type", None) if doc is not None else entry.get("file_type")
+            mime_type = getattr(doc, "mime_type", None) if doc is not None else entry.get("mime_type")
+            section_path = entry.get("section_path") or entry.get("path")
+            excerpt = str(entry.get("excerpt") or "").strip()[:2000] or None
+            page_num = entry.get("page") if entry.get("page") is not None else entry.get("page_number")
+            bbox = entry.get("bbox") if isinstance(entry.get("bbox"), list) else None
+            cited_in_answer = (cit_idx in cited_indices) if cited_indices else True
+
+            entry["document_filename"] = doc_filename
+            entry["file_type"] = file_type
+            entry["mime_type"] = mime_type
+            entry["section_path"] = section_path
+            entry["excerpt"] = excerpt
+            entry["bbox"] = bbox
+            entry["cited_in_answer"] = cited_in_answer
+            enriched_internal.append(entry)
+
+            chunk_id_val = entry.get("chunk_id") or entry.get("qdrant_chunk_id")
+            client_sse.append(
+                {
+                    "citationIndex": cit_idx,
+                    "citationType": str(entry.get("citation_type") or entry.get("chunk_type") or "text_chunk"),
+                    "documentId": str(doc_uuid) if doc_uuid is not None else None,
+                    "documentFilename": doc_filename,
+                    "fileType": file_type,
+                    "mimeType": mime_type,
+                    "qdrantChunkId": str(chunk_id_val) if chunk_id_val is not None else None,
+                    "pageNumber": page_num,
+                    "sectionPath": section_path,
+                    "excerpt": excerpt,
+                    "snippet": build_highlight_snippet(excerpt),
+                    "bbox": bbox,
+                    "citedInAnswer": cited_in_answer,
+                    "relevanceScore": entry.get("score") if entry.get("score") is not None else entry.get("relevance_score"),
+                }
+            )
+
+        return enriched_internal, client_sse
+
     async def _persist_step_isolated(
         self,
         *,
@@ -1267,7 +1377,21 @@ class ChatOrchestratorService:
                 elif ev_name == "citations":
                     cits = ev_data.get("citations")
                     if isinstance(cits, list):
-                        raw_citations = [c for c in cits if isinstance(c, dict)]
+                        raw_list = [c for c in cits if isinstance(c, dict)]
+                        enriched_internal, client_sse_cits = (
+                            await self._enrich_citations_isolated(
+                                owner_user_id=owner_user_id,
+                                raw_citations=raw_list,
+                                answer_text="".join(answer_tokens),
+                            )
+                        )
+                        raw_citations = enriched_internal
+                        await handle.publish(
+                            event="citations",
+                            route=None,
+                            data={"citations": client_sse_cits},
+                        )
+                    continue
                 elif ev_name == "step_started":
                     await handle.publish(
                         event="step_started",
@@ -1306,6 +1430,24 @@ class ChatOrchestratorService:
                 str(done_payload.get("model_answer") or "").strip()
                 or "".join(answer_tokens).strip()
             )
+            # Clean any out-of-range/hallucinated `[N]` markers and refresh cited_in_answer flags
+            valid_cit_indices = {
+                int(c.get("citation_index") or idx)
+                for idx, c in enumerate(raw_citations, start=1)
+            }
+            final_answer = strip_invalid_citation_markers(final_answer, valid_cit_indices)
+            cited_in_final = extract_cited_indices(final_answer)
+            citation_meta_map: dict[str, dict[str, Any]] = {}
+            for idx, c in enumerate(raw_citations, start=1):
+                c_idx = int(c.get("citation_index") or idx)
+                c["citation_index"] = c_idx
+                c["cited_in_answer"] = (c_idx in cited_in_final) if cited_in_final else True
+                citation_meta_map[str(c_idx)] = {
+                    "section_path": c.get("section_path") or c.get("path"),
+                    "bbox": c.get("bbox"),
+                    "cited_in_answer": c["cited_in_answer"],
+                }
+
             final_model = str(done_payload.get("model_name") or model_name)
             completion_tokens_est = count_tokens(final_answer)
             cost_usd = estimate_cost_usd(
@@ -1387,6 +1529,12 @@ class ChatOrchestratorService:
                         persisted_checkpoint["hil_expires_at"] = (
                             hil_row.expires_at.isoformat()
                         )
+                assistant_meta: dict[str, Any] = {
+                    "route": selected_route.value,
+                    "run_id": str(run_id),
+                }
+                if citation_meta_map:
+                    assistant_meta["citation_meta"] = citation_meta_map
                 await agent_repo.update_message(
                     message_id=assistant_message_id,
                     updates={
@@ -1394,10 +1542,7 @@ class ChatOrchestratorService:
                         "status": MessageStatus.COMPLETED,
                         "model_name": final_model,
                         "token_count": completion_tokens_est,
-                        "metadata_json": {
-                            "route": selected_route.value,
-                            "run_id": str(run_id),
-                        },
+                        "metadata_json": assistant_meta,
                     },
                 )
                 persisted_cits = (
@@ -1478,18 +1623,30 @@ class ChatOrchestratorService:
                     assistant_answer=final_answer,
                 )
 
+            raw_cit_by_idx = {
+                int(c.get("citation_index") or idx): c
+                for idx, c in enumerate(raw_citations, start=1)
+            }
             cit_items = [
                 MessageCitationItem(
                     id=c.id,
                     citation_index=c.citation_index,
                     citation_type=c.citation_type,
                     document_id=c.document_id,
+                    document_filename=raw_cit_by_idx.get(c.citation_index, {}).get("document_filename"),
+                    file_type=raw_cit_by_idx.get(c.citation_index, {}).get("file_type"),
+                    mime_type=raw_cit_by_idx.get(c.citation_index, {}).get("mime_type"),
                     chunk_asset_id=c.chunk_asset_id,
                     tabular_table_id=c.tabular_table_id,
                     qdrant_chunk_id=c.qdrant_chunk_id,
                     page_number=c.page_number,
+                    section_path=raw_cit_by_idx.get(c.citation_index, {}).get("section_path"),
                     relevance_score=c.relevance_score,
                     excerpt=c.excerpt,
+                    bbox=raw_cit_by_idx.get(c.citation_index, {}).get("bbox"),
+                    cited_in_answer=bool(
+                        raw_cit_by_idx.get(c.citation_index, {}).get("cited_in_answer", True)
+                    ),
                 )
                 for c in persisted_cits
             ]

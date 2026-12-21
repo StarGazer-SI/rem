@@ -232,11 +232,28 @@ class SnapshotResponse(BaseModel):
 class Citation(BaseModel):
     """Lightweight grounding reference pointing back to a retrieved chunk."""
 
+    citation_index: int | None = Field(
+        default=None,
+        ge=1,
+        description="1-based index matching the inline `[N]` anchor shown to the model.",
+    )
     chunk_id: UUID = Field(description="Chunk ID that supported the answer.")
     document_id: UUID | None = Field(default=None, description="Parent document ID.")
     source: str | None = Field(default=None, description="Document source URI or filename.")
     page: int | None = Field(default=None, description="Page or sheet number.")
     path: str | None = Field(default=None, description="Section hierarchy path.")
+    section_path: str | None = Field(
+        default=None,
+        description="Section breadcrumb hierarchy kept distinct from verbatim excerpt.",
+    )
+    excerpt: str | None = Field(
+        default=None,
+        description="Verbatim text/table excerpt from the retrieved document chunk.",
+    )
+    bbox: list[int] | None = Field(
+        default=None,
+        description="Optional visual bounding box for PDF/image highlight.",
+    )
     chunk_type: str = Field(default="text", description="Chunk type: text | table | image | code.")
     score: float | None = Field(default=None, description="Reranker or fusion score.")
 

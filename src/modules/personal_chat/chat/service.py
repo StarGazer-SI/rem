@@ -1,5 +1,6 @@
 import asyncio
 from datetime import datetime, timezone
+from typing import Any
 from uuid import UUID
 
 from fastapi import Depends
@@ -377,6 +378,7 @@ class ChatService:
         citations: list[MessageCitation],
         *,
         hydrate_images: bool = True,
+        citation_meta: dict[str, Any] | None = None,
     ) -> list[MessageCitationItem]:
         if not citations:
             return []
@@ -414,8 +416,17 @@ class ChatService:
                 )
                 signed_urls = {cid: url for cid, url in results if url is not None}
 
+        meta_map = citation_meta if isinstance(citation_meta, dict) else {}
         items: list[MessageCitationItem] = []
         for cit in ordered:
+            per_cit = meta_map.get(str(cit.citation_index))
+            per_cit_dict = per_cit if isinstance(per_cit, dict) else {}
+            bbox_val = per_cit_dict.get("bbox")
+            if bbox_val is None and cit.chunk_asset is not None:
+                raw_bbox = getattr(cit.chunk_asset, "bbox", None)
+                if raw_bbox:
+                    bbox_val = list(raw_bbox)
+            cited_flag = per_cit_dict.get("cited_in_answer")
             items.append(
                 MessageCitationItem(
                     id=cit.id,
@@ -423,7 +434,19 @@ class ChatService:
                     citation_type=cit.citation_type,
                     document_id=cit.document_id,
                     document_filename=(
-                        cit.document.filename if cit.document is not None else None
+                        getattr(cit.document, "filename", None)
+                        if cit.document is not None
+                        else None
+                    ),
+                    file_type=(
+                        getattr(cit.document, "file_type", None)
+                        if cit.document is not None
+                        else None
+                    ),
+                    mime_type=(
+                        getattr(cit.document, "mime_type", None)
+                        if cit.document is not None
+                        else None
                     ),
                     chunk_asset_id=cit.chunk_asset_id,
                     tabular_table_id=cit.tabular_table_id,
@@ -434,8 +457,11 @@ class ChatService:
                     ),
                     qdrant_chunk_id=cit.qdrant_chunk_id,
                     page_number=cit.page_number,
+                    section_path=per_cit_dict.get("section_path"),
                     relevance_score=cit.relevance_score,
                     excerpt=cit.excerpt,
+                    bbox=bbox_val if isinstance(bbox_val, list) else None,
+                    cited_in_answer=True if cited_flag is None else bool(cited_flag),
                     image_url=signed_urls.get(cit.id),
                 )
             )
@@ -594,6 +620,11 @@ class ChatService:
                     self._hydrate_citations(
                         list(msg.citations or []),
                         hydrate_images=hydrate_images,
+                        citation_meta=(
+                            msg.metadata_json.get("citation_meta")
+                            if isinstance(msg.metadata_json, dict)
+                            else None
+                        ),
                     )
                     for msg in active_path
                 )
@@ -684,6 +715,11 @@ class ChatService:
                     self._hydrate_citations(
                         list(msg.citations or []),
                         hydrate_images=hydrate_images,
+                        citation_meta=(
+                            msg.metadata_json.get("citation_meta")
+                            if isinstance(msg.metadata_json, dict)
+                            else None
+                        ),
                     )
                     for msg in page_msgs
                 )

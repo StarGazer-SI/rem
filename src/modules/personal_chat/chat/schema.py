@@ -153,16 +153,33 @@ class MessageCitationItem(BaseSchema):
     citation_type: CitationType
     document_id: UUID | None = None
     document_filename: str | None = None
+    file_type: str | None = None
+    mime_type: str | None = None
     chunk_asset_id: UUID | None = None
     tabular_table_id: UUID | None = None
     duckdb_table_name: str | None = None
     qdrant_chunk_id: UUID | None = None
     page_number: int | None = None
+    section_path: str | None = Field(
+        default=None,
+        description="Optional section hierarchy breadcrumb (kept distinct from verbatim excerpt).",
+    )
     relevance_score: Decimal | None = Field(
         default=None,
         description="Exact Decimal relevance score preserved without float rounding.",
     )
-    excerpt: str | None = None
+    excerpt: str | None = Field(
+        default=None,
+        description="Verbatim passage/table text from the cited document chunk.",
+    )
+    bbox: list[int] | None = Field(
+        default=None,
+        description="Optional bounding box for PDF/image visual highlighting.",
+    )
+    cited_in_answer: bool = Field(
+        default=True,
+        description="True when `[citationIndex]` was explicitly cited inline in the assistant answer.",
+    )
     image_url: str | None = Field(
         default=None,
         description="Optional short-lived presigned S3 download URL for image_asset citations.",

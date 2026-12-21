@@ -143,9 +143,15 @@ class AgentRunRepository:
                 except ValueError:
                     cit_type = CitationType.TEXT_CHUNK
 
+            raw_idx = raw.get("citation_index")
+            resolved_idx = int(raw_idx) if isinstance(raw_idx, int) and raw_idx >= 1 else idx
+            verbatim_excerpt = str(raw.get("excerpt") or "").strip()
+            fallback_path = str(raw.get("section_path") or raw.get("path") or "").strip()
+            resolved_excerpt = (verbatim_excerpt or fallback_path)[:2000] or None
+
             row = MessageCitation(
                 message_id=message_id,
-                citation_index=idx,
+                citation_index=resolved_idx,
                 citation_type=cit_type,
                 document_id=raw.get("document_id"),
                 chunk_asset_id=raw.get("chunk_asset_id"),
@@ -153,7 +159,7 @@ class AgentRunRepository:
                 qdrant_chunk_id=raw.get("chunk_id") or raw.get("qdrant_chunk_id"),
                 page_number=raw.get("page") or raw.get("page_number"),
                 relevance_score=quantize_score(raw.get("score") or raw.get("relevance_score")),
-                excerpt=(str(raw.get("excerpt") or raw.get("path") or "")[:1000] or None),
+                excerpt=resolved_excerpt,
             )
             self.db.add(row)
             rows.append(row)

@@ -125,13 +125,24 @@ def _chunks_to_citations(chunks: list[RetrievedChunk]) -> list[Citation]:
         if chunk.chunk_id in seen:
             continue
         seen.add(chunk.chunk_id)
+        verbatim = (chunk.content or chunk.embed_text or "").strip()
+        excerpt = verbatim[:2000] if verbatim else None
+        bbox = (
+            list(chunk.asset_metadata.bbox)
+            if (chunk.asset_metadata is not None and chunk.asset_metadata.bbox)
+            else None
+        )
         citations.append(
             Citation(
+                citation_index=len(citations) + 1,
                 chunk_id=chunk.chunk_id,
                 document_id=chunk.document_id,
                 source=chunk.source,
                 page=chunk.page,
                 path=chunk.path,
+                section_path=chunk.path,
+                excerpt=excerpt,
+                bbox=bbox,
                 chunk_type=chunk.chunk_type,
                 score=chunk.score,
             )

@@ -129,6 +129,18 @@ Authorization: Bearer {{accessToken}}
 
 
 ### =========================================================================
+### STEP 5: Inspect Document Source View for Modal Rendering (200 OK)
+### Returns presigned `documentUrl`, exact Qdrant `targetChunk` + `prevChunk` /
+### `nextChunk`, `highlightText`, text/code char & line offsets (`textHighlight`),
+### tabular preview, and visual asset preview for the clicked citation.
+### =========================================================================
+@chunkId = 00000000-0000-0000-0000-000000000000
+GET {{host}}/api/private/documents/{{documentId}}/source-view?chunk_id={{chunkId}}&include_neighbors=true&include_document_text=true
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+
+### =========================================================================
 ### STEP 3B: Confirm uploaded files with per-item conversationId / folderId (201)
 ### Alternative to query params when a single batch targets specific chats/folders.
 ### =========================================================================
