@@ -5,26 +5,28 @@ from uuid import UUID
 from pydantic import Field, field_validator
 
 from base.schema import BaseSchema
-from modules.personal_chat.chat.model import Visibility
-from modules.personal_chat.documents.model import (
+from modules.coworkspace.model import (
     DocAuthorType,
     DocContentFormat,
     WorkspaceDocStatus,
     WorkspaceDocType,
 )
+from modules.personal_chat.chat.model import Visibility
 from utils.schema_response import SchemaResponseDetails
 
-ExportFormat = Literal["md", "docx", "pdf"]
+ExportFormat = Literal["docx", "pdf", "md"]
+CoAuthorMode = Literal["auto", "edit", "chat"]
 
 
 class CreateWorkspaceDocumentRequest(BaseSchema):
-    """Payload to create a new co-authored workspace document with initial v1 revision."""
+    """Payload to create a new strictly conversation-scoped CoWorkspace document."""
 
+    conversation_id: UUID = Field(
+        description="Required owning conversation UUID (CoWorkspace docs never leak across conversations).",
+    )
     title: str = Field(min_length=1, max_length=255)
     doc_type: WorkspaceDocType = Field(default=WorkspaceDocType.DOCUMENT)
     content_format: DocContentFormat = Field(default=DocContentFormat.MARKDOWN)
-    folder_id: UUID | None = Field(default=None)
-    conversation_id: UUID | None = Field(default=None)
     initial_content: str = Field(default="", max_length=2_000_000)
     change_summary: str | None = Field(default=None, max_length=500)
 
@@ -38,10 +40,9 @@ class CreateWorkspaceDocumentRequest(BaseSchema):
 
 
 class UpdateWorkspaceDocumentRequest(BaseSchema):
-    """Partial update for workspace document metadata (title, folder, status)."""
+    """Partial update for workspace document metadata (title, status)."""
 
     title: str | None = Field(default=None, min_length=1, max_length=255)
-    folder_id: UUID | None = Field(default=None)
     status: WorkspaceDocStatus | None = Field(default=None)
 
     @field_validator("title")
@@ -71,7 +72,7 @@ class RollbackDocumentRequest(BaseSchema):
 
 
 class DocumentRevisionResponse(BaseSchema):
-    """Immutable Markdown/plain-text snapshot of one document revision."""
+    """Immutable document snapshot with optional hydrated presigned URLs for embedded images."""
 
     id: UUID
     document_id: UUID
@@ -81,6 +82,14 @@ class DocumentRevisionResponse(BaseSchema):
     source_message_id: UUID | None = None
     change_summary: str | None = None
     content_text: str
+    hydrated_content_text: str | None = Field(
+        default=None,
+        description="Content with `cowork-asset://<id>` URIs hydrated to fresh presigned S3 URLs for editor display.",
+    )
+    resolved_assets: dict[str, str] = Field(
+        default_factory=dict,
+        description="Map of `cowork-asset://<id>` -> fresh presigned S3 URL.",
+    )
     content_hash: str
     created_at: datetime
 
@@ -90,7 +99,6 @@ class WorkspaceDocumentSummaryResponse(BaseSchema):
 
     id: UUID
     owner_user_id: UUID
-    folder_id: UUID | None = None
     conversation_id: UUID | None = None
     published_ingestion_document_id: UUID | None = None
     title: str
@@ -154,8 +162,102 @@ class DeleteWorkspaceDocumentResponse(BaseSchema):
     response_details: SchemaResponseDetails
 
 
+# =====================================================================
+# Image Upload, Office Import & CoAuthor Collaboration DTOs
+# =====================================================================
+
+
+class UploadCoWorkspaceImageResponse(BaseSchema):
+    """Result after uploading an image into a CoWorkspace document."""
+
+    asset_id: UUID
+    asset_uri: str = Field(description="Durable URI (`cowork-asset://<uuid>`) saved in revisions.")
+    filename: str
+    mime_type: str
+    file_size_bytes: int
+    preview_url: str | None = Field(
+        default=None,
+        description="Short-lived presigned S3 GET URL for immediate WYSIWYG rendering.",
+    )
+    markdown: str = Field(
+        description="Ready-to-insert durable Markdown image syntax (`![caption](cowork-asset://<uuid>)`).",
+    )
+    response_details: SchemaResponseDetails
+
+
+class CoAuthorMessageItem(BaseSchema):
+    """Single persisted turn inside a CoWorkspace document's CoAuthor side-panel chat."""
+
+    id: str
+    role: Literal["user", "assistant"]
+    author_user_id: UUID | None = None
+    content: str
+    selected_text: str | None = None
+    version_after: int | None = None
+    document_updated: bool = False
+    created_at: datetime
+
+
+class CoAuthorHistoryResponse(BaseSchema):
+    """Persisted document-scoped CoAuthor side-panel chat history."""
+
+    document_id: UUID
+    messages: list[CoAuthorMessageItem] = Field(default_factory=list)
+    response_details: SchemaResponseDetails
+
+
+class ClearCoAuthorHistoryResponse(BaseSchema):
+    document_id: UUID
+    cleared: bool = True
+    response_details: SchemaResponseDetails
+
+
+class CoAuthorRequest(BaseSchema):
+    """Instruction sent to the RAG-powered CoAuthor agent inside CoWorkspace."""
+
+    instruction: str = Field(min_length=1, max_length=16_000)
+    selected_text: str | None = Field(
+        default=None,
+        max_length=16_000,
+        description="Optional highlighted text snippet in the editor for surgical replacement/review.",
+    )
+    mode: CoAuthorMode = Field(
+        default="auto",
+        description="'auto' lets CoAuthor decide between replying or editing; 'edit' forces revision; 'chat' is read-only.",
+    )
+    stream: bool = Field(
+        default=True,
+        description="True for live SSE (`text/event-stream`); False for synchronous JSON response.",
+    )
+
+    @field_validator("instruction")
+    @classmethod
+    def clean_instruction(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("instruction must not be blank.")
+        return cleaned
+
+
+class CoAuthorTurnResponse(BaseSchema):
+    """Synchronous JSON response for a completed CoAuthor collaboration turn."""
+
+    document_id: UUID
+    reply: str
+    document_updated: bool = False
+    version_number: int
+    change_summary: str | None = None
+    content_text: str | None = None
+    hydrated_content_text: str | None = None
+    resolved_assets: dict[str, str] = Field(default_factory=dict)
+    added_lines: int = 0
+    removed_lines: int = 0
+    response_details: SchemaResponseDetails
+
+
 __all__ = [
     "ExportFormat",
+    "CoAuthorMode",
     "CreateWorkspaceDocumentRequest",
     "UpdateWorkspaceDocumentRequest",
     "CreateDocumentRevisionRequest",
@@ -169,4 +271,10 @@ __all__ = [
     "DocumentDiffResponse",
     "PublishToRAGResponse",
     "DeleteWorkspaceDocumentResponse",
+    "UploadCoWorkspaceImageResponse",
+    "CoAuthorMessageItem",
+    "CoAuthorHistoryResponse",
+    "ClearCoAuthorHistoryResponse",
+    "CoAuthorRequest",
+    "CoAuthorTurnResponse",
 ]

@@ -1,5 +1,5 @@
 from enum import Enum as PyEnum
-from typing import TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import (
@@ -14,7 +14,7 @@ from sqlalchemy import (
     desc,
     text,
 )
-from sqlalchemy.dialects.postgresql import UUID as PGUUID
+from sqlalchemy.dialects.postgresql import JSONB, UUID as PGUUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from base.postgres_base import Base, TimestampMixin, uuid_pk
@@ -36,7 +36,7 @@ class WorkspaceDocType(str, PyEnum):
 
 
 class DocContentFormat(str, PyEnum):
-    """Text storage format for Phase 1 co-authored document snapshots."""
+    """Internal text storage format for co-authored document snapshots."""
 
     MARKDOWN = "markdown"
     PLAIN_TEXT = "plain_text"
@@ -89,7 +89,7 @@ DOC_AUTHOR_TYPE_ENUM = SAEnum(
 
 
 class WorkspaceDocument(Base, TimestampMixin):
-    """Living office document co-authored by user and AI (separate from immutable RAG uploads)."""
+    """Living office document co-authored by user(s) and AI inside a conversation/channel."""
 
     __tablename__ = "workspace_documents"
     __table_args__ = (
@@ -170,6 +170,12 @@ class WorkspaceDocument(Base, TimestampMixin):
         ForeignKey("agent.agent_runs.id", ondelete="SET NULL"),
         nullable=True,
     )
+    coauthor_messages_json: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+        nullable=False,
+    )
 
     # Relationships
     owner: Mapped["User"] = relationship("User", foreign_keys=[owner_user_id], viewonly=True)
@@ -202,7 +208,7 @@ class WorkspaceDocument(Base, TimestampMixin):
 
 
 class DocumentRevision(Base, TimestampMixin):
-    """Immutable Markdown/plain-text snapshot of a co-authored workspace document."""
+    """Immutable snapshot of a co-authored workspace document."""
 
     __tablename__ = "document_revisions"
     __table_args__ = (

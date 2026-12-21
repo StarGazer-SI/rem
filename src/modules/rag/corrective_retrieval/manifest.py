@@ -11,7 +11,9 @@ from sqlalchemy import select
 from clients.postgres_client import postgres_session
 from clients.qdrant_client import qdrant_client
 from core.settings import settings
+from modules.coworkspace.model import WorkspaceDocStatus, WorkspaceDocument
 from modules.rag.corrective_retrieval.schema import (
+    CoWorkDraftSummary,
     DocumentManifestEntry,
     SourceManifest,
     SourceTableSummary,
@@ -109,17 +111,72 @@ class SourceManifestBuilder:
 
         return headings, max_page
 
+    async def _load_cowork_drafts(
+        self,
+        *,
+        user_id: UUID,
+        conversation_id: UUID | None,
+    ) -> list[CoWorkDraftSummary]:
+        """Load active CoWorkspace drafts scoped strictly to ``conversation_id``."""
+        if conversation_id is None:
+            return []
+        factory = self._session_factory_provider()
+        if factory is None:
+            return []
+        try:
+            async with factory() as db:
+                stmt = (
+                    select(WorkspaceDocument)
+                    .where(
+                        WorkspaceDocument.owner_user_id == user_id,
+                        WorkspaceDocument.conversation_id == conversation_id,
+                        WorkspaceDocument.status != WorkspaceDocStatus.ARCHIVED,
+                    )
+                    .order_by(WorkspaceDocument.updated_at.desc())
+                    .limit(10)
+                )
+                docs = list((await db.execute(stmt)).scalars().all())
+            return [
+                CoWorkDraftSummary(
+                    document_id=d.id,
+                    title=d.title,
+                    status=(
+                        d.status.value
+                        if isinstance(d.status, WorkspaceDocStatus)
+                        else str(d.status)
+                    ),
+                    current_version=int(d.current_version or 1),
+                )
+                for d in docs
+            ]
+        except Exception as exc:
+            logger.warning(
+                "Manifest CoWorkspace draft lookup skipped for conv={} ({}: {}).",
+                conversation_id,
+                type(exc).__name__,
+                exc,
+            )
+            return []
+
     async def build(
         self,
         *,
         user_id: UUID | None,
         document_ids: list[UUID] | None,
         collection_name: str | None = None,
+        conversation_id: UUID | None = None,
     ) -> SourceManifest:
-        """Build a ``SourceManifest`` for the given scoped ``document_ids``."""
+        """Build a ``SourceManifest`` for scoped ``document_ids`` and optional conversation CoWorkspace drafts."""
         unique_ids = list(dict.fromkeys(document_ids or []))
-        if not unique_ids or user_id is None:
+        if user_id is None or (not unique_ids and conversation_id is None):
             return SourceManifest()
+
+        cowork_drafts = await self._load_cowork_drafts(
+            user_id=user_id,
+            conversation_id=conversation_id,
+        )
+        if not unique_ids:
+            return SourceManifest(documents=[], cowork_drafts=cowork_drafts)
 
         resolved_coll = collection_name or settings.user_collection_name(user_id)
         cache = self._get_cache()
@@ -223,4 +280,4 @@ class SourceManifestBuilder:
                     entries_by_id[item.document_id] = item
 
         ordered = [entries_by_id[did] for did in unique_ids if did in entries_by_id]
-        return SourceManifest(documents=ordered)
+        return SourceManifest(documents=ordered, cowork_drafts=cowork_drafts)

@@ -53,7 +53,7 @@ from modules.mcp_server import model as mcp_model  # noqa: F401
 from modules.model_memory.personal_chat import model as memory_model  # noqa: F401
 from modules.personal_chat.agent import model as agent_model  # noqa: F401
 from modules.personal_chat.chat import model as chat_model  # noqa: F401
-from modules.personal_chat.documents import model as workspace_documents_model  # noqa: F401
+from modules.coworkspace import model as workspace_documents_model  # noqa: F401
 from modules.rag.ingestion_pipeline import *  # noqa: F401, F403
 from modules.system.audit_trail import audit_trail_model  # noqa: F401
 from modules.system.authentication import auth_model  # noqa: F401
@@ -69,7 +69,7 @@ from modules.mcp_server.server import mcp_http_app
 from modules.personal_chat.agent.router import router as personal_chat_agent_router
 from modules.personal_chat.agent.run_manager import agent_run_manager
 from modules.personal_chat.chat.router import router as personal_chat_router
-from modules.personal_chat.documents.router import (
+from modules.coworkspace.router import (
     router as personal_chat_documents_router,
 )
 from modules.personal_chat.folders.router import router as personal_chat_folders_router

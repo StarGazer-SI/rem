@@ -87,7 +87,7 @@ from modules.system.profile import user_profile_model as _profile_model  # noqa:
 from modules.system.session import session_model as _session_model  # noqa: F401
 from modules.system.audit_trail import audit_trail_model as _audit_model  # noqa: F401
 from modules.personal_chat.chat import model as _chat_model  # noqa: F401
-from modules.personal_chat.documents import model as _workspace_docs_model  # noqa: F401
+from modules.coworkspace import model as _workspace_docs_model  # noqa: F401
 from modules.personal_chat.agent import model as _agent_model  # noqa: F401
 from modules.mcp_server import model as _mcp_model  # noqa: F401
 from modules.model_memory.personal_chat import model as _memory_model  # noqa: F401

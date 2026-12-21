@@ -1,10 +1,13 @@
 # ==============================================================================
-# PERSONAL CHAT: CO-AUTHORED WORKSPACE DOCUMENTS, REVISIONS & EXPORT API
+# COWORKSPACE: CONVERSATION-SCOPED CO-AUTHORED DOCUMENTS, IMAGES, IMPORT,
+# EXPORT, PUBLISH-TO-RAG & LIVE RAG-POWERED COAUTHOR AGENT API
 # ==============================================================================
 # Prefix: /api/private/chat/documents
 # Auth:   HTTP-Only access_token cookie OR Authorization: Bearer {{accessToken}}
-# Notes:  Immutable revisions (SHA-256 deduplicated), stateless .md/.docx/.pdf
-#         export, and publish-to-RAG ingestion pipeline bridge.
+# Notes:  Strictly conversation-scoped, immutable SHA-256 deduplicated revisions,
+#         durable cowork-asset:// image embeds, .docx/.pdf/.txt import, stateless
+#         .docx/.pdf/.md export, auto-pinned publish-to-RAG, and live RAG-powered
+#         CoAuthor agent with persistent side-panel chat history.
 # ==============================================================================
 
 ###
@@ -20,12 +23,12 @@ X-Header: {{secret_header_value}}
 }
 
 @accessToken = {{login.response.body.$.authTokenPayload.accessToken}}
+@conversationId = 00000000-0000-0000-0000-000000000000
 
 
 ###
-# 1. Create Workspace Document with Initial v1 Revision (Private)
-# Creates a co-authored document (`docType`: document|spreadsheet_spec|code|report,
-# `contentFormat`: markdown|plain_text|json|csv).
+# 1. Create CoWorkspace Document with Initial v1 Revision (Private)
+# `conversationId` is REQUIRED (strictly conversation-scoped; never shared across folders).
 # Expected: HTTP 201 Created.
 # @name createWorkspaceDoc
 POST {{host}}/api/private/chat/documents
@@ -35,6 +38,7 @@ Authorization: Bearer {{accessToken}}
 
 {
   "title": "Q4 Remote Work Policy Draft",
+  "conversationId": "{{conversationId}}",
   "docType": "document",
   "contentFormat": "markdown",
   "initialContent": "# Q4 Remote Work Policy\n\n## Core Guidelines\n- Up to 3 remote days per week.\n- Core collaboration hours: 10:00–15:00 local time.\n",
@@ -45,16 +49,44 @@ Authorization: Bearer {{accessToken}}
 
 
 ###
-# 2. List Workspace Documents (Private - Authenticated User)
-# Supports optional query filters: `folder_id`, `conversation_id`, `status` (draft|finalized|archived).
+# 2. Import Existing Office Document (.docx / .pdf / .txt / .md) into CoWorkspace v1
+# Extracts headings, lists, tables, and embedded .docx pictures into cowork-asset:// URIs.
+# Expected: HTTP 201 Created.
+POST {{host}}/api/private/chat/documents/import
+Content-Type: multipart/form-data; boundary=----CoWorkImportBoundary
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+------CoWorkImportBoundary
+Content-Disposition: form-data; name="conversation_id"
+
+{{conversationId}}
+------CoWorkImportBoundary
+Content-Disposition: form-data; name="title"
+
+Imported Q4 Policy
+------CoWorkImportBoundary
+Content-Disposition: form-data; name="file"; filename="sample.txt"
+Content-Type: text/plain
+
+# Imported Draft
+This office document was imported directly into CoWorkspace.
+------CoWorkImportBoundary--
+
+
+###
+# 3. List CoWorkspace Documents (Private - Authenticated User)
+# Pass `conversation_id` to list drafts belonging strictly to that conversation.
 # Expected: HTTP 200 OK.
-GET {{host}}/api/private/chat/documents?limit=50&offset=0
+GET {{host}}/api/private/chat/documents?conversation_id={{conversationId}}&limit=50&offset=0
 X-Header: {{secret_header_value}}
 Authorization: Bearer {{accessToken}}
 
 
 ###
-# 3. Get Workspace Document & Current Revision (Private - Owner Only)
+# 4. Get CoWorkspace Document & Current Hydrated Revision (Private - Owner Only)
+# Returns `currentRevision.contentText` (durable `cowork-asset://` URIs) PLUS
+# `currentRevision.hydratedContentText` and `currentRevision.resolvedAssets` (fresh presigned URLs).
 # Expected: HTTP 200 OK.
 GET {{host}}/api/private/chat/documents/{{workspaceDocId}}
 X-Header: {{secret_header_value}}
@@ -62,8 +94,8 @@ Authorization: Bearer {{accessToken}}
 
 
 ###
-# 4. Update Workspace Document Metadata (Private - Owner Only)
-# Updates title, folderId, or status. Returns 409 Conflict if actively locked by an agent run.
+# 5. Update CoWorkspace Document Metadata (Private - Owner Only)
+# Updates title or status. Returns 409 Conflict if actively locked by a main-chat agent run.
 # Expected: HTTP 200 OK.
 PATCH {{host}}/api/private/chat/documents/{{workspaceDocId}}
 Content-Type: application/json
@@ -76,9 +108,30 @@ Authorization: Bearer {{accessToken}}
 
 
 ###
-# 5. Append New Immutable Revision v(N+1) (Private - Owner Only)
+# 6. Upload an Image for Embedding in CoWorkspace (Private - Owner Only)
+# Uploads PNG/JPEG/WEBP/GIF to S3 and returns durable `assetUri` (`cowork-asset://<uuid>`),
+# `markdown` embed snippet, and fresh `previewUrl`.
+# Expected: HTTP 201 Created.
+POST {{host}}/api/private/chat/documents/{{workspaceDocId}}/images
+Content-Type: multipart/form-data; boundary=----CoWorkImageBoundary
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+------CoWorkImageBoundary
+Content-Disposition: form-data; name="caption"
+
+Q4 Office Layout
+------CoWorkImageBoundary
+Content-Disposition: form-data; name="file"; filename="layout.png"
+Content-Type: image/png
+
+< ./sample.png
+------CoWorkImageBoundary--
+
+
+###
+# 7. Append New Immutable Revision v(N+1) (Private - Owner Only)
 # SHA-256 deduplicated: identical content returns existing revision without incrementing version.
-# Returns 409 Conflict if locked by an active agent run.
 # Expected: HTTP 201 Created.
 POST {{host}}/api/private/chat/documents/{{workspaceDocId}}/revisions
 Content-Type: application/json
@@ -92,7 +145,40 @@ Authorization: Bearer {{accessToken}}
 
 
 ###
-# 6. List Immutable Revisions (Private - Owner Only)
+# 8. Collaborate Live with the RAG-Powered CoAuthor Agent (SSE Stream)
+# Mode: "edit" (can apply surgical edits, embed images, generate charts) or "chat" (read-only Q&A).
+# Optional `selectedText` scopes edits to the author's highlighted passage.
+# Expected: HTTP 200 OK (text/event-stream: step_started, step_completed, document_updated, token, citations, done).
+POST {{host}}/api/private/chat/documents/{{workspaceDocId}}/coauthor
+Content-Type: application/json
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+{
+  "instruction": "Tighten the Core Guidelines section for executive clarity and add a short Q4 stipend comparison chart.",
+  "mode": "edit",
+  "stream": true
+}
+
+
+###
+# 9. Get Persistent CoAuthor Side-Panel Chat History (Private - Owner Only)
+# Expected: HTTP 200 OK.
+GET {{host}}/api/private/chat/documents/{{workspaceDocId}}/coauthor/messages
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+
+###
+# 10. Clear CoAuthor Side-Panel Chat History (Private - Owner Only)
+# Expected: HTTP 200 OK.
+DELETE {{host}}/api/private/chat/documents/{{workspaceDocId}}/coauthor/messages
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+
+###
+# 11. List Immutable Revisions (Private - Owner Only)
 # Expected: HTTP 200 OK.
 GET {{host}}/api/private/chat/documents/{{workspaceDocId}}/revisions?limit=50&offset=0
 X-Header: {{secret_header_value}}
@@ -100,7 +186,7 @@ Authorization: Bearer {{accessToken}}
 
 
 ###
-# 7. Get Specific Revision by Version Number (Private - Owner Only)
+# 12. Get Specific Revision by Version Number (Private - Owner Only)
 # Expected: HTTP 200 OK.
 GET {{host}}/api/private/chat/documents/{{workspaceDocId}}/revisions/1
 X-Header: {{secret_header_value}}
@@ -108,8 +194,7 @@ Authorization: Bearer {{accessToken}}
 
 
 ###
-# 8. Compute Unified Diff Between Two Versions (Private - Owner Only)
-# Query params: `from` and `to` version numbers.
+# 13. Compute Unified Diff Between Two Versions (Private - Owner Only)
 # Expected: HTTP 200 OK.
 GET {{host}}/api/private/chat/documents/{{workspaceDocId}}/diff?from=1&to=2
 X-Header: {{secret_header_value}}
@@ -117,8 +202,7 @@ Authorization: Bearer {{accessToken}}
 
 
 ###
-# 9. Immutable Rollback to Prior Version (Private - Owner Only)
-# Restores `targetVersion` by appending a new immutable revision v(N+1) preserving full history.
+# 14. Immutable Rollback to Prior Version (Private - Owner Only)
 # Expected: HTTP 201 Created.
 POST {{host}}/api/private/chat/documents/{{workspaceDocId}}/rollback
 Content-Type: application/json
@@ -132,19 +216,18 @@ Authorization: Bearer {{accessToken}}
 
 
 ###
-# 10. Export Workspace Document On-Demand (.md | .docx | .pdf) (Private - Owner Only)
-# Stateless conversion in memory (zero S3 pollution). Change `format=md`, `docx`, or `pdf`.
-# Optional `&version=1` exports a specific historical revision.
+# 15. Export CoWorkspace Document On-Demand (.docx | .pdf | .md) (Private - Owner Only)
+# Stateless in-memory conversion with embedded `cowork-asset://` images & charts rendered inside .docx and .pdf.
 # Expected: HTTP 200 OK (attachment download with Content-Disposition).
-GET {{host}}/api/private/chat/documents/{{workspaceDocId}}/export?format=pdf
+GET {{host}}/api/private/chat/documents/{{workspaceDocId}}/export?format=docx
 X-Header: {{secret_header_value}}
 Authorization: Bearer {{accessToken}}
 
 
 ###
-# 11. Publish Workspace Document to User RAG Pipeline (Private - Owner Only)
-# Uploads current markdown to S3, creates an `ingestion.documents` record owned by the user,
-# triggers background RAG ingestion into the user's Qdrant collection, and marks status `finalized`.
+# 16. Publish CoWorkspace Document to Conversation RAG Pipeline (Private - Owner Only)
+# Uploads current markdown to S3, creates an `ingestion.documents` record, auto-pins strictly
+# to `doc.conversation_id` (folder_id=None), triggers RAG ingestion, and marks status `finalized`.
 # Expected: HTTP 202 Accepted.
 POST {{host}}/api/private/chat/documents/{{workspaceDocId}}/publish-to-rag
 X-Header: {{secret_header_value}}
@@ -152,7 +235,7 @@ Authorization: Bearer {{accessToken}}
 
 
 ###
-# 12. Delete Workspace Document & Revisions (Private - Owner Only)
+# 17. Delete CoWorkspace Document & Revisions (Private - Owner Only)
 # Expected: HTTP 200 OK.
 DELETE {{host}}/api/private/chat/documents/{{workspaceDocId}}
 X-Header: {{secret_header_value}}

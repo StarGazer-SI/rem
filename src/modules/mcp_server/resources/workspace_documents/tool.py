@@ -5,6 +5,7 @@ from fastmcp.dependencies import Depends
 from pydantic import Field
 
 from modules.mcp_server.resources.workspace_documents.schema import (
+    AgentWorkspaceDocListResult,
     AgentWorkspaceDocResult,
 )
 from modules.mcp_server.resources.workspace_documents.service import (
@@ -16,16 +17,43 @@ workspace_documents_mcp = FastMCP("workspace-documents-tools")
 
 
 @workspace_documents_mcp.tool(
-    version="0.1",
+    version="0.2",
+    title="List CoWorkspace Documents",
+    name="list_workspace_documents",
+    description=(
+        "List all active CoWorkspace office documents (drafts, memos, reports, SOPs) "
+        "belonging strictly to the current conversation so you can discover document IDs, "
+        "titles, and latest revision numbers before reading or updating them."
+    ),
+    output_schema=AgentWorkspaceDocListResult.model_json_schema(),
+    tags={"single_step", "multi_step", "agentic"},
+)
+async def list_workspace_documents_tool(
+    limit: Annotated[
+        int,
+        Field(
+            default=20,
+            ge=1,
+            le=50,
+            description="Maximum number of conversation drafts to return (1-50).",
+        ),
+    ] = 20,
+    service: AgentWorkspaceDocumentService = Depends(get_agent_workspace_doc_service),
+) -> AgentWorkspaceDocListResult:
+    return await service.list_workspace_documents(limit=limit)
+
+
+@workspace_documents_mcp.tool(
+    version="0.2",
     title="Create Workspace Document",
     name="create_workspace_document",
     description=(
         "Create a new co-authored office workspace document (memo, report, guide, SOP, or "
-        "specification) stored as versioned Markdown in the user's workspace when drafting "
-        "a deliverable meant for collaborative editing or downloadable .md/.docx/.pdf export."
+        "specification) stored as versioned Markdown in the current conversation's CoWorkspace "
+        "when drafting a deliverable meant for collaborative editing or downloadable .docx/.pdf/.md export."
     ),
     output_schema=AgentWorkspaceDocResult.model_json_schema(),
-    tags={"multi_step", "agentic"},
+    tags={"single_step", "multi_step", "agentic"},
 )
 async def create_workspace_document_tool(
     title: Annotated[
@@ -50,16 +78,16 @@ async def create_workspace_document_tool(
 
 
 @workspace_documents_mcp.tool(
-    version="0.1",
+    version="0.2",
     title="Read Workspace Document",
     name="read_workspace_document",
     description=(
-        "Read the current or historical version of an existing user-owned co-authored "
-        "workspace document by document_id when reviewing, editing, comparing, or building "
-        "upon a previously drafted office document."
+        "Read the current or historical version of an existing co-authored CoWorkspace "
+        "document in the current conversation by document_id when reviewing, editing, "
+        "comparing, or building upon a previously drafted office document."
     ),
     output_schema=AgentWorkspaceDocResult.model_json_schema(),
-    tags={"multi_step", "agentic"},
+    tags={"single_step", "multi_step", "agentic"},
 )
 async def read_workspace_document_tool(
     document_id: Annotated[
@@ -79,16 +107,16 @@ async def read_workspace_document_tool(
 
 
 @workspace_documents_mcp.tool(
-    version="0.1",
+    version="0.2",
     title="Update Workspace Document",
     name="update_workspace_document",
     description=(
-        "Append a new immutable Markdown revision v(N+1) to an existing user-owned "
-        "co-authored workspace document when revising sections, incorporating feedback, "
-        "or refining an active draft without overwriting earlier versions."
+        "Append a new immutable Markdown revision v(N+1) to an existing co-authored "
+        "CoWorkspace document in the current conversation when revising sections, "
+        "incorporating feedback, or refining an active draft without overwriting earlier versions."
     ),
     output_schema=AgentWorkspaceDocResult.model_json_schema(),
-    tags={"multi_step", "agentic"},
+    tags={"single_step", "multi_step", "agentic"},
 )
 async def update_workspace_document_tool(
     document_id: Annotated[

@@ -4,7 +4,7 @@ import operator
 import re
 import time
 from typing import Annotated, Any, Literal, TypedDict
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 from fastmcp import Client
 from langchain_core.runnables import RunnableConfig
@@ -424,11 +424,20 @@ class AgenticRouter:
             )
 
             manifest = state.get("source_manifest")
-            if manifest is None and req.user_id is not None and req.document_ids:
+            conv_uuid: UUID | None = None
+            if req.thread_id:
+                try:
+                    conv_uuid = UUID(req.thread_id)
+                except (ValueError, TypeError):
+                    conv_uuid = None
+            if manifest is None and req.user_id is not None and (
+                req.document_ids or conv_uuid is not None
+            ):
                 try:
                     manifest = await router._manifest_builder.build(
                         user_id=req.user_id,
                         document_ids=req.document_ids,
+                        conversation_id=conv_uuid,
                     )
                 except Exception as exc:
                     logger.warning(

@@ -8,7 +8,7 @@ import modules.mcp_server.model  # noqa: F401
 import modules.model_memory.personal_chat.model as memory_model
 import modules.personal_chat.agent.model  # noqa: F401
 import modules.personal_chat.chat.model  # noqa: F401
-import modules.personal_chat.documents.model  # noqa: F401
+import modules.coworkspace.model  # noqa: F401
 import modules.rag.ingestion_pipeline.model  # noqa: F401
 import modules.system.audit_trail.audit_trail_model  # noqa: F401
 import modules.system.authentication.auth_model  # noqa: F401

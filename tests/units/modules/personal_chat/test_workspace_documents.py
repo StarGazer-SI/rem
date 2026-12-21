@@ -19,21 +19,21 @@ from modules.mcp_server.resources.workspace_documents.service import (
 from modules.mcp_server.schema import ToolRequestScope
 from modules.mcp_server.server import mcp
 from modules.personal_chat.chat.model import Visibility
-from modules.personal_chat.documents.exporter import WorkspaceDocumentExporter
-from modules.personal_chat.documents.model import (
+from modules.coworkspace.exporter import WorkspaceDocumentExporter
+from modules.coworkspace.model import (
     DocAuthorType,
     DocContentFormat,
     WorkspaceDocStatus,
     WorkspaceDocType,
 )
-from modules.personal_chat.documents.router import router as workspace_documents_router
-from modules.personal_chat.documents.schema import (
+from modules.coworkspace.router import router as workspace_documents_router
+from modules.coworkspace.schema import (
     CreateDocumentRevisionRequest,
     CreateWorkspaceDocumentRequest,
     RollbackDocumentRequest,
     UpdateWorkspaceDocumentRequest,
 )
-from modules.personal_chat.documents.service import (
+from modules.coworkspace.service import (
     WorkspaceDocumentService,
     _sha256_text,
 )
@@ -69,6 +69,7 @@ def _make_revision(
 def _make_doc(
     *,
     owner_user_id: UUID,
+    conversation_id: UUID | None = None,
     title: str = "Q4 Travel Policy Draft",
     current_version: int = 1,
     current_revision: SimpleNamespace | None = None,
@@ -81,7 +82,7 @@ def _make_doc(
         id=doc_id,
         owner_user_id=owner_user_id,
         folder_id=None,
-        conversation_id=None,
+        conversation_id=conversation_id or uuid4(),
         published_ingestion_document_id=None,
         title=title,
         doc_type=WorkspaceDocType.DOCUMENT,
@@ -92,6 +93,7 @@ def _make_doc(
         current_revision_id=current_revision.id if current_revision else None,
         current_revision=current_revision,
         locked_by_run_id=locked_by_run_id,
+        coauthor_messages_json=[],
         created_at=ts,
         updated_at=ts,
     )
@@ -112,6 +114,11 @@ def _make_mock_repo() -> MagicMock:
     repo.delete_document = AsyncMock()
     repo.list_revisions = AsyncMock(return_value=[])
     repo.get_revision_by_version = AsyncMock(return_value=None)
+    repo.get_accessible_image_storage_keys = AsyncMock(return_value={})
+    repo.list_conversation_embeddable_images = AsyncMock(return_value=[])
+    repo.create_image_document = AsyncMock()
+    repo.append_coauthor_messages = AsyncMock()
+    repo.clear_coauthor_messages = AsyncMock()
     return repo
 
 
@@ -128,6 +135,7 @@ def test_workspace_documents_openapi_routes_and_camelcase() -> None:
     paths = set(schema["paths"].keys())
     expected = {
         "/api/private/chat/documents",
+        "/api/private/chat/documents/import",
         "/api/private/chat/documents/{document_id}",
         "/api/private/chat/documents/{document_id}/revisions",
         "/api/private/chat/documents/{document_id}/revisions/{version_number}",
@@ -135,6 +143,9 @@ def test_workspace_documents_openapi_routes_and_camelcase() -> None:
         "/api/private/chat/documents/{document_id}/rollback",
         "/api/private/chat/documents/{document_id}/export",
         "/api/private/chat/documents/{document_id}/publish-to-rag",
+        "/api/private/chat/documents/{document_id}/images",
+        "/api/private/chat/documents/{document_id}/coauthor",
+        "/api/private/chat/documents/{document_id}/coauthor/messages",
     }
     assert expected.issubset(paths)
 
@@ -455,7 +466,7 @@ async def test_publish_to_rag_uploads_markdown_and_marks_finalized() -> None:
     )
 
     ingestion_svc = MagicMock()
-    confirmed_doc = SimpleNamespace(id=ingested_id, ingestion_status="pending")
+    confirmed_doc = SimpleNamespace(id=ingested_id, status="pending")
     ingestion_svc.bulk_confirm_uploads = AsyncMock(return_value=[confirmed_doc])
 
     service = WorkspaceDocumentService(repo=repo, s3_service=s3_mock)
@@ -466,11 +477,15 @@ async def test_publish_to_rag_uploads_markdown_and_marks_finalized() -> None:
     )
 
     assert resp.ingestion_document_id == ingested_id
+    assert resp.ingestion_status == "pending"
     assert resp.document.status == WorkspaceDocStatus.FINALIZED
     assert resp.document.published_ingestion_document_id == ingested_id
     assert len(confirmed) == 1
     s3_mock.upload_bytes.assert_awaited_once()
     ingestion_svc.bulk_confirm_uploads.assert_awaited_once()
+    confirm_kwargs = ingestion_svc.bulk_confirm_uploads.call_args.kwargs
+    assert confirm_kwargs["conversation_id"] == doc.conversation_id
+    assert confirm_kwargs["folder_id"] is None
     repo.db.commit.assert_awaited_once()
 
 
@@ -486,6 +501,7 @@ async def test_mcp_workspace_document_tools_registered_and_scope_guarded() -> No
 
     by_name = {t.name: t for t in tools}
     for name in (
+        "list_workspace_documents",
         "create_workspace_document",
         "read_workspace_document",
         "update_workspace_document",
@@ -493,8 +509,7 @@ async def test_mcp_workspace_document_tools_registered_and_scope_guarded() -> No
         assert name in by_name
         assert len(by_name[name].description or "") >= 120
         tags = set((by_name[name].meta or {}).get("fastmcp", {}).get("tags", []))
-        assert {"multi_step", "agentic"}.issubset(tags)
-        assert "single_step" not in tags
+        assert {"single_step", "multi_step", "agentic"}.issubset(tags)
 
     # Without authenticated user scope, AgentWorkspaceDocumentService blocks immediately
     unscoped_svc = AgentWorkspaceDocumentService(

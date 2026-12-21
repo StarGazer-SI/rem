@@ -385,11 +385,18 @@ class MultiStepRouter:
             req = state["request"]
             step_logs: list[MultiStepStepLog] = []
             manifest = SourceManifest()
-            if req.user_id is not None and req.document_ids:
+            conv_uuid: UUID | None = None
+            if req.thread_id:
+                try:
+                    conv_uuid = UUID(req.thread_id)
+                except (ValueError, TypeError):
+                    conv_uuid = None
+            if req.user_id is not None and (req.document_ids or conv_uuid is not None):
                 try:
                     manifest = await router._get_corrective_retriever().manifest_builder.build(
                         user_id=req.user_id,
                         document_ids=req.document_ids,
+                        conversation_id=conv_uuid,
                     )
                 except Exception as exc:
                     logger.warning(

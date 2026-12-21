@@ -229,6 +229,9 @@ _CLIENT_TOOL_LABELS: dict[str, tuple[str, str]] = {
     "update_workspace_document": ("Updating document...", "Updated document"),
     "read_workspace_document": ("Reading document...", "Read document"),
     "list_workspace_documents": ("Checking documents...", "Checked documents"),
+    "apply_document_edit": ("Updating document...", "Updated document"),
+    "embed_existing_image": ("Embedding image...", "Embedded image"),
+    "generate_chart_image": ("Generating chart...", "Generated chart"),
 }
 
 _CLIENT_STEP_LABELS: dict[str, tuple[str, str]] = {

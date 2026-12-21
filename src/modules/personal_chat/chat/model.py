@@ -26,7 +26,7 @@ from base.postgres_base import Base, TimestampMixin, uuid_pk
 
 if TYPE_CHECKING:
     from modules.personal_chat.agent.model import AgentRun, HILApproval
-    from modules.personal_chat.documents.model import WorkspaceDocument
+    from modules.coworkspace.model import WorkspaceDocument
     from modules.rag.ingestion_pipeline.model import ChunkAsset, Document, TabularTable
     from modules.system.authentication.auth_model import User
 

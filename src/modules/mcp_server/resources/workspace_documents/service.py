@@ -3,19 +3,21 @@ from uuid import UUID
 from fastmcp.dependencies import Depends
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from modules.mcp_server.dependencies import get_db_session, get_tool_request_scope
-from modules.mcp_server.exceptions import GuardrailError
-from modules.mcp_server.resources.workspace_documents.schema import (
-    AgentWorkspaceDocResult,
-)
-from modules.mcp_server.schema import ToolRequestScope
-from modules.personal_chat.documents.model import DocAuthorType
-from modules.personal_chat.documents.repository import WorkspaceDocumentRepository
-from modules.personal_chat.documents.schema import (
+from modules.coworkspace.model import DocAuthorType
+from modules.coworkspace.repository import CoWorkspaceRepository
+from modules.coworkspace.schema import (
     CreateDocumentRevisionRequest,
     CreateWorkspaceDocumentRequest,
 )
-from modules.personal_chat.documents.service import WorkspaceDocumentService
+from modules.coworkspace.service import CoWorkspaceService
+from modules.mcp_server.dependencies import get_db_session, get_tool_request_scope
+from modules.mcp_server.exceptions import GuardrailError
+from modules.mcp_server.resources.workspace_documents.schema import (
+    AgentWorkspaceDocListResult,
+    AgentWorkspaceDocResult,
+    AgentWorkspaceDocSummary,
+)
+from modules.mcp_server.schema import ToolRequestScope
 
 _MAX_READ_CHARS = 24_000
 
@@ -29,11 +31,11 @@ def _parse_uuid(raw: str, label: str) -> UUID:
 
 
 class AgentWorkspaceDocumentService:
-    """User-scoped FastMCP adapter delegating to `WorkspaceDocumentService` via `ToolRequestScope`."""
+    """User- and conversation-scoped FastMCP adapter delegating to `CoWorkspaceService`."""
 
     def __init__(
         self,
-        doc_service: WorkspaceDocumentService,
+        doc_service: CoWorkspaceService,
         scope: ToolRequestScope | None = None,
     ) -> None:
         self._doc_service = doc_service
@@ -54,6 +56,46 @@ class AgentWorkspaceDocumentService:
         except (ValueError, TypeError):
             return None
 
+    def _require_conversation_id(self) -> UUID:
+        conv_id = self._optional_conversation_id()
+        if conv_id is None:
+            raise GuardrailError(
+                "CoWorkspace document tools require an active conversation scope."
+            )
+        return conv_id
+
+    async def list_workspace_documents(
+        self,
+        *,
+        limit: int = 20,
+    ) -> AgentWorkspaceDocListResult:
+        user_id = self._require_user_id()
+        conversation_id = self._require_conversation_id()
+        capped_limit = max(1, min(50, int(limit)))
+
+        listed = await self._doc_service.list_documents(
+            owner_user_id=user_id,
+            conversation_id=conversation_id,
+            limit=capped_limit,
+            offset=0,
+        )
+        summaries = [
+            AgentWorkspaceDocSummary(
+                document_id=str(doc.id),
+                title=doc.title,
+                doc_type=doc.doc_type.value,
+                status=doc.status.value,
+                current_version=doc.current_version,
+                updated_at=doc.updated_at.isoformat(),
+            )
+            for doc in listed.documents
+        ]
+        return AgentWorkspaceDocListResult(
+            conversation_id=str(conversation_id),
+            documents=summaries,
+            total=len(summaries),
+        )
+
     async def create_workspace_document(
         self,
         *,
@@ -62,6 +104,7 @@ class AgentWorkspaceDocumentService:
         change_summary: str | None = None,
     ) -> AgentWorkspaceDocResult:
         user_id = self._require_user_id()
+        conversation_id = self._require_conversation_id()
         cleaned_title = (title or "").strip()
         if not cleaned_title:
             raise GuardrailError("title must not be empty.")
@@ -70,7 +113,7 @@ class AgentWorkspaceDocumentService:
             owner_user_id=user_id,
             payload=CreateWorkspaceDocumentRequest(
                 title=cleaned_title,
-                conversation_id=self._optional_conversation_id(),
+                conversation_id=conversation_id,
                 initial_content=content_markdown or "",
                 change_summary=change_summary or "Drafted by AI agent",
             ),
@@ -92,11 +135,21 @@ class AgentWorkspaceDocumentService:
     ) -> AgentWorkspaceDocResult:
         user_id = self._require_user_id()
         doc_uuid = _parse_uuid(document_id, "document_id")
+        scoped_conv_id = self._optional_conversation_id()
 
         detail = await self._doc_service.get_document(
             owner_user_id=user_id,
             document_id=doc_uuid,
         )
+        if (
+            scoped_conv_id is not None
+            and detail.document.conversation_id is not None
+            and detail.document.conversation_id != scoped_conv_id
+        ):
+            raise GuardrailError(
+                "This CoWorkspace document belongs to a different conversation."
+            )
+
         if version is not None:
             rev_detail = await self._doc_service.get_revision(
                 owner_user_id=user_id,
@@ -136,6 +189,20 @@ class AgentWorkspaceDocumentService:
     ) -> AgentWorkspaceDocResult:
         user_id = self._require_user_id()
         doc_uuid = _parse_uuid(document_id, "document_id")
+        scoped_conv_id = self._optional_conversation_id()
+
+        doc_detail = await self._doc_service.get_document(
+            owner_user_id=user_id,
+            document_id=doc_uuid,
+        )
+        if (
+            scoped_conv_id is not None
+            and doc_detail.document.conversation_id is not None
+            and doc_detail.document.conversation_id != scoped_conv_id
+        ):
+            raise GuardrailError(
+                "This CoWorkspace document belongs to a different conversation."
+            )
 
         rev_detail = await self._doc_service.create_revision(
             owner_user_id=user_id,
@@ -145,10 +212,6 @@ class AgentWorkspaceDocumentService:
                 change_summary=change_summary or "Revised by AI agent",
             ),
             author_type=DocAuthorType.AGENT,
-        )
-        doc_detail = await self._doc_service.get_document(
-            owner_user_id=user_id,
-            document_id=doc_uuid,
         )
         return AgentWorkspaceDocResult(
             document_id=str(doc_uuid),
@@ -168,9 +231,9 @@ def get_agent_workspace_doc_service(
     db: AsyncSession = Depends(get_db_session),
     scope: ToolRequestScope | None = Depends(get_tool_request_scope),
 ) -> AgentWorkspaceDocumentService:
-    """FastMCP DI provider wiring user-scoped `AgentWorkspaceDocumentService`."""
-    doc_service = WorkspaceDocumentService(
-        repo=WorkspaceDocumentRepository(db=db),
+    """FastMCP DI provider wiring conversation-scoped `AgentWorkspaceDocumentService`."""
+    doc_service = CoWorkspaceService(
+        repo=CoWorkspaceRepository(db=db),
     )
     return AgentWorkspaceDocumentService(doc_service=doc_service, scope=scope)
 

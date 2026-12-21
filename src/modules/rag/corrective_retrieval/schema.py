@@ -34,42 +34,68 @@ class DocumentManifestEntry(BaseModel):
     )
 
 
+class CoWorkDraftSummary(BaseModel):
+    """Compact descriptor for an active conversation-scoped CoWorkspace draft."""
+
+    document_id: UUID
+    title: str
+    status: str = "draft"
+    current_version: int = 1
+
+
 class SourceManifest(BaseModel):
-    """Compact inventory of all documents scoped to the current conversation or workspace."""
+    """Compact inventory of all documents and CoWorkspace drafts scoped to the current conversation."""
 
     documents: list[DocumentManifestEntry] = Field(default_factory=list)
+    cowork_drafts: list[CoWorkDraftSummary] = Field(default_factory=list)
 
     def is_empty(self) -> bool:
-        return not self.documents
+        return not self.documents and not self.cowork_drafts
 
     def to_prompt_block(self, *, max_docs: int = 12) -> str:
         """Render a compact, high-signal prompt section (~40-200 tokens) for LLM/CRAG awareness."""
-        if not self.documents:
-            return ""
-        lines: list[str] = ["### Available Sources in Scope"]
-        for entry in self.documents[:max_docs]:
-            bits = [f"document_id={entry.document_id}", f"type={entry.file_type}"]
-            if entry.page_count:
-                bits.append(f"pages={entry.page_count}")
-            if entry.status != "completed":
-                bits.append(f"status={entry.status}")
-            line = f"- **{entry.filename}** ({', '.join(bits)})"
-            if entry.headings:
-                joined_h = "; ".join(entry.headings[:8])
-                line += f"\n  Sections/Charts: {joined_h}"
-            if entry.tables:
-                tbl_descs = []
-                for tbl in entry.tables[:4]:
-                    cols = ", ".join(tbl.columns[:10])
-                    label = tbl.sheet_name or tbl.table_title or tbl.duckdb_table_name
-                    tbl_descs.append(
-                        f"{label} -> `{tbl.duckdb_table_name}` ({tbl.row_count} rows; cols: {cols})"
-                    )
-                line += "\n  Tables: " + " | ".join(tbl_descs)
-            lines.append(line)
-        if len(self.documents) > max_docs:
-            lines.append(f"- (+{len(self.documents) - max_docs} more document(s))")
-        return "\n".join(lines)
+        sections: list[str] = []
+
+        if self.documents:
+            lines: list[str] = ["### Available Sources in Scope"]
+            for entry in self.documents[:max_docs]:
+                bits = [f"document_id={entry.document_id}", f"type={entry.file_type}"]
+                if entry.page_count:
+                    bits.append(f"pages={entry.page_count}")
+                if entry.status != "completed":
+                    bits.append(f"status={entry.status}")
+                line = f"- **{entry.filename}** ({', '.join(bits)})"
+                if entry.headings:
+                    joined_h = "; ".join(entry.headings[:8])
+                    line += f"\n  Sections/Charts: {joined_h}"
+                if entry.tables:
+                    tbl_descs = []
+                    for tbl in entry.tables[:4]:
+                        cols = ", ".join(tbl.columns[:10])
+                        label = tbl.sheet_name or tbl.table_title or tbl.duckdb_table_name
+                        tbl_descs.append(
+                            f"{label} -> `{tbl.duckdb_table_name}` ({tbl.row_count} rows; cols: {cols})"
+                        )
+                    line += "\n  Tables: " + " | ".join(tbl_descs)
+                lines.append(line)
+            if len(self.documents) > max_docs:
+                lines.append(f"- (+{len(self.documents) - max_docs} more document(s))")
+            sections.append("\n".join(lines))
+
+        if self.cowork_drafts:
+            draft_lines: list[str] = ["### Active CoWorkspace Drafts (This Conversation)"]
+            for draft in self.cowork_drafts[:8]:
+                draft_lines.append(
+                    f"- **{draft.title}** (document_id={draft.document_id}, "
+                    f"version=v{draft.current_version}, status={draft.status})"
+                )
+            if len(self.cowork_drafts) > 8:
+                draft_lines.append(
+                    f"- (+{len(self.cowork_drafts) - 8} more draft(s))"
+                )
+            sections.append("\n".join(draft_lines))
+
+        return "\n\n".join(sections)
 
 
 class CRAGRewriteDecision(BaseModel):

@@ -8,7 +8,7 @@ from base.postgres_base import Base
 import modules.mcp_server.model as mcp_model
 import modules.personal_chat.agent.model as agent_model
 import modules.personal_chat.chat.model as chat_model
-import modules.personal_chat.documents.model as docs_model
+import modules.coworkspace.model as docs_model
 import modules.rag.ingestion_pipeline.model  # noqa: F401
 import modules.system.audit_trail.audit_trail_model  # noqa: F401
 import modules.system.authentication.auth_model  # noqa: F401

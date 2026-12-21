@@ -26,7 +26,7 @@ from modules.personal_chat.chat.model import (
     MessageRole,
     MessageStatus,
 )
-from modules.personal_chat.documents.model import WorkspaceDocument
+from modules.coworkspace.model import WorkspaceDocument
 from shares.route_enums import PipelineRoute
 
 _SCORE_QUANT = Decimal("0.0001")

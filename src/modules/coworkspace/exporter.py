@@ -5,13 +5,15 @@ import re
 from typing import Literal
 
 from docx import Document as DocxDocument
-from docx.shared import Pt, RGBColor
+from docx.shared import Inches, Pt, RGBColor
+from PIL import Image as PILImage
 from reportlab.lib import colors
 from reportlab.lib.pagesizes import LETTER
 from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
 from reportlab.lib.units import inch
 from reportlab.platypus import (
     HRFlowable,
+    Image as RLImage,
     Paragraph,
     Preformatted,
     SimpleDocTemplate,
@@ -22,15 +24,16 @@ from reportlab.platypus import (
 
 from exceptions.app_exception import BadRequestException
 
-ExportFormat = Literal["md", "docx", "pdf"]
+ExportFormat = Literal["docx", "pdf", "md"]
 
-MAX_EXPORT_BYTES = 2 * 1024 * 1024  # 2 MB cap before CPU-bound rendering
+MAX_EXPORT_BYTES = 2 * 1024 * 1024  # 2 MB text cap before CPU-bound rendering
 
 _FILENAME_SAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _HEADING_RE = re.compile(r"^(#{1,6})\s+(.*)$")
 _UNORDERED_RE = re.compile(r"^\s*[-*+]\s+(.*)$")
 _ORDERED_RE = re.compile(r"^\s*\d+\.\s+(.*)$")
 _HR_RE = re.compile(r"^\s*([-*_])\1{2,}\s*$")
+_IMAGE_BLOCK_RE = re.compile(r"^!\[([^\]]*)\]\(([^)\s]+)\)\s*$")
 _INLINE_TOKEN_RE = re.compile(r"(\*\*[^*]+\*\*|`[^`]+`|\*[^*]+\*)")
 _TABLE_SEP_RE = re.compile(r"^\s*\|?(\s*:?-{3,}:?\s*\|)+\s*:?-{3,}:?\s*\|?\s*$")
 
@@ -55,7 +58,7 @@ def _parse_table_row(line: str) -> list[str]:
 
 
 def _parse_markdown_blocks(markdown_text: str) -> list[dict]:
-    """Lightweight, pure-Python Markdown block parser for .docx and .pdf rendering."""
+    """Lightweight, pure-Python Markdown block parser (including embedded images) for .docx & .pdf."""
     lines = (markdown_text or "").replace("\r\n", "\n").split("\n")
     blocks: list[dict] = []
     idx = 0
@@ -64,8 +67,20 @@ def _parse_markdown_blocks(markdown_text: str) -> list[dict]:
     while idx < n:
         line = lines[idx]
 
-        # Blank line
         if not line.strip():
+            idx += 1
+            continue
+
+        # Standalone embedded image block: ![caption](cowork-asset://<uuid>)
+        img_match = _IMAGE_BLOCK_RE.match(line.strip())
+        if img_match:
+            blocks.append(
+                {
+                    "type": "image",
+                    "alt": img_match.group(1).strip(),
+                    "src": img_match.group(2).strip(),
+                }
+            )
             idx += 1
             continue
 
@@ -82,13 +97,11 @@ def _parse_markdown_blocks(markdown_text: str) -> list[dict]:
             blocks.append({"type": "code", "lang": lang, "text": "\n".join(code_lines)})
             continue
 
-        # Horizontal rule
         if _HR_RE.match(line):
             blocks.append({"type": "hr"})
             idx += 1
             continue
 
-        # Heading
         h_match = _HEADING_RE.match(line)
         if h_match:
             blocks.append(
@@ -101,7 +114,6 @@ def _parse_markdown_blocks(markdown_text: str) -> list[dict]:
             idx += 1
             continue
 
-        # Pipe Markdown table (header + separator + body rows)
         if "|" in line and idx + 1 < n and _TABLE_SEP_RE.match(lines[idx + 1]):
             header = _parse_table_row(line)
             rows: list[list[str]] = [header]
@@ -112,7 +124,6 @@ def _parse_markdown_blocks(markdown_text: str) -> list[dict]:
             blocks.append({"type": "table", "rows": rows})
             continue
 
-        # Blockquote
         if line.lstrip().startswith(">"):
             quote_lines: list[str] = []
             while idx < n and lines[idx].lstrip().startswith(">"):
@@ -121,7 +132,6 @@ def _parse_markdown_blocks(markdown_text: str) -> list[dict]:
             blocks.append({"type": "quote", "text": " ".join(quote_lines).strip()})
             continue
 
-        # Unordered list
         u_match = _UNORDERED_RE.match(line)
         if u_match:
             items: list[str] = []
@@ -134,7 +144,6 @@ def _parse_markdown_blocks(markdown_text: str) -> list[dict]:
             blocks.append({"type": "bullet_list", "items": items})
             continue
 
-        # Ordered list
         o_match = _ORDERED_RE.match(line)
         if o_match:
             items = []
@@ -147,11 +156,11 @@ def _parse_markdown_blocks(markdown_text: str) -> list[dict]:
             blocks.append({"type": "numbered_list", "items": items})
             continue
 
-        # Paragraph (collect consecutive plain lines)
         para_lines: list[str] = []
         while (
             idx < n
             and lines[idx].strip()
+            and not _IMAGE_BLOCK_RE.match(lines[idx].strip())
             and not lines[idx].strip().startswith("```")
             and not _HEADING_RE.match(lines[idx])
             and not _UNORDERED_RE.match(lines[idx])
@@ -168,8 +177,25 @@ def _parse_markdown_blocks(markdown_text: str) -> list[dict]:
     return blocks
 
 
+def _normalize_image_for_export(raw_bytes: bytes) -> tuple[bytes, int, int] | None:
+    """Convert any supported image (including WebP) into clean PNG bytes + `(w, h)`."""
+    try:
+        with PILImage.open(BytesIO(raw_bytes)) as img:
+            w, h = img.size
+            if w <= 0 or h <= 0:
+                return None
+            out = BytesIO()
+            fmt = (img.format or "").upper()
+            if fmt in {"PNG", "JPEG"}:
+                return raw_bytes, w, h
+            converted = img.convert("RGBA") if img.mode in ("RGBA", "LA", "P") else img.convert("RGB")
+            converted.save(out, format="PNG")
+            return out.getvalue(), w, h
+    except Exception:
+        return None
+
+
 def _add_docx_inline_runs(paragraph, text: str) -> None:
-    """Append bold, italic, and inline-code runs to a python-docx paragraph."""
     pos = 0
     for match in _INLINE_TOKEN_RE.finditer(text):
         if match.start() > pos:
@@ -192,8 +218,13 @@ def _add_docx_inline_runs(paragraph, text: str) -> None:
         paragraph.add_run(text[pos:])
 
 
-def _render_docx_sync(title: str, markdown_text: str) -> bytes:
-    """Synchronous CPU-bound Markdown -> DOCX conversion (called via asyncio.to_thread)."""
+def _render_docx_sync(
+    title: str,
+    markdown_text: str,
+    asset_bytes: dict[str, bytes] | None = None,
+) -> bytes:
+    """Synchronous CPU-bound Markdown (+ embedded images) -> DOCX conversion."""
+    assets = asset_bytes or {}
     doc = DocxDocument()
     blocks = _parse_markdown_blocks(markdown_text)
 
@@ -208,6 +239,23 @@ def _render_docx_sync(title: str, markdown_text: str) -> bytes:
         elif btype == "paragraph":
             p = doc.add_paragraph()
             _add_docx_inline_runs(p, block["text"])
+        elif btype == "image":
+            raw_img = assets.get(block["src"])
+            normalized = _normalize_image_for_export(raw_img) if raw_img else None
+            if normalized is not None:
+                img_bytes, w, h = normalized
+                width_in = min(5.8, max(2.0, w / 110.0))
+                doc.add_picture(BytesIO(img_bytes), width=Inches(width_in))
+                if block["alt"]:
+                    cap = doc.add_paragraph()
+                    run = cap.add_run(block["alt"])
+                    run.italic = True
+                    run.font.size = Pt(9)
+                    run.font.color.rgb = RGBColor(0x6B, 0x72, 0x80)
+            elif block["alt"]:
+                p = doc.add_paragraph()
+                run = p.add_run(f"[Image: {block['alt']}]")
+                run.italic = True
         elif btype == "quote":
             p = doc.add_paragraph()
             p.paragraph_format.left_indent = Pt(18)
@@ -252,7 +300,6 @@ def _render_docx_sync(title: str, markdown_text: str) -> bytes:
 
 
 def _markdown_inline_to_reportlab_markup(text: str) -> str:
-    """Convert inline **bold**, *italic*, and `code` into XML-safe ReportLab markup."""
     parts: list[str] = []
     pos = 0
     for match in _INLINE_TOKEN_RE.finditer(text):
@@ -273,8 +320,13 @@ def _markdown_inline_to_reportlab_markup(text: str) -> str:
     return "".join(parts)
 
 
-def _render_pdf_sync(title: str, markdown_text: str) -> bytes:
-    """Synchronous pure-Python Markdown -> PDF conversion via ReportLab (no native DLLs)."""
+def _render_pdf_sync(
+    title: str,
+    markdown_text: str,
+    asset_bytes: dict[str, bytes] | None = None,
+) -> bytes:
+    """Synchronous pure-Python Markdown (+ embedded images) -> PDF conversion via ReportLab."""
+    assets = asset_bytes or {}
     buf = BytesIO()
     doc = SimpleDocTemplate(
         buf,
@@ -288,6 +340,13 @@ def _render_pdf_sync(title: str, markdown_text: str) -> bytes:
     styles = getSampleStyleSheet()
     body_style = styles["BodyText"]
     body_style.leading = 14
+    caption_style = ParagraphStyle(
+        "WorkspaceCaption",
+        parent=body_style,
+        fontSize=9,
+        textColor=colors.HexColor("#6B7280"),
+        fontName="Helvetica-Oblique",
+    )
     quote_style = ParagraphStyle(
         "WorkspaceQuote",
         parent=body_style,
@@ -305,6 +364,9 @@ def _render_pdf_sync(title: str, markdown_text: str) -> bytes:
         backColor=colors.HexColor("#F3F4F6"),
     )
 
+    max_img_w = 6.5 * inch
+    max_img_h = 4.2 * inch
+
     story: list = []
     blocks = _parse_markdown_blocks(markdown_text)
 
@@ -316,11 +378,10 @@ def _render_pdf_sync(title: str, markdown_text: str) -> bytes:
         btype = block["type"]
         if btype == "heading":
             level = min(max(int(block["level"]), 1), 3)
-            style_name = f"Heading{level}"
             story.append(
                 Paragraph(
                     _markdown_inline_to_reportlab_markup(block["text"]),
-                    styles[style_name],
+                    styles[f"Heading{level}"],
                 )
             )
             story.append(Spacer(1, 4))
@@ -332,6 +393,21 @@ def _render_pdf_sync(title: str, markdown_text: str) -> bytes:
                 )
             )
             story.append(Spacer(1, 6))
+        elif btype == "image":
+            raw_img = assets.get(block["src"])
+            normalized = _normalize_image_for_export(raw_img) if raw_img else None
+            if normalized is not None:
+                img_bytes, w, h = normalized
+                scale = min(max_img_w / float(w), max_img_h / float(h), 1.0)
+                rl_img = RLImage(BytesIO(img_bytes), width=w * scale, height=h * scale)
+                story.append(rl_img)
+                if block["alt"]:
+                    story.append(Spacer(1, 3))
+                    story.append(Paragraph(html_escape(block["alt"]), caption_style))
+                story.append(Spacer(1, 8))
+            elif block["alt"]:
+                story.append(Paragraph(f"<i>[Image: {html_escape(block['alt'])}]</i>", caption_style))
+                story.append(Spacer(1, 6))
         elif btype == "quote":
             story.append(
                 Paragraph(
@@ -414,7 +490,7 @@ def _render_pdf_sync(title: str, markdown_text: str) -> bytes:
 
 
 class WorkspaceDocumentExporter:
-    """Stateless on-demand converter for `.md`, `.docx`, and `.pdf` workspace documents."""
+    """Stateless on-demand converter for `.docx`, `.pdf`, and `.md` with embedded image support."""
 
     def __init__(self, *, max_bytes: int = MAX_EXPORT_BYTES) -> None:
         self.max_bytes = max_bytes
@@ -426,6 +502,7 @@ class WorkspaceDocumentExporter:
         content_text: str,
         fmt: ExportFormat,
         version: int | None = None,
+        asset_bytes: dict[str, bytes] | None = None,
     ) -> tuple[bytes, str, str]:
         """Return `(file_bytes, media_type, filename)` without blocking the event loop."""
         raw_bytes = (content_text or "").encode("utf-8")
@@ -439,18 +516,28 @@ class WorkspaceDocumentExporter:
         if fmt == "md":
             return raw_bytes, "text/markdown; charset=utf-8", filename
         if fmt == "docx":
-            data = await asyncio.to_thread(_render_docx_sync, title, content_text)
+            data = await asyncio.to_thread(
+                _render_docx_sync,
+                title,
+                content_text,
+                asset_bytes,
+            )
             return (
                 data,
                 "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
                 filename,
             )
         if fmt == "pdf":
-            data = await asyncio.to_thread(_render_pdf_sync, title, content_text)
+            data = await asyncio.to_thread(
+                _render_pdf_sync,
+                title,
+                content_text,
+                asset_bytes,
+            )
             return data, "application/pdf", filename
 
         raise BadRequestException(
-            message=f"Unsupported export format '{fmt}'. Expected md, docx, or pdf.",
+            message=f"Unsupported export format '{fmt}'. Expected docx, pdf, or md.",
             error_code="UNSUPPORTED_EXPORT_FORMAT",
         )
 

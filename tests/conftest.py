@@ -43,7 +43,7 @@ from modules.mcp_server import model as mcp_model  # noqa: F401
 from modules.model_memory.personal_chat import model as memory_model  # noqa: F401
 from modules.personal_chat.agent import model as agent_model  # noqa: F401
 from modules.personal_chat.chat import model as chat_model  # noqa: F401
-from modules.personal_chat.documents import model as workspace_documents_model  # noqa: F401
+from modules.coworkspace import model as workspace_documents_model  # noqa: F401
 from modules.rag.ingestion_pipeline import model  # noqa: F401
 from modules.system.authentication import auth_model  # noqa: F401
 from modules.system.rbac import rbac_model  # noqa: F401

@@ -172,6 +172,37 @@ def _chunks_to_citations(chunks: list[RetrievedChunk]) -> list[Citation]:
     return citations
 
 
+_WORKSPACE_DOC_WRITE_TOOLS: frozenset[str] = frozenset(
+    {"create_workspace_document", "update_workspace_document"}
+)
+
+
+def _maybe_extract_document_event(
+    *,
+    tool_name: str,
+    arguments: dict[str, Any],
+    serialized_output: str,
+    task_id: str,
+) -> dict[str, Any] | None:
+    if tool_name not in _WORKSPACE_DOC_WRITE_TOOLS:
+        return None
+    payload: dict[str, Any] = {
+        "task_id": task_id,
+        "tool_name": tool_name,
+        "title": arguments.get("title"),
+        "document_id": arguments.get("document_id"),
+    }
+    try:
+        parsed = json.loads(serialized_output)
+        if isinstance(parsed, dict):
+            for key in ("document_id", "title", "version_number", "revision_id", "status"):
+                if key in parsed and parsed[key] is not None:
+                    payload[key] = parsed[key]
+    except json.JSONDecodeError:
+        pass
+    return payload
+
+
 class SingleStepRouter:
     """LangGraph-orchestrated single-step Hybrid RAG + MemoryReadContext + FastMCP router.
 
@@ -442,11 +473,18 @@ class SingleStepRouter:
             scope: ToolRequestScope | None = configurable.get("scope")
 
             manifest = SourceManifest()
-            if req.user_id is not None and req.document_ids:
+            conv_uuid: UUID | None = None
+            if req.thread_id:
+                try:
+                    conv_uuid = UUID(req.thread_id)
+                except (ValueError, TypeError):
+                    conv_uuid = None
+            if req.user_id is not None and (req.document_ids or conv_uuid is not None):
                 try:
                     manifest = await router._get_corrective_retriever().manifest_builder.build(
                         user_id=req.user_id,
                         document_ids=req.document_ids,
+                        conversation_id=conv_uuid,
                     )
                 except Exception as exc:
                     logger.warning(
@@ -794,6 +832,20 @@ class SingleStepRouter:
                             latency_ms=tc_latency,
                         )
                     )
+                    doc_event = _maybe_extract_document_event(
+                        tool_name=tool_name,
+                        arguments=parsed_args,
+                        serialized_output=serialized,
+                        task_id="single_step",
+                    )
+                    if doc_event is not None:
+                        writer(
+                            RouterStreamEvent(
+                                event="document_updated",
+                                route=PipelineRoute.SINGLE_STEP,
+                                data=doc_event,
+                            )
+                        )
                     writer(
                         RouterStreamEvent(
                             event="step_completed",

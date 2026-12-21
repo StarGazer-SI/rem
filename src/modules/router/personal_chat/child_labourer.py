@@ -41,6 +41,7 @@ from modules.router.personal_chat.schema import (
 from modules.router.personal_chat.single_step import (
     SingleStepRouter,
     _chunks_to_citations,
+    _maybe_extract_document_event,
     _serialize_tool_result,
 )
 from modules.router.guardrails import (
@@ -51,9 +52,6 @@ from modules.router.guardrails import (
 from shares.route_enums import PipelineRoute
 
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
-_WORKSPACE_DOC_WRITE_TOOLS: frozenset[str] = frozenset(
-    {"create_workspace_document", "update_workspace_document"}
-)
 _TRANSIENT_LLM_ERRORS = (
     APIConnectionError,
     APITimeoutError,
@@ -220,32 +218,6 @@ def _format_observations_block(
         )
         lines.append(f"{header}\n{body}")
     return "\n\n".join(lines)
-
-
-def _maybe_extract_document_event(
-    *,
-    tool_name: str,
-    arguments: dict[str, Any],
-    serialized_output: str,
-    task_id: str,
-) -> dict[str, Any] | None:
-    if tool_name not in _WORKSPACE_DOC_WRITE_TOOLS:
-        return None
-    payload: dict[str, Any] = {
-        "task_id": task_id,
-        "tool_name": tool_name,
-        "title": arguments.get("title"),
-        "document_id": arguments.get("document_id"),
-    }
-    try:
-        parsed = json.loads(serialized_output)
-        if isinstance(parsed, dict):
-            for key in ("document_id", "title", "version_number", "revision_id", "status"):
-                if key in parsed and parsed[key] is not None:
-                    payload[key] = parsed[key]
-    except json.JSONDecodeError:
-        pass
-    return payload
 
 
 class ChildLabourer:
