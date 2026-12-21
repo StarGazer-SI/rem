@@ -186,6 +186,39 @@ class TestBulkGenerateUploadUrls:
         assert ".." not in results[0].storage_key
         assert results[0].storage_key.endswith("/passwd.txt")
 
+    async def test_edge_sanitizes_unicode_and_special_chars_in_storage_key(
+        self,
+        service: IngestionPipelineService,
+        mock_s3_client: MagicMock,
+    ) -> None:
+        uploads = [
+            UploadUrlRequest(
+                filename="Benji_Cañones_Junior_AI_Engineer_Resume-2.pdf",
+                content_type="application/pdf",
+            ),
+            UploadUrlRequest(
+                filename="my file (final) #1 & +2 [v2].pdf",
+                content_type="application/pdf",
+            ),
+            UploadUrlRequest(
+                filename="日本語ドキュメント.pdf",
+                content_type="application/pdf",
+            ),
+        ]
+
+        results = await service.bulk_generate_upload_urls(uploads)
+
+        assert len(results) == 3
+        # User-facing filename stays untouched while S3 storage_key is strictly ASCII-safe
+        assert results[0].filename == "Benji_Cañones_Junior_AI_Engineer_Resume-2.pdf"
+        assert results[0].storage_key.endswith(
+            "/Benji_Canones_Junior_AI_Engineer_Resume-2.pdf"
+        )
+        assert results[1].filename == "my file (final) #1 & +2 [v2].pdf"
+        assert results[1].storage_key.endswith("/my_file_final_1_2_v2.pdf")
+        assert results[2].filename == "日本語ドキュメント.pdf"
+        assert results[2].storage_key.endswith("/file.pdf")
+
     async def test_edge_skips_invalid_mime_types_and_generates_urls_for_valid_files(
         self,
         service: IngestionPipelineService,

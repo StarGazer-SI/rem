@@ -4,8 +4,10 @@ from datetime import datetime, timezone
 from io import BytesIO
 from loguru import logger
 from pathlib import Path
+import re
 import tempfile
 from typing import AsyncIterator, Literal
+import unicodedata
 from uuid import UUID, uuid4
 
 from fastapi import Depends, HTTPException
@@ -34,6 +36,36 @@ from modules.rag.ingestion_pipeline.schema import (
 from modules.rag.ingestions.loader import FileLoader, LoadedFile
 
 MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024
+
+_SAFE_S3_KEY_CHAR_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_COLLAPSE_UNDERSCORES_RE = re.compile(r"_+")
+
+
+def _sanitize_storage_filename(filename: str) -> str:
+    """Produce a Supabase/S3-safe ASCII filename segment while preserving extension."""
+    raw_name = Path(filename.replace("\\", "/")).name
+    parsed = Path(raw_name)
+    raw_suffix = parsed.suffix
+    raw_stem = parsed.stem if raw_suffix else raw_name
+
+    ascii_stem = (
+        unicodedata.normalize("NFKD", raw_stem)
+        .encode("ascii", "ignore")
+        .decode("ascii")
+    )
+    clean_stem = _SAFE_S3_KEY_CHAR_RE.sub("_", ascii_stem)
+    clean_stem = _COLLAPSE_UNDERSCORES_RE.sub("_", clean_stem).strip("._-")
+    if not clean_stem:
+        clean_stem = "file"
+
+    ascii_suffix = (
+        unicodedata.normalize("NFKD", raw_suffix.lstrip("."))
+        .encode("ascii", "ignore")
+        .decode("ascii")
+    )
+    clean_suffix = re.sub(r"[^A-Za-z0-9]+", "", ascii_suffix)
+    clean_stem = clean_stem[:200].rstrip("._-") or "file"
+    return f"{clean_stem}.{clean_suffix}" if clean_suffix else clean_stem
 
 _chunker_singleton: FactoryChunker | None = None
 
@@ -600,7 +632,8 @@ class IngestionPipelineService:
             yield loaded_files
 
     def _generate_obj_key(self, filename: str, time_series: str) -> str:
-        return f"rag/document/{time_series}/{Path(filename).name}"
+        safe_name = _sanitize_storage_filename(filename)
+        return f"rag/document/{time_series}/{safe_name}"
 
 
     def _generate_asset_obj_key(self, document_id: UUID, asset_id: str) -> str:
