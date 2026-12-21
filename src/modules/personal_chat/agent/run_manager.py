@@ -34,12 +34,14 @@ class BufferedRunEvent:
     data: dict[str, Any]
 
     def to_wire_payload(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "seq": self.seq,
             "event": self.event,
-            "route": self.route,
             "data": self.data,
         }
+        if self.route is not None:
+            payload["route"] = self.route
+        return payload
 
     def to_sse(self) -> str:
         return format_sse_frame(

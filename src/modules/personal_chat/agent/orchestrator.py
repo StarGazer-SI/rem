@@ -197,6 +197,113 @@ def get_agent_run_manager() -> AgentRunManager:
     return agent_run_manager
 
 
+# Human-friendly status labels for client-facing SSE progress events (never expose raw tool/route names).
+_CLIENT_TOOL_LABELS: dict[str, tuple[str, str]] = {
+    "run_duckdb_sql": ("Reading table...", "Finished reading table"),
+    "list_tabular_tables": ("Inspecting available tables...", "Checked available tables"),
+    "get_table_schema": ("Reading table schema...", "Read table schema"),
+    "search_document_chunks": ("Searching documents...", "Searched documents"),
+    "retrieve_documents": ("Searching documents...", "Searched documents"),
+    "expand_chunk_context": ("Reading surrounding context...", "Read surrounding context"),
+    "inspect_image": ("Inspecting image...", "Inspected image"),
+    "inspect_prev_turns": ("Reviewing earlier conversation...", "Reviewed earlier conversation"),
+    "create_workspace_document": ("Drafting document...", "Created document"),
+    "update_workspace_document": ("Updating document...", "Updated document"),
+    "read_workspace_document": ("Reading document...", "Read document"),
+    "list_workspace_documents": ("Checking documents...", "Checked documents"),
+}
+
+_CLIENT_STEP_LABELS: dict[str, tuple[str, str]] = {
+    "retrieve": ("Searching documents...", "Searched documents"),
+    "retrieve_all": ("Searching documents...", "Searched documents"),
+    "plan_subqueries": ("Planning search...", "Planned search"),
+    "plan_step": ("Thinking...", "Planned next step"),
+    "plan": ("Planning response...", "Planned response"),
+    "supervisor_plan": ("Planning response...", "Planned response"),
+    "discover_tools": ("Preparing tools...", "Prepared tools"),
+    "verify": ("Verifying answer...", "Verified answer"),
+    "supervisor_verify": ("Verifying answer...", "Verified answer"),
+    "synthesize": ("Writing response...", "Finished writing response"),
+    "tool_call": ("Running tool...", "Finished tool"),
+}
+
+
+def format_client_step_event(
+    event_name: str,
+    step_data: dict[str, Any],
+) -> dict[str, Any]:
+    """Translate raw internal tool/step metadata into clean user-facing SSE status payloads.
+
+    Strips internal tool identifiers (e.g., ``run_duckdb_sql``), raw SQL/arguments,
+    and internal router/worker node names before publishing to client SSE streams.
+    """
+    is_completed = event_name == "step_completed"
+    idx = 1 if is_completed else 0
+
+    raw_tool = str(step_data.get("tool_name") or step_data.get("tool") or "").strip().lower()
+    raw_step = str(step_data.get("step") or step_data.get("task_type") or "").strip().lower()
+
+    if raw_tool:
+        pair = _CLIENT_TOOL_LABELS.get(raw_tool)
+        if pair is None:
+            if "sql" in raw_tool or "table" in raw_tool or "duckdb" in raw_tool:
+                pair = ("Reading table...", "Finished reading table")
+            elif "image" in raw_tool or "vision" in raw_tool:
+                pair = ("Inspecting image...", "Inspected image")
+            elif "search" in raw_tool or "retriev" in raw_tool or "chunk" in raw_tool:
+                pair = ("Searching documents...", "Searched documents")
+            elif "turn" in raw_tool or "memory" in raw_tool:
+                pair = ("Reviewing earlier conversation...", "Reviewed earlier conversation")
+            elif "doc" in raw_tool:
+                pair = ("Working on document...", "Finished document update")
+            else:
+                pair = ("Using connected tool...", "Finished using tool")
+        label = pair[idx]
+    elif raw_step in _CLIENT_STEP_LABELS:
+        label = _CLIENT_STEP_LABELS[raw_step][idx]
+    else:
+        label = "Completed step" if is_completed else "Working..."
+
+    payload: dict[str, Any] = {"label": label}
+    if is_completed:
+        payload["success"] = step_data.get("success", not bool(step_data.get("error")))
+        if isinstance(step_data.get("latency_ms"), (int, float)):
+            payload["latency_ms"] = step_data["latency_ms"]
+    return payload
+
+
+def _sanitize_done_payload_for_client(
+    done_payload: dict[str, Any],
+    *,
+    run_id: UUID,
+    conversation_id: UUID,
+    user_message_id: UUID,
+    assistant_message_id: UUID,
+    user_message_created_at: datetime,
+    assistant_message_created_at: datetime,
+    final_answer: str,
+) -> dict[str, Any]:
+    """Build client-facing SSE `done` payload with timestamps and without internal route/tool names."""
+    sanitized = {
+        k: v
+        for k, v in done_payload.items()
+        if k not in {"route", "router_reason", "tool_traces", "plan", "sub_queries"}
+    }
+    sanitized.update(
+        {
+            "run_id": str(run_id),
+            "conversation_id": str(conversation_id),
+            "user_message_id": str(user_message_id),
+            "assistant_message_id": str(assistant_message_id),
+            "user_message_created_at": user_message_created_at.isoformat(),
+            "assistant_message_created_at": assistant_message_created_at.isoformat(),
+            "created_at": assistant_message_created_at.isoformat(),
+            "model_answer": final_answer,
+        }
+    )
+    return sanitized
+
+
 class ChatOrchestratorService:
     """Detached background chat turn orchestrator with short-lived DB sessions & SSE event bus.
 
@@ -445,6 +552,7 @@ class ChatOrchestratorService:
             run_id = run.id
             user_msg_id = user_msg.id
             assistant_msg_id = assistant_msg.id
+            user_msg_created_at = getattr(user_msg, "created_at", None) or datetime.now(timezone.utc)
 
         # Spawn detached background task (DB session above is ALREADY closed!)
         dispatch_req = RouterDispatchRequest(
@@ -474,6 +582,7 @@ class ChatOrchestratorService:
                 run_id=run_id,
                 user_message_id=user_msg_id,
                 assistant_message_id=assistant_msg_id,
+                user_message_created_at=user_msg_created_at,
                 turn_index=turn_index,
                 model_name=model_name,
                 dispatch_req=dispatch_req,
@@ -583,6 +692,7 @@ class ChatOrchestratorService:
             run_id = run.id
             user_msg_id = user_msg.id
             assistant_msg_id = assistant_msg.id
+            user_msg_created_at = getattr(user_msg, "created_at", None) or datetime.now(timezone.utc)
             user_query = user_msg.content
             turn_index = user_msg.turn_index
 
@@ -613,6 +723,7 @@ class ChatOrchestratorService:
                 run_id=run_id,
                 user_message_id=user_msg_id,
                 assistant_message_id=assistant_msg_id,
+                user_message_created_at=user_msg_created_at,
                 turn_index=turn_index,
                 model_name=model_name,
                 dispatch_req=dispatch_req,
@@ -705,6 +816,9 @@ class ChatOrchestratorService:
                 message_id=user_msg_id,
             )
             user_query = trigger_msg.content if trigger_msg is not None else ""
+            user_msg_created_at = (
+                getattr(trigger_msg, "created_at", None) or datetime.now(timezone.utc)
+            )
             turn_index = trigger_msg.turn_index if trigger_msg is not None else 1
             prompt_tokens_est = (
                 trigger_msg.token_count
@@ -775,6 +889,7 @@ class ChatOrchestratorService:
                 run_id=run_id,
                 user_message_id=user_msg_id,
                 assistant_message_id=assistant_msg_id,
+                user_message_created_at=user_msg_created_at,
                 turn_index=turn_index,
                 model_name=model_name,
                 dispatch_req=dispatch_req,
@@ -892,8 +1007,10 @@ class ChatOrchestratorService:
         prompt_tokens_est: int,
         increment_turn_count: bool = True,
         resume_route: PipelineRoute | None = None,
+        user_message_created_at: datetime | None = None,
     ) -> ChatTurnResponse | None:
         start_ts = time.perf_counter()
+        resolved_user_created_at = user_message_created_at or datetime.now(timezone.utc)
         selected_route = resume_route or PipelineRoute.SINGLE_STEP
         router_reason: str | None = None
         answer_tokens: list[str] = []
@@ -904,12 +1021,13 @@ class ChatOrchestratorService:
 
         await handle.publish(
             event="run_started",
-            route=resume_route.value if resume_route is not None else None,
+            route=None,
             data={
                 "run_id": str(run_id),
                 "conversation_id": str(conversation_id),
                 "user_message_id": str(user_message_id),
                 "assistant_message_id": str(assistant_message_id),
+                "user_message_created_at": resolved_user_created_at.isoformat(),
                 "resumed": resume_route is not None,
             },
         )
@@ -929,9 +1047,11 @@ class ChatOrchestratorService:
                 ev_data = dict(router_event.data or {})
 
                 if ev_name == "route_selected":
+                    # Capture internally for AgentRun audit/evals; never expose route choice in client SSE.
                     selected_route = ev_route
                     router_reason = ev_data.get("reason")
-                elif ev_name == "token":
+                    continue
+                if ev_name == "token":
                     delta = str(ev_data.get("delta") or "")
                     if delta:
                         answer_tokens.append(delta)
@@ -939,6 +1059,13 @@ class ChatOrchestratorService:
                     cits = ev_data.get("citations")
                     if isinstance(cits, list):
                         raw_citations = [c for c in cits if isinstance(c, dict)]
+                elif ev_name == "step_started":
+                    await handle.publish(
+                        event="step_started",
+                        route=None,
+                        data=format_client_step_event("step_started", ev_data),
+                    )
+                    continue
                 elif ev_name == "step_completed":
                     step_counter += 1
                     await self._persist_step_isolated(
@@ -946,14 +1073,23 @@ class ChatOrchestratorService:
                         step_index=step_counter,
                         step_data=ev_data,
                     )
+                    await handle.publish(
+                        event="step_completed",
+                        route=None,
+                        data=format_client_step_event("step_completed", ev_data),
+                    )
+                    continue
                 elif ev_name == "hil_required":
                     pending_hil_payload = ev_data
                 elif ev_name == "done":
+                    # Defer client `done` frame until DB finalization completes so it carries
+                    # the persisted assistant_message_created_at and strips internal route metadata.
                     done_payload = ev_data
+                    continue
 
                 await handle.publish(
                     event=ev_name,
-                    route=ev_route.value if ev_route is not None else None,
+                    route=None,
                     data=ev_data,
                 )
 
@@ -1063,6 +1199,7 @@ class ChatOrchestratorService:
                     if raw_citations
                     else []
                 )
+                assistant_completed_at = datetime.now(timezone.utc)
                 await agent_repo.update_run(
                     run_id=run_id,
                     updates={
@@ -1076,7 +1213,7 @@ class ChatOrchestratorService:
                         "completion_tokens": completion_tokens_est,
                         "estimated_cost_usd": cost_usd,
                         "latency_ms": total_latency_ms,
-                        "completed_at": datetime.now(timezone.utc),
+                        "completed_at": assistant_completed_at,
                     },
                 )
                 await agent_repo.update_conversation_after_turn(
@@ -1090,7 +1227,35 @@ class ChatOrchestratorService:
                     owner_user_id=owner_user_id,
                     run_id=run_id,
                 )
+                persisted_assistant_msg = (
+                    await agent_repo.get_message_by_id(
+                        owner_user_id=owner_user_id,
+                        conversation_id=conversation_id,
+                        message_id=assistant_message_id,
+                    )
+                    if hasattr(agent_repo, "get_message_by_id")
+                    else None
+                )
+                assistant_msg_created_at = (
+                    getattr(persisted_assistant_msg, "created_at", None)
+                    or assistant_completed_at
+                )
                 await db.commit()
+
+            await handle.publish(
+                event="done",
+                route=None,
+                data=_sanitize_done_payload_for_client(
+                    done_payload,
+                    run_id=run_id,
+                    conversation_id=conversation_id,
+                    user_message_id=user_message_id,
+                    assistant_message_id=assistant_message_id,
+                    user_message_created_at=resolved_user_created_at,
+                    assistant_message_created_at=assistant_msg_created_at,
+                    final_answer=final_answer,
+                ),
+            )
 
             # Background Topic Bucket memory write (NEVER on waiting_hil or paused_checkpoint)
             if not is_paused:
@@ -1145,6 +1310,8 @@ class ChatOrchestratorService:
                 conversation_id=conversation_id,
                 user_message_id=user_message_id,
                 assistant_message_id=assistant_message_id,
+                user_message_created_at=resolved_user_created_at,
+                assistant_message_created_at=assistant_msg_created_at,
                 run=run_resp,
                 answer=final_answer,
                 citations=cit_items,
@@ -1171,7 +1338,7 @@ class ChatOrchestratorService:
             )
             await handle.publish(
                 event="error",
-                route=selected_route.value,
+                route=None,
                 data={"code": "RUN_CANCELLED", "message": "Generation cancelled by user."},
             )
             await handle.mark_finished(None)
@@ -1213,7 +1380,7 @@ class ChatOrchestratorService:
             )
             await handle.publish(
                 event="error",
-                route=selected_route.value,
+                route=None,
                 data={
                     "code": "RUN_FAILED",
                     "message": f"Chat execution failed: {type(exc).__name__}",

@@ -332,16 +332,16 @@ async def test_detached_worker_continues_after_client_disconnect_and_supports_re
         )
         assert returned_run_id == run_id
 
-        # Client #1 reads first 2 events (run_started + route_selected) then DISCONNECTS!
+        # Client #1 reads first event (run_started; route_selected is suppressed from client SSE) then DISCONNECTS!
         seen_by_client_1: list[tuple[int, str]] = []
         sub = handle.subscribe(after_seq=0)
         async for ev in sub:
             seen_by_client_1.append((ev.seq, ev.event))
-            if len(seen_by_client_1) == 2:
+            if len(seen_by_client_1) == 1:
                 await sub.aclose()  # Simulate HTTP client closing tab / switching chats!
                 break
 
-        assert [name for _, name in seen_by_client_1] == ["run_started", "route_selected"]
+        assert [name for _, name in seen_by_client_1] == ["run_started"]
 
         # Unblock background worker — it MUST continue uninterrupted and finish!
         continue_gate.set()
@@ -355,6 +355,7 @@ async def test_detached_worker_continues_after_client_disconnect_and_supports_re
         assert len(persisted_citations) == 1
         assert final_msg_updates[-1]["status"] == MessageStatus.COMPLETED
         assert final_run_updates[-1]["status"] == RunStatus.COMPLETED
+        assert final_run_updates[-1]["route"] == PipelineRoute.SINGLE_STEP
         assert isinstance(final_run_updates[-1]["estimated_cost_usd"], Decimal)
 
         # Verify every opened DB session was cleanly closed (never held open across stream)
@@ -365,21 +366,22 @@ async def test_detached_worker_continues_after_client_disconnect_and_supports_re
         await asyncio.sleep(0.05)
         memory_svc.record_turn.assert_awaited_once()
 
-        # Client #2 RE-ATTACHES with after_seq=2 and gets ONLY the missed events!
+        # Client #2 RE-ATTACHES with after_seq=1 and gets ONLY the missed events (never route_selected)!
         reattached_events = [
             frame
             async for frame in orch.stream_run_sse(
                 owner_user_id=user_id,
                 run_id=run_id,
-                after_seq=2,
+                after_seq=1,
             )
         ]
-        reattached_names = [
-            json.loads(line[6:])["event"]
+        reattached_payloads = [
+            json.loads(line[6:])
             for frame in reattached_events
             for line in frame.splitlines()
             if line.startswith("data: ")
         ]
+        reattached_names = [payload["event"] for payload in reattached_payloads]
         assert reattached_names == [
             "step_completed",
             "token",
@@ -387,6 +389,7 @@ async def test_detached_worker_continues_after_client_disconnect_and_supports_re
             "citations",
             "done",
         ]
+        assert all("route" not in payload for payload in reattached_payloads)
 
 
 # =====================================================================

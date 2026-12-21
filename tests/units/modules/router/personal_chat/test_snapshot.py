@@ -245,5 +245,6 @@ class TestSnapshotRouter:
             "messages"
         ][0]["content"]
         assert "Keep answers under 1 sentence." in sys_prompt
-        assert "Turn #1:" in sys_prompt
-        assert "Turn #3:" in sys_prompt
+        assert "Turn #1:" not in sys_prompt
+        assert "User: Q1 | Assistant: A1" in sys_prompt
+        assert "User: Q3 | Assistant: A3" in sys_prompt

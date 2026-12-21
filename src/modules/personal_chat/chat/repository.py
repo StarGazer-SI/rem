@@ -152,6 +152,7 @@ class ChatRepository:
         limit: int = 30,
         before_cursor_ts: datetime | None = None,
         before_cursor_id: UUID | None = None,
+        around_message_id: UUID | None = None,
     ) -> tuple[list[Message], dict[UUID | None, list[UUID]], bool]:
         """Fetch one keyset-paginated window of the active branch (oldest -> newest) + sibling map.
 
@@ -166,7 +167,65 @@ class ChatRepository:
         page_ids: list[UUID] = []
         has_more = False
 
-        if active_leaf_message_id is not None:
+        if around_message_id is not None:
+            # Walk the active branch (or chronological thread if no leaf set) and slice
+            # a balanced window centered around `around_message_id`.
+            if active_leaf_message_id is not None:
+                base_q = select(
+                    Message.id,
+                    Message.parent_message_id,
+                    literal(0).label("depth"),
+                ).where(
+                    Message.id == active_leaf_message_id,
+                    Message.conversation_id == conversation_id,
+                    Message.owner_user_id == owner_user_id,
+                )
+                cte = base_q.cte(name="active_branch_around", recursive=True)
+                recursive_q = select(
+                    Message.id,
+                    Message.parent_message_id,
+                    (cte.c.depth + 1).label("depth"),
+                ).where(
+                    Message.id == cte.c.parent_message_id,
+                    Message.conversation_id == conversation_id,
+                    Message.owner_user_id == owner_user_id,
+                    cte.c.depth < 2000,
+                )
+                cte = cte.union_all(recursive_q)
+                walk_rows = list(
+                    (
+                        await self.db.execute(
+                            select(cte.c.id).order_by(cte.c.depth.asc())
+                        )
+                    ).scalars().all()
+                )
+                ordered_ids = list(reversed(walk_rows))
+            else:
+                ordered_ids = list(
+                    (
+                        await self.db.execute(
+                            select(Message.id)
+                            .where(
+                                Message.owner_user_id == owner_user_id,
+                                Message.conversation_id == conversation_id,
+                            )
+                            .order_by(Message.created_at.asc(), Message.id.asc())
+                        )
+                    ).scalars().all()
+                )
+
+            try:
+                target_idx = ordered_ids.index(around_message_id)
+            except ValueError:
+                return [], {}, False
+
+            half = limit // 2
+            start_idx = max(0, target_idx - half)
+            end_idx = min(len(ordered_ids), start_idx + limit)
+            start_idx = max(0, end_idx - limit)
+            page_ids = ordered_ids[start_idx:end_idx]
+            has_more = start_idx > 0
+        elif active_leaf_message_id is not None:
             # Determine starting node for the upward ancestor walk
             start_id = active_leaf_message_id
             skip_start = False
@@ -269,6 +328,69 @@ class ChatRepository:
             )
 
         return ordered_msgs, sibling_map, has_more
+
+    async def list_active_branch_user_outline(
+        self,
+        *,
+        owner_user_id: UUID,
+        conversation_id: UUID,
+        active_leaf_message_id: UUID | None,
+        limit: int = 100,
+    ) -> list[tuple[UUID, int, str, datetime]]:
+        """Return lightweight ``(id, turn_index, content, created_at)`` tuples for active-branch user messages."""
+        if active_leaf_message_id is not None:
+            base_q = select(
+                Message.id,
+                Message.parent_message_id,
+                Message.role,
+                Message.turn_index,
+                Message.content,
+                Message.created_at,
+                literal(0).label("depth"),
+            ).where(
+                Message.id == active_leaf_message_id,
+                Message.conversation_id == conversation_id,
+                Message.owner_user_id == owner_user_id,
+            )
+            cte = base_q.cte(name="active_branch_outline", recursive=True)
+            recursive_q = select(
+                Message.id,
+                Message.parent_message_id,
+                Message.role,
+                Message.turn_index,
+                Message.content,
+                Message.created_at,
+                (cte.c.depth + 1).label("depth"),
+            ).where(
+                Message.id == cte.c.parent_message_id,
+                Message.conversation_id == conversation_id,
+                Message.owner_user_id == owner_user_id,
+                cte.c.depth < 2000,
+            )
+            cte = cte.union_all(recursive_q)
+            stmt = (
+                select(cte.c.id, cte.c.turn_index, cte.c.content, cte.c.created_at)
+                .where(cte.c.role == MessageRole.USER)
+                .order_by(cte.c.depth.desc())
+            )
+            rows = list((await self.db.execute(stmt)).all())
+            if len(rows) > limit:
+                rows = rows[-limit:]
+            return [(r[0], int(r[1]), str(r[2] or ""), r[3]) for r in rows]
+
+        stmt = (
+            select(Message.id, Message.turn_index, Message.content, Message.created_at)
+            .where(
+                Message.owner_user_id == owner_user_id,
+                Message.conversation_id == conversation_id,
+                Message.role == MessageRole.USER,
+            )
+            .order_by(Message.created_at.asc(), Message.id.asc())
+        )
+        rows = list((await self.db.execute(stmt)).all())
+        if len(rows) > limit:
+            rows = rows[-limit:]
+        return [(r[0], int(r[1]), str(r[2] or ""), r[3]) for r in rows]
 
     async def list_conversation_messages_with_citations(
         self,

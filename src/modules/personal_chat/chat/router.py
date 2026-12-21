@@ -9,6 +9,7 @@ from modules.personal_chat.chat.model import ConversationStatus
 from modules.personal_chat.chat.schema import (
     ConversationDetailResponse,
     ConversationListResponse,
+    ConversationMessageOutlineResponse,
     ConversationMessagesResponse,
     CreateConversationRequest,
     DeleteResourceResponse,
@@ -147,6 +148,10 @@ async def list_conversation_messages(
     conversation_id: UUID,
     limit: int = Query(default=30, ge=1, le=100),
     before_cursor: str | None = Query(default=None),
+    around_message_id: UUID | None = Query(
+        default=None,
+        description="Optional target message UUID to center the returned transcript window around (for jumping to older turns).",
+    ),
     hydrate_images: bool = Query(default=True),
     user_id: UUID = Depends(require_user_profile_and_get_id),
     service: ChatService = Depends(),
@@ -156,7 +161,30 @@ async def list_conversation_messages(
         conversation_id=conversation_id,
         limit=limit,
         before_cursor=before_cursor,
+        around_message_id=around_message_id,
         hydrate_images=hydrate_images,
+    )
+
+
+@router.get(
+    "/{conversation_id}/messages/outline",
+    summary="Get lightweight active-branch user message outline for jump-to-turn navigation",
+    status_code=status.HTTP_200_OK,
+    response_model=ConversationMessageOutlineResponse,
+    dependencies=[Depends(rate_limit_by_user(max_requests=60, window_sec=60))],
+)
+async def list_conversation_message_outline(
+    conversation_id: UUID,
+    limit: int = Query(default=100, ge=1, le=500),
+    preview_chars: int = Query(default=120, ge=20, le=300),
+    user_id: UUID = Depends(require_user_profile_and_get_id),
+    service: ChatService = Depends(),
+) -> ConversationMessageOutlineResponse:
+    return await service.get_message_outline(
+        owner_user_id=user_id,
+        conversation_id=conversation_id,
+        limit=limit,
+        preview_chars=preview_chars,
     )
 
 

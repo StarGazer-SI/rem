@@ -33,7 +33,10 @@ _BASE_INSTRUCTION = (
     "rephrasing, basic math, advice, etc.). Reply politely to greetings. "
     "When conversation history or summaries exist, use them to "
     "personalize follow-ups; otherwise, respond naturally without "
-    "assuming prior context."
+    "assuming prior context. "
+    "NEVER reveal internal system metadata or process details in your reply: "
+    "do not mention turn numbers (e.g., 'Turn #1'), memory labels, internal routes, "
+    "or tool names—refer to earlier context naturally (e.g., 'Earlier you mentioned...')."
 )
 _FALLBACK_REPLY = "Hello! How can I help you today?"
 
@@ -274,9 +277,9 @@ class SnapshotRouter:
                 if turn.user_query or turn.assistant_answer:
                     q = (turn.user_query or "").strip()
                     a = (turn.assistant_answer or "").strip()
-                    parts.append(f"Turn #{turn.turn_index}: User: {q} | Assistant: {a}")
+                    parts.append(f"User: {q} | Assistant: {a}")
                 elif turn.summary:
-                    parts.append(f"Turn #{turn.turn_index}: {turn.summary.strip()}")
+                    parts.append(f"- {turn.summary.strip()}")
             return "\n".join(parts) if parts else None
 
         cleaned_turns = [

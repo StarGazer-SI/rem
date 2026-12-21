@@ -24,6 +24,7 @@ from modules.personal_chat.chat.schema import (
     BranchMessageItem,
     ConversationDetailResponse,
     ConversationListResponse,
+    ConversationMessageOutlineResponse,
     ConversationMessagesResponse,
     ConversationResponse,
     CreateConversationRequest,
@@ -32,6 +33,7 @@ from modules.personal_chat.chat.schema import (
     ForkConversationRequest,
     ForkConversationResponse,
     MessageCitationItem,
+    MessageOutlineItem,
     PinDocumentRequest,
     PinnedDocumentItem,
     PinnedDocumentListResponse,
@@ -492,6 +494,7 @@ class ChatService:
         conversation_id: UUID,
         limit: int = 30,
         before_cursor: str | None = None,
+        around_message_id: UUID | None = None,
         hydrate_images: bool = True,
     ) -> ConversationMessagesResponse:
         conv = await self.repo.get_conversation_by_id(
@@ -505,7 +508,9 @@ class ChatService:
             )
 
         cursor_ts, cursor_id = (
-            decode_keyset_cursor(before_cursor) if before_cursor else (None, None)
+            decode_keyset_cursor(before_cursor)
+            if (before_cursor and around_message_id is None)
+            else (None, None)
         )
         page_msgs, sibling_map, has_more = (
             await self.repo.list_active_branch_messages_page(
@@ -515,8 +520,14 @@ class ChatService:
                 limit=limit,
                 before_cursor_ts=cursor_ts,
                 before_cursor_id=cursor_id,
+                around_message_id=around_message_id,
             )
         )
+        if around_message_id is not None and not page_msgs:
+            raise NotFoundException(
+                message="Target message not found on the active conversation branch.",
+                error_code="MESSAGE_NOT_FOUND",
+            )
 
         hydrated_citations_per_msg = await asyncio.gather(
             *(
@@ -575,6 +586,59 @@ class ChatService:
                 status=True,
                 description="Active branch messages retrieved successfully.",
                 count=len(branch_items),
+            ),
+        )
+
+    async def get_message_outline(
+        self,
+        *,
+        owner_user_id: UUID,
+        conversation_id: UUID,
+        limit: int = 100,
+        preview_chars: int = 120,
+    ) -> ConversationMessageOutlineResponse:
+        """Return a lightweight list of active-branch user prompts for turn-jump navigation."""
+        conv = await self.repo.get_conversation_by_id(
+            owner_user_id=owner_user_id,
+            conversation_id=conversation_id,
+        )
+        if conv is None:
+            raise NotFoundException(
+                message="Conversation not found.",
+                error_code="CONVERSATION_NOT_FOUND",
+            )
+
+        raw_rows = await self.repo.list_active_branch_user_outline(
+            owner_user_id=owner_user_id,
+            conversation_id=conversation_id,
+            active_leaf_message_id=conv.active_leaf_message_id,
+            limit=limit,
+        )
+        items: list[MessageOutlineItem] = []
+        for msg_id, turn_idx, content, created_at in raw_rows:
+            compact = " ".join(content.split())
+            preview = (
+                compact[: preview_chars - 1].rstrip() + "…"
+                if len(compact) > preview_chars
+                else compact
+            )
+            items.append(
+                MessageOutlineItem(
+                    id=msg_id,
+                    turn_index=turn_idx,
+                    preview=preview,
+                    created_at=created_at,
+                )
+            )
+
+        return ConversationMessageOutlineResponse(
+            conversation_id=conv.id,
+            active_leaf_message_id=conv.active_leaf_message_id,
+            items=items,
+            response_details=SchemaResponseDetails(
+                status=True,
+                description="Conversation user message outline retrieved successfully.",
+                count=len(items),
             ),
         )
 

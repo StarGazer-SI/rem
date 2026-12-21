@@ -90,10 +90,30 @@ Authorization: Bearer {{accessToken}}
 ###
 # 6. List Active-Branch Messages — Keyset Paginated (Private - Owner Only)
 # Bounded `WITH RECURSIVE` walk over active branch stopping at `limit + 1`, with sibling counts & citations.
-# Pass `before_cursor` (from `nextCursor`) to load older messages in the thread.
+# Pass `before_cursor` (from `nextCursor`) to load older messages, or `around_message_id` to jump to a turn.
 # Expected: HTTP 200 OK.
 # @name listMessages
 GET {{host}}/api/private/chat/conversations/{{conversationId}}/messages?limit=30&hydrate_images=true
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+
+###
+# 6B. List Active-Branch User Message Outline — Turn Jump Index (Private - Owner Only)
+# Lightweight chronological list of active-branch user prompts (`id`, `turnIndex`, `preview`, `createdAt`)
+# so the client can jump directly to any turn without paginating the full history.
+# Expected: HTTP 200 OK.
+# @name listMessageOutline
+GET {{host}}/api/private/chat/conversations/{{conversationId}}/messages/outline?limit=100&preview_chars=120
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+
+###
+# 6C. Jump to Window Around a Specific Message (Private - Owner Only)
+# Loads a transcript window centered around `around_message_id` from the outline.
+# Expected: HTTP 200 OK (or 404 if not on the active branch).
+GET {{host}}/api/private/chat/conversations/{{conversationId}}/messages?limit=30&around_message_id={{sampleMessageId}}&hydrate_images=true
 X-Header: {{secret_header_value}}
 Authorization: Bearer {{accessToken}}
 

@@ -144,6 +144,8 @@ class ChatTurnResponse(BaseSchema):
     conversation_id: UUID
     user_message_id: UUID
     assistant_message_id: UUID
+    user_message_created_at: datetime | None = None
+    assistant_message_created_at: datetime | None = None
     run: AgentRunResponse
     answer: str
     citations: list[MessageCitationItem] = Field(default_factory=list)

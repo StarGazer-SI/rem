@@ -216,6 +216,24 @@ class ConversationMessagesResponse(BaseSchema):
     response_details: SchemaResponseDetails
 
 
+class MessageOutlineItem(BaseSchema):
+    """Lightweight user-turn index item for quick turn-jump navigation in long conversations."""
+
+    id: UUID
+    turn_index: int = Field(ge=0)
+    preview: str
+    created_at: datetime
+
+
+class ConversationMessageOutlineResponse(BaseSchema):
+    """Ordered active-branch index of user messages for jump-to-turn navigation."""
+
+    conversation_id: UUID
+    active_leaf_message_id: UUID | None = None
+    items: list[MessageOutlineItem] = Field(default_factory=list)
+    response_details: SchemaResponseDetails
+
+
 class SwitchBranchRequest(BaseSchema):
     """Request to switch the active message branch to the selected sibling/target message."""
 
