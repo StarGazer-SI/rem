@@ -202,6 +202,10 @@ class QueryRouter:
             payload["recent_turn_hints"] = request.recent_turn_hints
         if request.has_pinned_documents:
             payload["has_pinned_documents"] = True
+        if request.has_inline_images:
+            payload["has_inline_images"] = True
+        if request.has_inline_documents:
+            payload["has_inline_documents"] = True
         return json.dumps(payload, ensure_ascii=False)
 
     @retry(
@@ -269,9 +273,29 @@ class QueryRouter:
                 latency_ms=(time.perf_counter() - start) * 1000,
             )
 
-        # 2. 0 ms deterministic greeting / empty fast-path on idle threads
+        # 2. 0 ms deterministic fast-paths on idle threads
         normalized = self._normalize_text(req.query)
         if not normalized or normalized in GREETINGS_SET:
+            # If user attached a document with no/minimal text, route to single_step to inspect it.
+            if req.has_inline_documents:
+                return RoutingDecision(
+                    route=PipelineRoute.SINGLE_STEP,
+                    confidence=1.0,
+                    reason="attached_document_fast_path",
+                    needs_clarification=False,
+                    fallback_used=False,
+                    latency_ms=(time.perf_counter() - start) * 1000,
+                )
+            # If user attached only image(s) with no/minimal text, route straight to snapshot (direct vision).
+            if req.has_inline_images and not req.has_pinned_documents:
+                return RoutingDecision(
+                    route=PipelineRoute.SNAPSHOT,
+                    confidence=1.0,
+                    reason="direct_image_fast_path",
+                    needs_clarification=False,
+                    fallback_used=False,
+                    latency_ms=(time.perf_counter() - start) * 1000,
+                )
             return RoutingDecision(
                 route=PipelineRoute.SNAPSHOT,
                 confidence=1.0,
@@ -347,6 +371,8 @@ class QueryRouter:
                 focus_topic_title=req.focus_topic_title,
                 recent_turn_hints=req.recent_turn_hints,
                 has_pinned_documents=bool(req.document_ids),
+                has_inline_images=bool(req.inline_images),
+                has_inline_documents=bool(req.inline_documents),
             )
             decision = await router.classify(routing_req)
             writer(router.to_stream_event(decision))
@@ -421,6 +447,8 @@ class QueryRouter:
                 conversation_summary=convo_summary,
                 recent_turns=recent_turns,
                 custom_instructions=req.custom_instructions,
+                inline_images=req.inline_images,
+                inline_documents=req.inline_documents,
             )
 
             done_payload: dict[str, Any] | None = None
@@ -441,6 +469,8 @@ class QueryRouter:
                 memory_context=state.get("memory_context"),
                 custom_instructions=req.custom_instructions,
                 document_ids=req.document_ids,
+                inline_images=req.inline_images,
+                inline_documents=req.inline_documents,
                 allowed_tool_names=req.allowed_tool_names,
                 resolved_tools=req.resolved_tools,
                 server_credentials=req.server_credentials,
@@ -468,6 +498,8 @@ class QueryRouter:
                 memory_context=state.get("memory_context"),
                 custom_instructions=req.custom_instructions,
                 document_ids=req.document_ids,
+                inline_images=req.inline_images,
+                inline_documents=req.inline_documents,
                 allowed_tool_names=req.allowed_tool_names,
                 resolved_tools=req.resolved_tools,
                 server_credentials=req.server_credentials,
@@ -496,6 +528,8 @@ class QueryRouter:
                 memory_context=state.get("memory_context"),
                 custom_instructions=req.custom_instructions,
                 document_ids=req.document_ids,
+                inline_images=req.inline_images,
+                inline_documents=req.inline_documents,
                 allowed_tool_names=req.allowed_tool_names,
                 resolved_tools=req.resolved_tools,
                 server_credentials=req.server_credentials,

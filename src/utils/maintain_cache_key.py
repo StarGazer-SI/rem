@@ -11,6 +11,7 @@ from core.settings import settings
 
 MEMORY_HOT_CACHE_TTL_SEC = 86400  # 24 hours
 MEMORY_WRITE_LOCK_TTL_SEC = 30    # 30 seconds
+ATTACHMENT_PREVIEW_CACHE_TTL_SEC = 900  # 15 minutes
 
 # Atomic compare-and-delete so a worker never releases another worker's lock after TTL expiry.
 _RELEASE_LOCK_LUA = """
@@ -345,3 +346,64 @@ class MaintainCacheKeyUtils:
                     await self.async_cache.delete(key)
         except Exception as exc:
             logger.warning(f"Failed to invalidate memory cache for {conversation_id}: {exc}")
+
+    # =====================================================================
+    # Chat Attachment Ephemeral Preview Cache (In-Flight RAG Carryover)
+    # =====================================================================
+
+    def get_attachment_preview_key(self, document_id: str | UUID) -> str:
+        """Redis key for fast-extracted ephemeral document preview while RAG indexing runs."""
+        return f"chat:attach_preview:{document_id}"
+
+    async def get_attachment_preview_cache(
+        self,
+        document_id: str | UUID,
+    ) -> dict | None:
+        """Read cached fast-extracted preview payload for an in-flight document, or None."""
+        cache = self.async_cache
+        if cache is None:
+            return None
+        key = self.get_attachment_preview_key(document_id)
+        try:
+            raw = await cache.get(key)
+            if raw is None:
+                return None
+            data = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+            return data if isinstance(data, dict) else None
+        except Exception as exc:
+            logger.warning(f"Failed to read attachment preview cache for {document_id}: {exc}")
+            return None
+
+    async def set_attachment_preview_cache(
+        self,
+        document_id: str | UUID,
+        payload: dict,
+        ttl_sec: int = ATTACHMENT_PREVIEW_CACHE_TTL_SEC,
+    ) -> None:
+        """Store fast-extracted preview payload in Redis with mandatory TTL."""
+        cache = self.async_cache
+        if cache is None:
+            return
+        key = self.get_attachment_preview_key(document_id)
+        try:
+            await cache.set(
+                name=key,
+                value=json.dumps(payload, default=str),
+                ex=ttl_sec,
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to cache attachment preview for {document_id}: {exc}")
+
+    async def invalidate_attachment_preview_cache(
+        self,
+        document_id: str | UUID,
+    ) -> None:
+        """Delete ephemeral preview cache once background RAG ingestion finishes or fails."""
+        cache = self.async_cache
+        if cache is None:
+            return
+        key = self.get_attachment_preview_key(document_id)
+        try:
+            await cache.delete(key)
+        except Exception as exc:
+            logger.warning(f"Failed to invalidate attachment preview cache for {document_id}: {exc}")

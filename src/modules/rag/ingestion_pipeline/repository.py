@@ -56,6 +56,7 @@ class IngestionRepository:
                 mime_type=document["mime_type"],
                 file_size_bytes=document["file_size_bytes"],
                 storage_key=document["storage_key"],
+                status=document.get("status", IngestionStatus.PENDING),
                 user_id=user_id if user_id is not None else document.get("user_id"),
             )
             for document in documents
@@ -306,3 +307,19 @@ class IngestionRepository:
 
         if conv_rows or folder_rows:
             await self.db.flush()
+
+    async def get_documents_by_ids(
+        self,
+        document_ids: list[UUID],
+        user_id: UUID,
+    ) -> list[Document]:
+        """Fetch user-owned Document rows for a batch of UUIDs."""
+        if not document_ids:
+            return []
+        stmt = (
+            select(Document)
+            .where(Document.id.in_(document_ids))
+            .where(Document.user_id == user_id)
+        )
+        result = await self.db.execute(stmt)
+        return list(result.scalars().all())

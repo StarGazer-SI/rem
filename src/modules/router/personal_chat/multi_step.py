@@ -38,6 +38,11 @@ from modules.rag.retriever.document_reranker import DocumentReranker
 from modules.rag.retriever.document_retriever import DocumentRetriever
 from modules.rag.retriever.schema import RetrievedChunk
 from modules.router.personal_chat.child_labourer import ChildLabourer
+from modules.router.personal_chat.multimodal import (
+    build_multimodal_user_content,
+    format_inline_documents_section,
+    select_multimodal_client_and_model,
+)
 from modules.router.personal_chat.schema import (
     ChildLabourerInput,
     ChildLabourerOutput,
@@ -274,9 +279,15 @@ class MultiStepRouter:
         self,
         *,
         messages: list[dict[str, Any]],
+        has_images: bool = False,
     ) -> Any:
-        return await self.client.chat.completions.create(
-            model=self.model_name,
+        active_client, active_model = select_multimodal_client_and_model(
+            self.client,
+            self.model_name,
+            has_images=has_images,
+        )
+        return await active_client.chat.completions.create(
+            model=active_model,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,
@@ -527,6 +538,7 @@ class MultiStepRouter:
             sub_queries = list(state.get("sub_queries") or [])
             step_logs = list(state.get("step_logs") or [])
 
+            inline_docs_prior = format_inline_documents_section(req.inline_documents)
             task = ChildLabourerInput(
                 task_id="multi_step",
                 title="Multi-Step Analytical Investigation",
@@ -538,6 +550,7 @@ class MultiStepRouter:
                     "Explicitly call out missing data or discrepancies instead of guessing.",
                 ],
                 tool_hints=sub_queries[:3],
+                prior_context=inline_docs_prior or None,
                 route=PipelineRoute.MULTI_STEP,
                 user_id=req.user_id,
                 thread_id=req.thread_id,
@@ -586,7 +599,8 @@ class MultiStepRouter:
             route_start = float(state.get("route_start") or time.perf_counter())
 
             sys_sections = [_MULTI_STEP_SYNTHESIS_PROMPT]
-            if not chunks:
+            has_inline_evidence = bool(req.inline_documents or req.inline_images)
+            if not chunks and not has_inline_evidence:
                 sys_sections.append(_ZERO_CHUNK_HONESTY_ADDENDUM)
             if req.custom_instructions and req.custom_instructions.strip():
                 sys_sections.append(
@@ -599,6 +613,9 @@ class MultiStepRouter:
             mem_block = SingleStepRouter._format_memory_section(proxy_req)
             if mem_block:
                 sys_sections.append(f"## Conversation Memory\n{mem_block}")
+            inline_docs_block = format_inline_documents_section(req.inline_documents)
+            if inline_docs_block:
+                sys_sections.append(inline_docs_block)
             chunks_block = SingleStepRouter._format_chunks_section(chunks)
             if chunks_block:
                 sys_sections.append(chunks_block)
@@ -617,8 +634,14 @@ class MultiStepRouter:
                 stream = await router._stream_synthesis_llm(
                     messages=[
                         {"role": "system", "content": "\n\n".join(sys_sections)},
-                        {"role": "user", "content": user_prompt},
-                    ]
+                        {
+                            "role": "user",
+                            "content": build_multimodal_user_content(
+                                user_prompt, req.inline_images
+                            ),
+                        },
+                    ],
+                    has_images=bool(req.inline_images),
                 )
                 async for chunk in stream:
                     choices = getattr(chunk, "choices", None) or []

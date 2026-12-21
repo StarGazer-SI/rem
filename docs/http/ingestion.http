@@ -114,6 +114,20 @@ Authorization: Bearer {{accessToken}}
 ]
 
 
+### Capture fields from Step 3A response
+@documentId = {{confirmUploadsForConversation.response.body.$.0.id}}
+
+
+### =========================================================================
+### STEP 4: Poll Document Ingestion Status (200 OK)
+### Used by chat UI attachment chips to show live progress (pending -> completed)
+### while the user can already chat immediately via fast attachment reading.
+### =========================================================================
+GET {{host}}/api/private/documents/status?ids={{documentId}}
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+
 ### =========================================================================
 ### STEP 3B: Confirm uploaded files with per-item conversationId / folderId (201)
 ### Alternative to query params when a single batch targets specific chats/folders.

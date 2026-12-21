@@ -36,6 +36,11 @@ from modules.mcp_server.tool_retrieval.retriever import (
 from modules.rag.retriever.schema import RetrievedChunk
 from modules.router.personal_chat.child_labourer import ChildLabourer
 from modules.router.personal_chat.multi_step import _extract_interrupt_payload
+from modules.router.personal_chat.multimodal import (
+    build_multimodal_user_content,
+    format_inline_documents_section,
+    select_multimodal_client_and_model,
+)
 from modules.router.personal_chat.schema import (
     AgenticPlan,
     AgenticRequest,
@@ -363,9 +368,15 @@ class AgenticRouter:
         self,
         *,
         messages: list[dict[str, Any]],
+        has_images: bool = False,
     ) -> Any:
-        return await self.client.chat.completions.create(
-            model=self.model_name,
+        active_client, active_model = select_multimodal_client_and_model(
+            self.client,
+            self.model_name,
+            has_images=has_images,
+        )
+        return await active_client.chat.completions.create(
+            model=active_model,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,
@@ -839,6 +850,9 @@ class AgenticRouter:
             mem_block = SingleStepRouter._format_memory_section(proxy_req)
             if mem_block:
                 sys_sections.append(f"## Conversation Memory\n{mem_block}")
+            inline_docs_block = format_inline_documents_section(req.inline_documents)
+            if inline_docs_block:
+                sys_sections.append(inline_docs_block)
             chunks_block = SingleStepRouter._format_chunks_section(chunks)
             if chunks_block:
                 sys_sections.append(chunks_block)
@@ -856,8 +870,14 @@ class AgenticRouter:
                 stream = await router._synthesis_stream(
                     messages=[
                         {"role": "system", "content": "\n\n".join(sys_sections)},
-                        {"role": "user", "content": user_content},
-                    ]
+                        {
+                            "role": "user",
+                            "content": build_multimodal_user_content(
+                                user_content, req.inline_images
+                            ),
+                        },
+                    ],
+                    has_images=bool(req.inline_images),
                 )
                 async for chunk in stream:
                     choices = getattr(chunk, "choices", None) or []

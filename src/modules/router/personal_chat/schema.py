@@ -26,6 +26,39 @@ RouterEventType = Literal[
 ]
 
 
+class InlineImageAttachment(BaseModel):
+    """Direct multimodal image input passed to the LLM/VLM without RAG or tool calls."""
+
+    document_id: UUID | None = Field(
+        default=None,
+        description="Optional uploaded Document UUID (None for rendered scanned-PDF preview pages).",
+    )
+    filename: str = Field(description="Human-readable filename or page label.")
+    mime_type: str = Field(default="image/jpeg", description="Image MIME type.")
+    image_url: str = Field(
+        repr=False,
+        description="Presigned S3 URL or inline base64 data URI reachable by the model.",
+    )
+
+
+class InlineDocumentAttachment(BaseModel):
+    """Fast-extracted ephemeral text preview for an attached or still-ingesting document."""
+
+    document_id: UUID = Field(description="Owning Document UUID.")
+    filename: str = Field(description="Original filename shown to the model.")
+    file_type: str = Field(default="unknown", description="File extension / type.")
+    status: str = Field(default="pending", description="Current ingestion status.")
+    content_text: str = Field(default="", description="Fast-extracted document text or table preview.")
+    truncated: bool = Field(
+        default=False,
+        description="True when content_text was clipped to the per-turn token budget.",
+    )
+    note: str | None = Field(
+        default=None,
+        description="Optional factual note (e.g., still indexing remaining pages in background).",
+    )
+
+
 class TurnPointer(BaseModel):
     """Compact pointer to a semantically relevant past turn from conversation memory.
 
@@ -76,6 +109,14 @@ class RoutingRequest(BaseModel):
     has_pinned_documents: bool = Field(
         default=False,
         description="True when the folder or conversation has pinned RAG documents in scope.",
+    )
+    has_inline_images: bool = Field(
+        default=False,
+        description="True when direct multimodal images are attached to this turn.",
+    )
+    has_inline_documents: bool = Field(
+        default=False,
+        description="True when fast-extracted inline document context is attached to this turn.",
     )
 
     @field_validator("query")
@@ -149,6 +190,14 @@ class SnapshotRequest(BaseModel):
     custom_instructions: str | None = Field(
         default=None,
         description="Optional Folder + Conversation custom instructions.",
+    )
+    inline_images: list[InlineImageAttachment] = Field(
+        default_factory=list,
+        description="Optional direct multimodal images sent straight to the model.",
+    )
+    inline_documents: list[InlineDocumentAttachment] = Field(
+        default_factory=list,
+        description="Optional fast-extracted inline document context.",
     )
 
     @field_validator("query")
@@ -243,6 +292,14 @@ class SingleStepRequest(BaseModel):
     document_ids: list[UUID] | None = Field(
         default=None,
         description="Optional pinned document ID scope enforced during retrieval & MCP expansion.",
+    )
+    inline_images: list[InlineImageAttachment] = Field(
+        default_factory=list,
+        description="Optional direct multimodal images attached to this turn.",
+    )
+    inline_documents: list[InlineDocumentAttachment] = Field(
+        default_factory=list,
+        description="Optional fast-extracted inline document context for attached or still-ingesting docs.",
     )
     allowed_tool_names: set[str] | None = Field(
         default=None,
@@ -367,6 +424,14 @@ class MultiStepRequest(BaseModel):
     document_ids: list[UUID] | None = Field(
         default=None,
         description="Optional pinned document ID allowlist enforced during retrieval & expansion.",
+    )
+    inline_images: list[InlineImageAttachment] = Field(
+        default_factory=list,
+        description="Optional direct multimodal images attached to this turn.",
+    )
+    inline_documents: list[InlineDocumentAttachment] = Field(
+        default_factory=list,
+        description="Optional fast-extracted inline document context for attached or still-ingesting docs.",
     )
     allowed_tool_names: set[str] | None = Field(
         default=None,
@@ -514,6 +579,14 @@ class RouterDispatchRequest(BaseModel):
     chunks: list[RetrievedChunk] = Field(
         default_factory=list,
         description="Optional pre-hydrated chunks forwarded to retrieval routes.",
+    )
+    inline_images: list[InlineImageAttachment] = Field(
+        default_factory=list,
+        description="Optional direct multimodal images attached to this turn.",
+    )
+    inline_documents: list[InlineDocumentAttachment] = Field(
+        default_factory=list,
+        description="Optional fast-extracted inline document context for attached or still-ingesting docs.",
     )
     allowed_tool_names: set[str] | None = Field(
         default=None,
@@ -683,6 +756,14 @@ class AgenticRequest(BaseModel):
     chunks: list[RetrievedChunk] = Field(
         default_factory=list,
         description="Optional pre-hydrated chunks seeding ChildLabourer workers.",
+    )
+    inline_images: list[InlineImageAttachment] = Field(
+        default_factory=list,
+        description="Optional direct multimodal images attached to this turn.",
+    )
+    inline_documents: list[InlineDocumentAttachment] = Field(
+        default_factory=list,
+        description="Optional fast-extracted inline document context for attached or still-ingesting docs.",
     )
     allowed_tool_names: set[str] | None = Field(
         default=None,

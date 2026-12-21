@@ -575,6 +575,23 @@ class ChatRepository:
         result = await self.db.execute(stmt)
         return result.scalars().first()
 
+    async def get_owned_documents_by_ids(
+        self,
+        *,
+        owner_user_id: UUID,
+        document_ids: Sequence[UUID],
+    ) -> list[Document]:
+        """Batch-fetch user-owned Document records by UUID list."""
+        unique_ids = list(dict.fromkeys(document_ids))
+        if not unique_ids:
+            return []
+        stmt = select(Document).where(
+            Document.id.in_(unique_ids),
+            Document.user_id == owner_user_id,
+        )
+        result = await self.db.execute(stmt)
+        return list(result.scalars().all())
+
     async def get_conversation_pin(
         self,
         *,

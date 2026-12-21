@@ -11,7 +11,16 @@ from base.schema import BaseSchema
 
 
 # CONSTANTS
+ALLOWED_IMAGE_MIME_TYPES: frozenset[str] = frozenset({
+    "image/png",
+    "image/jpeg",
+    "image/webp",
+    "image/gif",
+})
+
 ALLOWED_MIME_TYPES: frozenset[str] = frozenset({
+    # Direct Chat Images (multimodal vision; skipped by RAG chunking)
+    *ALLOWED_IMAGE_MIME_TYPES,
     # PDF
     "application/pdf",
     # Markdown & Plain Text
@@ -47,6 +56,13 @@ ALLOWED_MIME_TYPES: frozenset[str] = frozenset({
     "text/x-yaml",
     "application/x-yaml",
 })
+
+
+def is_image_mime_type(mime_type: str | None) -> bool:
+    """Return True when ``mime_type`` is a supported direct chat image type."""
+    if not mime_type:
+        return False
+    return mime_type.lower().strip() in ALLOWED_IMAGE_MIME_TYPES
 
 
 # =====================================================================

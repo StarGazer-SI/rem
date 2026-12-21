@@ -32,6 +32,7 @@ from modules.personal_chat.chat.schema import (
     EffectiveChatContext,
     ForkConversationRequest,
     ForkConversationResponse,
+    MessageAttachmentItem,
     MessageCitationItem,
     MessageOutlineItem,
     PinDocumentRequest,
@@ -42,7 +43,8 @@ from modules.personal_chat.chat.schema import (
     SwitchBranchResponse,
     UpdateConversationRequest,
 )
-from modules.rag.ingestion_pipeline.model import Document
+from modules.rag.ingestion_pipeline.model import Document, IngestionStatus
+from modules.rag.ingestion_pipeline.schema import is_image_mime_type
 from utils.maintain_cache_key import MaintainCacheKeyUtils
 from utils.pagination import decode_keyset_cursor, encode_keyset_cursor
 from utils.schema_response import SchemaResponseDetails
@@ -439,6 +441,142 @@ class ChatService:
             )
         return items
 
+    async def _hydrate_attachments_batch(
+        self,
+        *,
+        owner_user_id: UUID | None,
+        messages: list[Message],
+        hydrate_images: bool = True,
+    ) -> list[list[MessageAttachmentItem]]:
+        """Parse persisted `metadata_json['attachments']`, refresh live status, and sign image previews."""
+        raw_per_msg: list[list[dict]] = []
+        all_doc_ids: list[UUID] = []
+
+        for msg in messages:
+            meta = msg.metadata_json if isinstance(msg.metadata_json, dict) else {}
+            raw_list = meta.get("attachments")
+            entries = [e for e in raw_list if isinstance(e, dict)] if isinstance(raw_list, list) else []
+            raw_per_msg.append(entries)
+            for entry in entries:
+                raw_id = entry.get("document_id") or entry.get("documentId")
+                if raw_id:
+                    try:
+                        all_doc_ids.append(UUID(str(raw_id)))
+                    except (ValueError, TypeError):
+                        pass
+
+        if not all_doc_ids:
+            return [[] for _ in messages]
+
+        docs_by_id: dict[UUID, Document] = {}
+        if owner_user_id is not None and hasattr(self.repo, "get_owned_documents_by_ids"):
+            try:
+                docs = await self.repo.get_owned_documents_by_ids(
+                    owner_user_id=owner_user_id,
+                    document_ids=all_doc_ids,
+                )
+                docs_by_id = {d.id: d for d in docs}
+            except Exception as exc:
+                logger.warning(
+                    "Attachment metadata lookup failed for user={} ({}: {}).",
+                    owner_user_id,
+                    type(exc).__name__,
+                    exc,
+                )
+
+        signed_urls: dict[UUID, str] = {}
+        if hydrate_images and self.s3_service is not None and docs_by_id:
+            image_targets = [
+                (doc.id, doc.storage_key)
+                for doc in docs_by_id.values()
+                if doc.storage_key and is_image_mime_type(doc.mime_type)
+            ]
+            if image_targets:
+                async def _sign_one(doc_id: UUID, key: str) -> tuple[UUID, str | None]:
+                    try:
+                        url = await self.s3_service.generate_download_url(
+                            object_key=key,
+                            expires_in=settings.EXPIRES_IN,
+                        )
+                        return doc_id, url
+                    except Exception as exc:
+                        logger.warning(
+                            "Attachment image preview signing failed for key='{}' ({}: {}).",
+                            key,
+                            type(exc).__name__,
+                            exc,
+                        )
+                        return doc_id, None
+
+                results = await asyncio.gather(
+                    *(_sign_one(did, key) for did, key in image_targets)
+                )
+                signed_urls = {did: url for did, url in results if url is not None}
+
+        hydrated_per_msg: list[list[MessageAttachmentItem]] = []
+        for entries in raw_per_msg:
+            items: list[MessageAttachmentItem] = []
+            for entry in entries:
+                raw_id = entry.get("document_id") or entry.get("documentId")
+                if not raw_id:
+                    continue
+                try:
+                    doc_id = UUID(str(raw_id))
+                except (ValueError, TypeError):
+                    continue
+                doc = docs_by_id.get(doc_id)
+                mime_type = (
+                    doc.mime_type
+                    if doc is not None
+                    else (entry.get("mime_type") or entry.get("mimeType"))
+                )
+                kind = (
+                    "image"
+                    if (entry.get("kind") == "image" or is_image_mime_type(mime_type))
+                    else "document"
+                )
+                raw_status = (
+                    doc.status
+                    if doc is not None
+                    else entry.get("status", IngestionStatus.PENDING)
+                )
+                try:
+                    status_val = (
+                        raw_status
+                        if isinstance(raw_status, IngestionStatus)
+                        else IngestionStatus(str(raw_status))
+                    )
+                except ValueError:
+                    status_val = IngestionStatus.PENDING
+
+                items.append(
+                    MessageAttachmentItem(
+                        document_id=doc_id,
+                        filename=str(
+                            doc.filename
+                            if doc is not None
+                            else (entry.get("filename") or "attachment")
+                        ),
+                        file_type=str(
+                            doc.file_type
+                            if doc is not None
+                            else (entry.get("file_type") or entry.get("fileType") or "unknown")
+                        ),
+                        mime_type=mime_type,
+                        file_size_bytes=(
+                            doc.file_size_bytes
+                            if doc is not None
+                            else (entry.get("file_size_bytes") or entry.get("fileSizeBytes"))
+                        ),
+                        kind=kind,
+                        status=status_val,
+                        preview_url=signed_urls.get(doc_id) if kind == "image" else None,
+                    )
+                )
+            hydrated_per_msg.append(items)
+
+        return hydrated_per_msg
+
     async def _build_branch_message_items(
         self,
         all_messages: list[Message],
@@ -448,19 +586,29 @@ class ChatService:
     ) -> list[BranchMessageItem]:
         active_path = _resolve_active_path(all_messages, active_leaf_id)
         sibling_map = _build_sibling_map(all_messages)
+        owner_uid = active_path[0].owner_user_id if active_path else None
 
-        hydrated_citations_per_msg = await asyncio.gather(
-            *(
-                self._hydrate_citations(
-                    list(msg.citations or []),
-                    hydrate_images=hydrate_images,
+        hydrated_citations_per_msg, hydrated_attachments_per_msg = await asyncio.gather(
+            asyncio.gather(
+                *(
+                    self._hydrate_citations(
+                        list(msg.citations or []),
+                        hydrate_images=hydrate_images,
+                    )
+                    for msg in active_path
                 )
-                for msg in active_path
-            )
+            ),
+            self._hydrate_attachments_batch(
+                owner_user_id=owner_uid,
+                messages=active_path,
+                hydrate_images=hydrate_images,
+            ),
         )
 
         items: list[BranchMessageItem] = []
-        for msg, cits in zip(active_path, hydrated_citations_per_msg):
+        for msg, cits, atts in zip(
+            active_path, hydrated_citations_per_msg, hydrated_attachments_per_msg
+        ):
             siblings = sibling_map.get(msg.parent_message_id, [msg.id])
             try:
                 branch_index = siblings.index(msg.id) + 1
@@ -478,6 +626,7 @@ class ChatService:
                     model_name=msg.model_name,
                     token_count=msg.token_count,
                     metadata_json=dict(msg.metadata_json or {}),
+                    attachments=atts,
                     citations=cits,
                     branch_index=branch_index,
                     branch_count=max(1, len(siblings)),
@@ -529,18 +678,27 @@ class ChatService:
                 error_code="MESSAGE_NOT_FOUND",
             )
 
-        hydrated_citations_per_msg = await asyncio.gather(
-            *(
-                self._hydrate_citations(
-                    list(msg.citations or []),
-                    hydrate_images=hydrate_images,
+        hydrated_citations_per_msg, hydrated_attachments_per_msg = await asyncio.gather(
+            asyncio.gather(
+                *(
+                    self._hydrate_citations(
+                        list(msg.citations or []),
+                        hydrate_images=hydrate_images,
+                    )
+                    for msg in page_msgs
                 )
-                for msg in page_msgs
-            )
+            ),
+            self._hydrate_attachments_batch(
+                owner_user_id=owner_user_id,
+                messages=page_msgs,
+                hydrate_images=hydrate_images,
+            ),
         )
 
         branch_items: list[BranchMessageItem] = []
-        for msg, cits in zip(page_msgs, hydrated_citations_per_msg):
+        for msg, cits, atts in zip(
+            page_msgs, hydrated_citations_per_msg, hydrated_attachments_per_msg
+        ):
             siblings = sibling_map.get(msg.parent_message_id, [msg.id])
             try:
                 branch_index = siblings.index(msg.id) + 1
@@ -558,6 +716,7 @@ class ChatService:
                     model_name=msg.model_name,
                     token_count=msg.token_count,
                     metadata_json=dict(msg.metadata_json or {}),
+                    attachments=atts,
                     citations=cits,
                     branch_index=branch_index,
                     branch_count=max(1, len(siblings)),

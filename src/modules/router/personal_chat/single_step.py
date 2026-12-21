@@ -38,6 +38,11 @@ from modules.rag.retriever.asset_hydrator import AssetHydrator
 from modules.rag.retriever.document_reranker import DocumentReranker
 from modules.rag.retriever.document_retriever import DocumentRetriever
 from modules.rag.retriever.schema import RetrievedChunk
+from modules.router.personal_chat.multimodal import (
+    build_multimodal_user_content,
+    format_inline_documents_section,
+    select_multimodal_client_and_model,
+)
 from modules.router.personal_chat.schema import (
     Citation,
     RouterStreamEvent,
@@ -225,9 +230,15 @@ class SingleStepRouter:
         *,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
+        has_images: bool = False,
     ) -> Any:
+        active_client, active_model = select_multimodal_client_and_model(
+            self.client,
+            self.model_name,
+            has_images=has_images,
+        )
         kwargs: dict[str, Any] = {
-            "model": self.model_name,
+            "model": active_model,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "timeout": self.timeout,
@@ -237,7 +248,7 @@ class SingleStepRouter:
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
-        return await self.client.chat.completions.create(**kwargs)
+        return await active_client.chat.completions.create(**kwargs)
 
     async def _retrieve_and_hydrate(
         self,
@@ -348,7 +359,8 @@ class SingleStepRouter:
     ) -> str:
         sections: list[str] = [_GROUNDED_SYSTEM_DIRECTIVE]
 
-        if not chunks:
+        has_inline_evidence = bool(request.inline_documents or request.inline_images)
+        if not chunks and not has_inline_evidence:
             sections.append(_ZERO_CHUNK_HONESTY_ADDENDUM)
 
         custom = (request.custom_instructions or "").strip()
@@ -358,6 +370,10 @@ class SingleStepRouter:
         memory_block = self._format_memory_section(request)
         if memory_block:
             sections.append(f"## Conversation Memory\n{memory_block}")
+
+        inline_docs_block = format_inline_documents_section(request.inline_documents)
+        if inline_docs_block:
+            sections.append(inline_docs_block)
 
         chunks_block = self._format_chunks_section(chunks)
         if chunks_block:
@@ -443,9 +459,10 @@ class SingleStepRouter:
                 ]
 
             system_prompt = router._build_system_prompt(req, chunks)
+            user_content = build_multimodal_user_content(req.query, req.inline_images)
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": system_prompt},
-                {"role": "user", "content": req.query},
+                {"role": "user", "content": user_content},
             ]
             return {
                 "chunks": chunks,
@@ -488,6 +505,7 @@ class SingleStepRouter:
                 stream = await router._create_stream(
                     messages=messages,
                     tools=active_tools,
+                    has_images=bool(req.inline_images),
                 )
                 async for chunk in stream:
                     choices = getattr(chunk, "choices", None) or []

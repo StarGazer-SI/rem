@@ -258,6 +258,9 @@ class Settings(BaseSettings):
     VLM_AUTH_REQUIRED: bool | None = None
     VLM_MODEL_NAME: str = "gpt-4o-mini"
     VLM_IMAGE_DELIVERY: Literal["auto", "base64", "presigned_url"] = "auto"
+    MAIN_LLM_SUPPORTS_VISION: bool = True
+    ATTACHMENT_INLINE_MAX_TOKENS: int = 6000
+    ATTACHMENT_SMALL_DOC_INLINE_MAX_TOKENS: int = 4000
 
     # EMBEDDINGS, CHUNKING & TOKENIZATION
     EMBEDDING_MODEL_PROVIDER_URL: str = "https://api.openai.com/v1"

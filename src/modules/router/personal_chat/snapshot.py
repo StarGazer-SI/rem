@@ -21,6 +21,12 @@ from tenacity import (
 from clients.openai_client import get_llm_client, optional_reasoning_kwargs
 from core.settings import settings
 from modules.model_memory.personal_chat.schema import MemoryTurnSummary
+from modules.router.personal_chat.multimodal import (
+    DEFAULT_ATTACHMENT_PROMPT,
+    build_multimodal_user_content,
+    format_inline_documents_section,
+    select_multimodal_client_and_model,
+)
 from modules.router.personal_chat.schema import (
     RouterStreamEvent,
     SnapshotRequest,
@@ -75,18 +81,24 @@ class SnapshotRouter:
     )
     async def _chat(
         self,
-        query: str,
+        user_content: str | list[dict[str, Any]],
         instruction: str,
         temperature: float = 0.3,
+        has_images: bool = False,
     ) -> ChatCompletion:
-        return await self.client.chat.completions.create(
-            model=self.model_name,
+        active_client, active_model = select_multimodal_client_and_model(
+            self.client,
+            self.model_name,
+            has_images=has_images,
+        )
+        return await active_client.chat.completions.create(
+            model=active_model,
             temperature=temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,
             messages=[
                 {"role": "system", "content": instruction},
-                {"role": "user", "content": query},
+                {"role": "user", "content": user_content},
             ],
             **optional_reasoning_kwargs(),
         )
@@ -106,19 +118,25 @@ class SnapshotRouter:
     )
     async def _chat_stream(
         self,
-        query: str,
+        user_content: str | list[dict[str, Any]],
         instruction: str,
         temperature: float = 0.3,
+        has_images: bool = False,
     ) -> Any:
-        return await self.client.chat.completions.create(
-            model=self.model_name,
+        active_client, active_model = select_multimodal_client_and_model(
+            self.client,
+            self.model_name,
+            has_images=has_images,
+        )
+        return await active_client.chat.completions.create(
+            model=active_model,
             temperature=temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,
             stream=True,
             messages=[
                 {"role": "system", "content": instruction},
-                {"role": "user", "content": query},
+                {"role": "user", "content": user_content},
             ],
             **optional_reasoning_kwargs(),
         )
@@ -138,13 +156,19 @@ class SnapshotRouter:
         if history:
             sections.append(f"History:\n{history}")
 
+        inline_docs_block = format_inline_documents_section(request.inline_documents)
+        if inline_docs_block:
+            sections.append(inline_docs_block)
+
         return "\n\n".join(sections)
 
     async def snapshot(self, request: SnapshotRequest) -> SnapshotResponse:
-        """Answer short conversational queries quickly using up to 3 recent turns of memory."""
+        """Answer short conversational or direct-image queries quickly."""
         start = time.perf_counter()
+        has_images = bool(request.inline_images)
+        has_docs = bool(request.inline_documents)
 
-        if not request.query:
+        if not request.query and not has_images and not has_docs:
             return SnapshotResponse(
                 model_name=self.model_name,
                 model_answer=_FALLBACK_REPLY,
@@ -153,12 +177,22 @@ class SnapshotRouter:
 
         logger.info("Routed in snapshot. Answering real quick.")
         instruction = self._build_instruction(request)
+        user_content = build_multimodal_user_content(
+            request.query or DEFAULT_ATTACHMENT_PROMPT,
+            request.inline_images,
+        )
+        _, active_model = select_multimodal_client_and_model(
+            self.client,
+            self.model_name,
+            has_images=has_images,
+        )
 
         try:
             response = await self._chat(
-                query=request.query,
+                user_content=user_content,
                 instruction=instruction,
                 temperature=self.temperature,
+                has_images=has_images,
             )
             answer = (
                 (response.choices[0].message.content or "").strip()
@@ -174,7 +208,7 @@ class SnapshotRouter:
             answer = _FALLBACK_REPLY
 
         return SnapshotResponse(
-            model_name=self.model_name,
+            model_name=active_model,
             model_answer=answer,
             latency_ms=(time.perf_counter() - start) * 1000,
         )
@@ -185,8 +219,10 @@ class SnapshotRouter:
     ) -> AsyncIterator[RouterStreamEvent]:
         """Stream snapshot tokens as typed `RouterStreamEvent` events (`token`..., `done`)."""
         start = time.perf_counter()
+        has_images = bool(request.inline_images)
+        has_docs = bool(request.inline_documents)
 
-        if not request.query:
+        if not request.query and not has_images and not has_docs:
             yield RouterStreamEvent(
                 event="token",
                 route=PipelineRoute.SNAPSHOT,
@@ -206,13 +242,23 @@ class SnapshotRouter:
 
         logger.info("Streaming snapshot response.")
         instruction = self._build_instruction(request)
+        user_content = build_multimodal_user_content(
+            request.query or DEFAULT_ATTACHMENT_PROMPT,
+            request.inline_images,
+        )
+        _, active_model = select_multimodal_client_and_model(
+            self.client,
+            self.model_name,
+            has_images=has_images,
+        )
         parts: list[str] = []
 
         try:
             stream = await self._chat_stream(
-                query=request.query,
+                user_content=user_content,
                 instruction=instruction,
                 temperature=self.temperature,
+                has_images=has_images,
             )
             async for chunk in stream:
                 choices = getattr(chunk, "choices", None) or []
@@ -249,7 +295,7 @@ class SnapshotRouter:
             )
 
         payload = SnapshotResponse(
-            model_name=self.model_name,
+            model_name=active_model,
             model_answer=answer,
             latency_ms=(time.perf_counter() - start) * 1000,
         )

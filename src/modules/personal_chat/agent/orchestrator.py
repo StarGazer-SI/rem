@@ -17,6 +17,11 @@ from modules.mcp_server.registry.repository import MCPRegistryRepository
 from modules.mcp_server.registry.service import MCPRegistryService
 from modules.model_memory.personal_chat.schema import MemoryWriteRequest
 from modules.model_memory.personal_chat.service import PersonalMemoryService
+from modules.personal_chat.agent.attachment_loader import (
+    AttachmentCandidate,
+    AttachmentContextLoader,
+    is_in_flight_status,
+)
 from modules.personal_chat.agent.model import (
     AgentRun,
     AgentStep,
@@ -51,11 +56,17 @@ from modules.personal_chat.chat.model import (
     MessageStatus,
 )
 from modules.personal_chat.chat.repository import ChatRepository
-from modules.personal_chat.chat.schema import MessageCitationItem
+from modules.personal_chat.chat.schema import (
+    MessageAttachmentItem,
+    MessageCitationItem,
+)
 from modules.personal_chat.chat.service import (
     ChatService,
     get_personal_memory_service,
 )
+from modules.rag.ingestion_pipeline.model import IngestionStatus
+from modules.rag.ingestion_pipeline.schema import is_image_mime_type
+from modules.router.personal_chat.multimodal import DEFAULT_ATTACHMENT_PROMPT
 from modules.router.personal_chat.query_router import QueryRouter
 from modules.router.personal_chat.schema import RouterDispatchRequest
 from modules.system.authentication.auth_repository import AuthenticationRepository
@@ -325,12 +336,142 @@ class ChatOrchestratorService:
         run_manager: AgentRunManager,
         session_factory_provider: Callable[[], Any] = postgres_session,
         mcp_tools_resolver: Callable[[UUID, Any], Any] | None = None,
+        attachment_loader: AttachmentContextLoader | None = None,
     ) -> None:
         self.query_router = query_router
         self.memory_service = memory_service
         self.run_manager = run_manager
         self._session_factory_provider = session_factory_provider
         self._mcp_tools_resolver = mcp_tools_resolver
+        self._attachment_loader = attachment_loader or AttachmentContextLoader()
+
+    @staticmethod
+    def _extract_attachment_ids_from_metadata(metadata_json: Any) -> list[UUID]:
+        if not isinstance(metadata_json, dict):
+            return []
+        raw_list = metadata_json.get("attachments")
+        if not isinstance(raw_list, list):
+            return []
+        ids: list[UUID] = []
+        for entry in raw_list:
+            if not isinstance(entry, dict):
+                continue
+            raw_id = entry.get("document_id") or entry.get("documentId")
+            if raw_id:
+                try:
+                    ids.append(UUID(str(raw_id)))
+                except (ValueError, TypeError):
+                    pass
+        return list(dict.fromkeys(ids))
+
+    async def _resolve_turn_attachments_and_candidates(
+        self,
+        *,
+        chat_repo: Any,
+        owner_user_id: UUID,
+        explicit_doc_ids: list[UUID],
+        pinned_doc_ids: list[UUID],
+    ) -> tuple[list[dict[str, Any]], list[MessageAttachmentItem], list[AttachmentCandidate]]:
+        """Validate explicit attachments and gather any still-ingesting pinned docs for carryover."""
+        lookup_ids = list(dict.fromkeys([*explicit_doc_ids, *pinned_doc_ids]))
+        if not lookup_ids or not hasattr(chat_repo, "get_owned_documents_by_ids"):
+            if explicit_doc_ids:
+                raise NotFoundException(
+                    message="One or more attached documents were not found.",
+                    error_code="DOCUMENT_NOT_FOUND",
+                )
+            return [], [], []
+
+        docs = await chat_repo.get_owned_documents_by_ids(
+            owner_user_id=owner_user_id,
+            document_ids=lookup_ids,
+        )
+        docs_by_id = {doc.id: doc for doc in docs}
+
+        missing_explicit = [did for did in explicit_doc_ids if did not in docs_by_id]
+        if missing_explicit:
+            raise NotFoundException(
+                message="One or more attached documents were not found.",
+                error_code="DOCUMENT_NOT_FOUND",
+            )
+
+        persisted_dicts: list[dict[str, Any]] = []
+        attachment_items: list[MessageAttachmentItem] = []
+        candidates: list[AttachmentCandidate] = []
+        seen_candidate_ids: set[UUID] = set()
+
+        for did in explicit_doc_ids:
+            doc = docs_by_id[did]
+            kind = "image" if is_image_mime_type(doc.mime_type) else "document"
+            status_val = (
+                doc.status
+                if isinstance(doc.status, IngestionStatus)
+                else IngestionStatus(str(doc.status))
+            )
+            persisted_dicts.append(
+                {
+                    "document_id": str(doc.id),
+                    "filename": doc.filename,
+                    "file_type": doc.file_type,
+                    "mime_type": doc.mime_type,
+                    "file_size_bytes": doc.file_size_bytes,
+                    "kind": kind,
+                    "status": status_val.value,
+                }
+            )
+            attachment_items.append(
+                MessageAttachmentItem(
+                    document_id=doc.id,
+                    filename=doc.filename,
+                    file_type=doc.file_type,
+                    mime_type=doc.mime_type,
+                    file_size_bytes=doc.file_size_bytes,
+                    kind=kind,
+                    status=status_val,
+                )
+            )
+            candidates.append(
+                AttachmentCandidate(
+                    document_id=doc.id,
+                    filename=doc.filename,
+                    file_type=doc.file_type,
+                    mime_type=doc.mime_type,
+                    storage_key=getattr(doc, "storage_key", None),
+                    status=status_val,
+                    file_size_bytes=doc.file_size_bytes,
+                    explicitly_attached=True,
+                )
+            )
+            seen_candidate_ids.add(doc.id)
+
+        # Carry over any conversation-pinned documents that are STILL ingesting (Turn 2+ safety)
+        for did in pinned_doc_ids:
+            if did in seen_candidate_ids:
+                continue
+            doc = docs_by_id.get(did)
+            if doc is None or is_image_mime_type(doc.mime_type):
+                continue
+            status_val = (
+                doc.status
+                if isinstance(doc.status, IngestionStatus)
+                else IngestionStatus(str(doc.status))
+            )
+            if is_in_flight_status(status_val):
+                candidates.append(
+                    AttachmentCandidate(
+                        document_id=doc.id,
+                        filename=doc.filename,
+                        file_type=doc.file_type,
+                        mime_type=doc.mime_type,
+                        storage_key=getattr(doc, "storage_key", None),
+                        status=status_val,
+                        file_size_bytes=doc.file_size_bytes,
+                        explicitly_attached=False,
+                    )
+                )
+                seen_candidate_ids.add(doc.id)
+
+        return persisted_dicts, attachment_items, candidates
 
     def _require_session_factory(self) -> Any:
         factory = self._session_factory_provider()
@@ -508,11 +649,26 @@ class ChatOrchestratorService:
                 )
             )
 
+            persisted_attachments, attachment_items, attachment_candidates = (
+                await self._resolve_turn_attachments_and_candidates(
+                    chat_repo=chat_repo,
+                    owner_user_id=owner_user_id,
+                    explicit_doc_ids=list(payload.attachment_document_ids),
+                    pinned_doc_ids=list(effective_ctx.pinned_document_ids or []),
+                )
+            )
+
             turn_index = await agent_repo.get_next_turn_index(
                 conversation_id=conversation_id
             )
-            prompt_tokens_est = count_tokens(payload.content)
+            effective_query = payload.content or DEFAULT_ATTACHMENT_PROMPT
+            prompt_tokens_est = count_tokens(effective_query)
             model_name = effective_ctx.effective_model or settings.MAIN_LLM_MODEL_NAME
+            user_meta = (
+                {"attachments": persisted_attachments}
+                if persisted_attachments
+                else {}
+            )
 
             try:
                 user_msg = await agent_repo.create_message(
@@ -524,6 +680,7 @@ class ChatOrchestratorService:
                     content=payload.content,
                     status=MessageStatus.COMPLETED,
                     token_count=prompt_tokens_est,
+                    metadata_json=user_meta,
                 )
                 assistant_msg = await agent_repo.create_message(
                     conversation_id=conversation_id,
@@ -556,7 +713,7 @@ class ChatOrchestratorService:
 
         # Spawn detached background task (DB session above is ALREADY closed!)
         dispatch_req = RouterDispatchRequest(
-            query=payload.content,
+            query=effective_query,
             user_id=owner_user_id,
             thread_id=str(conversation_id),
             graph_thread_id=str(run_id),
@@ -587,6 +744,8 @@ class ChatOrchestratorService:
                 model_name=model_name,
                 dispatch_req=dispatch_req,
                 prompt_tokens_est=prompt_tokens_est,
+                attachment_candidates=attachment_candidates,
+                attachment_items=attachment_items,
             ),
         )
         return handle, run_id, user_msg_id, assistant_msg_id
@@ -661,8 +820,20 @@ class ChatOrchestratorService:
                     owner_user_id=owner_user_id,
                 )
             )
+            regen_explicit_ids = self._extract_attachment_ids_from_metadata(
+                getattr(user_msg, "metadata_json", None)
+            )
+            _, regen_attachment_items, regen_attachment_candidates = (
+                await self._resolve_turn_attachments_and_candidates(
+                    chat_repo=chat_repo,
+                    owner_user_id=owner_user_id,
+                    explicit_doc_ids=regen_explicit_ids,
+                    pinned_doc_ids=list(effective_ctx.pinned_document_ids or []),
+                )
+            )
             model_name = effective_ctx.effective_model or settings.MAIN_LLM_MODEL_NAME
-            prompt_tokens_est = user_msg.token_count or count_tokens(user_msg.content)
+            user_query = (user_msg.content or "").strip() or DEFAULT_ATTACHMENT_PROMPT
+            prompt_tokens_est = user_msg.token_count or count_tokens(user_query)
 
             try:
                 assistant_msg = await agent_repo.create_message(
@@ -693,7 +864,6 @@ class ChatOrchestratorService:
             user_msg_id = user_msg.id
             assistant_msg_id = assistant_msg.id
             user_msg_created_at = getattr(user_msg, "created_at", None) or datetime.now(timezone.utc)
-            user_query = user_msg.content
             turn_index = user_msg.turn_index
 
         dispatch_req = RouterDispatchRequest(
@@ -729,6 +899,8 @@ class ChatOrchestratorService:
                 dispatch_req=dispatch_req,
                 prompt_tokens_est=prompt_tokens_est,
                 increment_turn_count=False,
+                attachment_candidates=regen_attachment_candidates,
+                attachment_items=regen_attachment_items,
             ),
         )
         return handle, run_id, user_msg_id, assistant_msg_id
@@ -1008,9 +1180,12 @@ class ChatOrchestratorService:
         increment_turn_count: bool = True,
         resume_route: PipelineRoute | None = None,
         user_message_created_at: datetime | None = None,
+        attachment_candidates: list[AttachmentCandidate] | None = None,
+        attachment_items: list[MessageAttachmentItem] | None = None,
     ) -> ChatTurnResponse | None:
         start_ts = time.perf_counter()
         resolved_user_created_at = user_message_created_at or datetime.now(timezone.utc)
+        resolved_attachments = list(attachment_items or [])
         selected_route = resume_route or PipelineRoute.SINGLE_STEP
         router_reason: str | None = None
         answer_tokens: list[str] = []
@@ -1028,11 +1203,45 @@ class ChatOrchestratorService:
                 "user_message_id": str(user_message_id),
                 "assistant_message_id": str(assistant_message_id),
                 "user_message_created_at": resolved_user_created_at.isoformat(),
+                "attachments": [
+                    item.model_dump(mode="json", by_alias=True)
+                    for item in resolved_attachments
+                ],
                 "resumed": resume_route is not None,
             },
         )
 
         try:
+            if attachment_candidates and resume_route is None:
+                has_doc_candidates = any(
+                    not is_image_mime_type(c.mime_type) for c in attachment_candidates
+                )
+                if has_doc_candidates:
+                    await handle.publish(
+                        event="step_started",
+                        route=None,
+                        data={"status": "running", "label": "Reading attached file..."},
+                    )
+                inline_images, inline_docs = await self._attachment_loader.load(
+                    attachment_candidates
+                )
+                if has_doc_candidates:
+                    await handle.publish(
+                        event="step_completed",
+                        route=None,
+                        data={
+                            "status": "completed",
+                            "label": "Finished reading attached file",
+                        },
+                    )
+                if inline_images or inline_docs:
+                    dispatch_req = dispatch_req.model_copy(
+                        update={
+                            "inline_images": inline_images,
+                            "inline_documents": inline_docs,
+                        }
+                    )
+
             event_stream = (
                 self.query_router.stream_resume(
                     route=resume_route,
@@ -1312,6 +1521,7 @@ class ChatOrchestratorService:
                 assistant_message_id=assistant_message_id,
                 user_message_created_at=resolved_user_created_at,
                 assistant_message_created_at=assistant_msg_created_at,
+                attachments=resolved_attachments,
                 run=run_resp,
                 answer=final_answer,
                 citations=cit_items,

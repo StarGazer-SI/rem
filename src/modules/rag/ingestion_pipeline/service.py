@@ -32,7 +32,9 @@ from modules.rag.ingestion_pipeline.schema import (
     IngestionResponse,
     UploadUrlRequest,
     UploadUrlResponse,
+    is_image_mime_type,
 )
+from utils.maintain_cache_key import MaintainCacheKeyUtils
 from modules.rag.ingestions.loader import FileLoader, LoadedFile
 
 MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024
@@ -188,18 +190,24 @@ class IngestionPipelineService:
 
             if byte_size is not None and 0 < byte_size <= MAX_FILE_SIZE_BYTES:
                 logger.info("File confirmed in S3: %s (%d bytes)", file.storage_key, byte_size)
-                uploaded_files.append(
-                    {
-                        "source": file.source,
-                        "filename": file.filename,
-                        "file_type": file.file_type,
-                        "mime_type": file.mime_type,
-                        "file_size_bytes": byte_size,
-                        "storage_key": file.storage_key,
-                    }
-                )
+                is_image = is_image_mime_type(file.mime_type)
+                doc_entry: dict = {
+                    "source": file.source,
+                    "filename": file.filename,
+                    "file_type": file.file_type,
+                    "mime_type": file.mime_type,
+                    "file_size_bytes": byte_size,
+                    "storage_key": file.storage_key,
+                }
+                if is_image:
+                    doc_entry["status"] = IngestionStatus.COMPLETED
+                uploaded_files.append(doc_entry)
+                # Standalone chat images are sent directly to multimodal vision models
+                # (no RAG chunking/indexing) and must not pollute RAG pinned_document_ids.
                 target_scopes.append(
-                    (
+                    (None, None)
+                    if is_image
+                    else (
                         file.conversation_id or conversation_id,
                         file.folder_id or folder_id,
                     )
@@ -280,6 +288,27 @@ class IngestionPipelineService:
             raise
 
         return [DocumentResponse.model_validate(doc) for doc in created_docs]
+
+    async def get_documents_status(
+        self,
+        *,
+        document_ids: list[UUID],
+        user_id: UUID,
+    ) -> list[DocumentResponse]:
+        """Return current ingestion status for a batch of user-owned documents."""
+        deduped_ids = list(dict.fromkeys(document_ids))
+        if not deduped_ids:
+            return []
+        docs = await self.ingestion_repo.get_documents_by_ids(
+            document_ids=deduped_ids,
+            user_id=user_id,
+        )
+        by_id = {doc.id: doc for doc in docs}
+        return [
+            DocumentResponse.model_validate(by_id[doc_id])
+            for doc_id in deduped_ids
+            if doc_id in by_id
+        ]
 
     # =============================================================================
     # INGESTION WORKER (as background task)
@@ -463,6 +492,7 @@ class IngestionPipelineService:
                             embedded=len(embedded_chunks),
                         )
                         succeeded += 1
+                        await MaintainCacheKeyUtils().invalidate_attachment_preview_cache(doc.id)
                         results.append(
                             IngestionDocumentResult(
                                 document=doc.model_copy(
@@ -508,6 +538,7 @@ class IngestionPipelineService:
                         dedup=DedupResult(is_duplicate=False, content_hash=content_hash or None),
                     )
                 )
+                await MaintainCacheKeyUtils().invalidate_attachment_preview_cache(doc.id)
 
         return IngestionResponse(
             collection_name=collection_name,
@@ -562,6 +593,7 @@ class IngestionPipelineService:
             error_message=reason,
             repoint_to_existing_doc_id=parsed_existing_id,
         )
+        await MaintainCacheKeyUtils().invalidate_attachment_preview_cache(doc.id)
 
         dedup = DedupResult(
             is_duplicate=is_duplicate,

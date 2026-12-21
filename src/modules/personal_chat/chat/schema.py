@@ -1,6 +1,6 @@
 from datetime import datetime
 from decimal import Decimal
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import Field, field_validator
@@ -20,6 +20,7 @@ from modules.personal_chat.folders.schema import (
     PinnedDocumentListResponse,
     PinnedDocumentResponse,
 )
+from modules.rag.ingestion_pipeline.model import IngestionStatus
 from utils.schema_response import SchemaResponseDetails
 
 
@@ -168,6 +169,22 @@ class MessageCitationItem(BaseSchema):
     )
 
 
+class MessageAttachmentItem(BaseSchema):
+    """User-uploaded file or image attachment persisted on a chat message."""
+
+    document_id: UUID
+    filename: str
+    file_type: str
+    mime_type: str | None = None
+    file_size_bytes: int | None = None
+    kind: Literal["image", "document"] = "document"
+    status: IngestionStatus = IngestionStatus.PENDING
+    preview_url: str | None = Field(
+        default=None,
+        description="Optional short-lived presigned S3 GET URL for image attachments.",
+    )
+
+
 class BranchMessageItem(BaseSchema):
     """Single message along the active branch with `< branch_index / branch_count >` sibling info."""
 
@@ -181,6 +198,7 @@ class BranchMessageItem(BaseSchema):
     model_name: str | None = None
     token_count: int | None = None
     metadata_json: dict[str, Any] = Field(default_factory=dict)
+    attachments: list[MessageAttachmentItem] = Field(default_factory=list)
     citations: list[MessageCitationItem] = Field(default_factory=list)
     branch_index: int = Field(
         default=1,

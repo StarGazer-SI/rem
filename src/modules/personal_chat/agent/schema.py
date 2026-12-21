@@ -3,7 +3,7 @@ from decimal import Decimal
 from typing import Any, Literal
 from uuid import UUID
 
-from pydantic import Field, field_validator
+from pydantic import Field, field_validator, model_validator
 
 from base.schema import BaseSchema
 from modules.personal_chat.agent.model import (
@@ -12,7 +12,10 @@ from modules.personal_chat.agent.model import (
     StepStatus,
     StepType,
 )
-from modules.personal_chat.chat.schema import MessageCitationItem
+from modules.personal_chat.chat.schema import (
+    MessageAttachmentItem,
+    MessageCitationItem,
+)
 from shares.route_enums import PipelineRoute
 from utils.schema_response import SchemaResponseDetails
 
@@ -20,7 +23,12 @@ from utils.schema_response import SchemaResponseDetails
 class SendChatMessageRequest(BaseSchema):
     """Request payload to send a new user message and trigger a detached AI turn."""
 
-    content: str = Field(min_length=1, max_length=100_000)
+    content: str = Field(default="", max_length=100_000)
+    attachment_document_ids: list[UUID] = Field(
+        default_factory=list,
+        max_length=5,
+        description="Optional list of user-owned uploaded Document UUIDs attached to this message (images or documents).",
+    )
     parent_message_id: UUID | None = Field(
         default=None,
         description="Optional parent message UUID for editing/branching mid-thread (defaults to active_leaf_message_id).",
@@ -35,10 +43,18 @@ class SendChatMessageRequest(BaseSchema):
     @field_validator("content")
     @classmethod
     def clean_content(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("content must not be blank.")
-        return cleaned
+        return value.strip()
+
+    @field_validator("attachment_document_ids")
+    @classmethod
+    def dedupe_attachments(cls, value: list[UUID]) -> list[UUID]:
+        return list(dict.fromkeys(value))
+
+    @model_validator(mode="after")
+    def validate_content_or_attachments(self) -> "SendChatMessageRequest":
+        if not self.content and not self.attachment_document_ids:
+            raise ValueError("content must not be blank unless at least one attachment is provided.")
+        return self
 
 
 class RegenerateMessageRequest(BaseSchema):
@@ -146,6 +162,7 @@ class ChatTurnResponse(BaseSchema):
     assistant_message_id: UUID
     user_message_created_at: datetime | None = None
     assistant_message_created_at: datetime | None = None
+    attachments: list[MessageAttachmentItem] = Field(default_factory=list)
     run: AgentRunResponse
     answer: str
     citations: list[MessageCitationItem] = Field(default_factory=list)

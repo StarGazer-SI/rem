@@ -62,7 +62,7 @@ Authorization: Bearer {{accessToken}}
 
 ###
 # 3. Send Chat Message — Live SSE Streaming Mode (Private - Owner Only)
-# Returns `text/event-stream` (`run_started`, `route_selected`, `step_started`, `step_completed`,
+# Returns `text/event-stream` (`run_started`, `step_started`, `step_completed`,
 # `token`, `citations`, `document_updated`, `hil_required`, `done`, `error`) + `X-Agent-Run-Id` header.
 # Disconnecting does NOT cancel the background worker.
 # Expected: HTTP 200 OK (text/event-stream).
@@ -74,6 +74,27 @@ Authorization: Bearer {{accessToken}}
 
 {
   "content": "Research our travel policy and draft a markdown summary guide.",
+  "stream": true
+}
+
+
+###
+# 3B. Send Chat Message with Attached Image / Document (Private - Owner Only)
+# Pass uploaded Document UUIDs (from POST /api/private/confirm-uploads) in `attachmentDocumentIds`.
+# Images go directly to multimodal vision (zero RAG, zero tool call); still-ingesting docs are
+# fast-read immediately and carried over on follow-up turns until background RAG reaches `completed`.
+# `content` may be empty ("") when at least one attachment is provided.
+# Expected: HTTP 200 OK (JSON when stream=false, SSE when stream=true).
+@attachedDocumentId = 00000000-0000-0000-0000-000000000000
+POST {{host}}/api/private/chat/conversations/{{conversationId}}/messages
+Content-Type: application/json
+Accept: text/event-stream
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+{
+  "content": "Summarize the attached file and explain what the image shows.",
+  "attachmentDocumentIds": ["{{attachedDocumentId}}"],
   "stream": true
 }
 
