@@ -69,3 +69,52 @@ class SearchChunksResponse(BaseModel):
         ge=0,
         description="Total number of chunks returned.",
     )
+
+
+class ValidatedOutlineParams(BaseModel):
+    """Sanitized parameters for browsing a document's structure/outline."""
+
+    document_id: UUID
+    allowed_document_ids: list[UUID]
+
+
+class ValidatedReadSectionParams(BaseModel):
+    """Sanitized parameters for reading specific pages or a section of a document."""
+
+    document_id: UUID
+    allowed_document_ids: list[UUID]
+    page_start: int | None = None
+    page_end: int | None = None
+    section_path: str | None = None
+    max_tokens: int = 2500
+
+
+class OutlineSectionItem(BaseModel):
+    """Single table-of-contents entry inside a document outline."""
+
+    section_path: str
+    page_number: int | None = None
+    chunk_count: int = 1
+    chunk_types: list[str] = Field(default_factory=list)
+    sample_chunk_id: UUID | None = None
+
+
+class DocumentOutlineResponse(BaseModel):
+    """Compact structural table of contents for a single scoped document."""
+
+    document_id: UUID
+    total_chunks_scanned: int = 0
+    page_count: int | None = None
+    sections: list[OutlineSectionItem] = Field(default_factory=list)
+
+
+class ReadDocumentSectionResponse(BaseModel):
+    """Ordered verbatim chunks read directly from a document page range or section."""
+
+    document_id: UUID
+    page_start: int | None = None
+    page_end: int | None = None
+    section_path: str | None = None
+    chunks: list[RetrievedChunk] = Field(default_factory=list)
+    count: int = 0
+    truncated: bool = False

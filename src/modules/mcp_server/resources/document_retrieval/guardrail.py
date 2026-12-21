@@ -2,6 +2,8 @@ from uuid import UUID
 
 from modules.mcp_server.resources.document_retrieval.schema import (
     ValidatedExpandParams,
+    ValidatedOutlineParams,
+    ValidatedReadSectionParams,
     ValidatedSearchParams,
 )
 from modules.mcp_server.exceptions import GuardrailError
@@ -87,4 +89,80 @@ class RetrievalGuardrail:
             include_next=include_next,
             include_parent=include_parent,
             document_ids=list(scope.document_ids) if scope and scope.document_ids else None,
+        )
+
+    def _validate_scoped_document_id(
+        self,
+        document_id: UUID | str,
+        scope: ToolRequestScope | None,
+    ) -> tuple[UUID, list[UUID]]:
+        try:
+            parsed_doc = (
+                document_id
+                if isinstance(document_id, UUID)
+                else UUID(str(document_id).strip())
+            )
+        except (ValueError, AttributeError) as exc:
+            raise GuardrailError(f"Invalid document_id UUID: '{document_id}'.") from exc
+
+        allowed = list(scope.document_ids) if scope and scope.document_ids else []
+        if not allowed:
+            raise GuardrailError(
+                "No documents are pinned to this conversation; direct document inspection is not permitted."
+            )
+        if parsed_doc not in set(allowed):
+            raise GuardrailError(
+                "Requested document_id is outside the allowed conversation document scope."
+            )
+        return parsed_doc, allowed
+
+    def validate_outline(
+        self,
+        document_id: UUID | str,
+        scope: ToolRequestScope | None = None,
+    ) -> ValidatedOutlineParams:
+        """Validate document_id ownership/scope for outline browsing."""
+        parsed_doc, allowed = self._validate_scoped_document_id(document_id, scope)
+        return ValidatedOutlineParams(
+            document_id=parsed_doc,
+            allowed_document_ids=allowed,
+        )
+
+    def validate_read_section(
+        self,
+        document_id: UUID | str,
+        *,
+        page_start: int | None = None,
+        page_end: int | None = None,
+        section_path: str | None = None,
+        scope: ToolRequestScope | None = None,
+    ) -> ValidatedReadSectionParams:
+        """Validate bounded page-range or section-path read against conversation scope."""
+        parsed_doc, allowed = self._validate_scoped_document_id(document_id, scope)
+        cleaned_section = (section_path or "").strip() or None
+        if page_start is not None and page_start < 1:
+            raise GuardrailError("page_start must be >= 1.")
+        if page_end is not None and page_end < 1:
+            raise GuardrailError("page_end must be >= 1.")
+        if page_start is not None and page_end is not None:
+            if page_end < page_start:
+                raise GuardrailError("page_end must be >= page_start.")
+            if (page_end - page_start) >= 10:
+                page_end = page_start + 9
+        elif page_start is not None and page_end is None:
+            page_end = page_start
+        elif page_end is not None and page_start is None:
+            page_start = page_end
+
+        if page_start is None and cleaned_section is None:
+            # Default cleanly to first 3 pages when caller wants to peek at start of file
+            page_start = 1
+            page_end = 3
+
+        return ValidatedReadSectionParams(
+            document_id=parsed_doc,
+            allowed_document_ids=allowed,
+            page_start=page_start,
+            page_end=page_end,
+            section_path=cleaned_section,
         )

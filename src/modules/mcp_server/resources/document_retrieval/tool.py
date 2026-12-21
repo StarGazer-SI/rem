@@ -5,7 +5,9 @@ from fastmcp.dependencies import Depends
 from pydantic import Field
 
 from modules.mcp_server.resources.document_retrieval.schema import (
+    DocumentOutlineResponse,
     ExpandContextResponse,
+    ReadDocumentSectionResponse,
     SearchChunksResponse,
 )
 from modules.mcp_server.resources.document_retrieval.service import (
@@ -87,4 +89,65 @@ async def search_document_chunks_tool(
         rewritten_query=rewritten_query,
         chunk_types=chunk_types,
         top_k=top_k,
+    )
+
+
+@document_retrieval_mcp.tool(
+    version="0.1",
+    title="Browse Document Outline",
+    name="browse_document_outline",
+    description=(
+        "Inspect the table of contents, section headings, sheet names, chart titles, and page "
+        "numbers of a specific document_id from Available Sources when semantic search returned "
+        "weak or incomplete chunks and you need to locate the exact section to read."
+    ),
+    output_schema=DocumentOutlineResponse.model_json_schema(),
+    tags={"single_step", "multi_step", "agentic"},
+)
+async def browse_document_outline_tool(
+    document_id: Annotated[
+        str,
+        Field(description="UUID of a document listed in Available Sources."),
+    ],
+    service: DocumentRetrievalService = Depends(get_expand_context_service),
+) -> DocumentOutlineResponse:
+    return await service.browse_document_outline(document_id=document_id)
+
+
+@document_retrieval_mcp.tool(
+    version="0.1",
+    title="Read Document Section",
+    name="read_document_section",
+    description=(
+        "Read verbatim ordered chunks directly from a specific page range or section heading of "
+        "a scoped document_id when vector retrieval missed details or you want to inspect the "
+        "actual source section/chart directly."
+    ),
+    output_schema=ReadDocumentSectionResponse.model_json_schema(),
+    tags={"single_step", "multi_step", "agentic"},
+)
+async def read_document_section_tool(
+    document_id: Annotated[
+        str,
+        Field(description="UUID of a document listed in Available Sources."),
+    ],
+    page_start: Annotated[
+        int | None,
+        Field(description="Optional 1-based starting page or sheet number."),
+    ] = None,
+    page_end: Annotated[
+        int | None,
+        Field(description="Optional 1-based ending page or sheet number (max 10 pages per call)."),
+    ] = None,
+    section_path: Annotated[
+        str | None,
+        Field(description="Optional section heading or chart title substring to read (from outline)."),
+    ] = None,
+    service: DocumentRetrievalService = Depends(get_expand_context_service),
+) -> ReadDocumentSectionResponse:
+    return await service.read_document_section(
+        document_id=document_id,
+        page_start=page_start,
+        page_end=page_end,
+        section_path=section_path,
     )

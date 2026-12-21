@@ -493,6 +493,7 @@ class IngestionPipelineService:
                         )
                         succeeded += 1
                         await MaintainCacheKeyUtils().invalidate_attachment_preview_cache(doc.id)
+                        await MaintainCacheKeyUtils().invalidate_document_manifest_cache(doc.id)
                         results.append(
                             IngestionDocumentResult(
                                 document=doc.model_copy(
@@ -539,6 +540,7 @@ class IngestionPipelineService:
                     )
                 )
                 await MaintainCacheKeyUtils().invalidate_attachment_preview_cache(doc.id)
+                await MaintainCacheKeyUtils().invalidate_document_manifest_cache(doc.id)
 
         return IngestionResponse(
             collection_name=collection_name,
@@ -594,6 +596,7 @@ class IngestionPipelineService:
             repoint_to_existing_doc_id=parsed_existing_id,
         )
         await MaintainCacheKeyUtils().invalidate_attachment_preview_cache(doc.id)
+        await MaintainCacheKeyUtils().invalidate_document_manifest_cache(doc.id)
 
         dedup = DedupResult(
             is_duplicate=is_duplicate,

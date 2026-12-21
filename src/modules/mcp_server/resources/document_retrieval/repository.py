@@ -4,6 +4,7 @@ from uuid import UUID
 
 from loguru import logger
 from qdrant_client import AsyncQdrantClient
+from qdrant_client.models import FieldCondition, Filter, MatchValue, Range
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.s3_service import S3StorageService
@@ -202,3 +203,63 @@ class DocumentRetrievalRepository:
             s3=self._s3_service,
         )
         return await hydrator.hydrate(chunks)
+
+    async def scroll_document_chunks(
+        self,
+        *,
+        document_id: UUID,
+        user_id: UUID | None = None,
+        collection_name: str | None = None,
+        page_start: int | None = None,
+        page_end: int | None = None,
+        limit: int = 120,
+    ) -> list[RetrievedChunk]:
+        """Scroll indexed Qdrant chunks for a single document (optionally bounded by page range)."""
+        if self._qdrant is None:
+            raise RuntimeError("Qdrant client was not provided to DocumentRetrievalRepository.")
+        coll = self._resolve_collection_name(collection_name)
+
+        if not await self._qdrant.collection_exists(coll):
+            return []
+
+        must_conditions: list[Any] = [
+            FieldCondition(
+                key="document_id",
+                match=MatchValue(value=str(document_id)),
+            )
+        ]
+        if page_start is not None or page_end is not None:
+            must_conditions.append(
+                FieldCondition(
+                    key="page",
+                    range=Range(
+                        gte=page_start if page_start is not None else 1,
+                        lte=page_end if page_end is not None else 10_000,
+                    ),
+                )
+            )
+
+        points, _ = await self._qdrant.scroll(
+            collection_name=coll,
+            scroll_filter=Filter(must=must_conditions),
+            limit=max(1, min(limit, 250)),
+            with_payload=True,
+            with_vectors=False,
+        )
+        expected_uid = str(user_id) if user_id is not None else None
+        results: list[RetrievedChunk] = []
+        for rec in points:
+            payload = rec.payload or {}
+            rec_uid = payload.get("user_id")
+            if expected_uid is not None and rec_uid is not None and str(rec_uid) != expected_uid:
+                continue
+            results.append(_parse_qdrant_record(rec))
+
+        results.sort(
+            key=lambda c: (
+                c.page if c.page is not None else 0,
+                (c.path or "").lower(),
+                str(c.chunk_id),
+            )
+        )
+        return results

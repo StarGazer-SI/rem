@@ -298,6 +298,9 @@ class Settings(BaseSettings):
     RERANKER_CALIBRATE_ON_STARTUP: bool = False
     RERANKER_MIN_SCORE: float = 0.30
     RERANKER_RELATIVE_RATIO: float = 0.50
+    CRAG_ENABLED: bool = True
+    CRAG_MIN_CONFIDENCE: float = 0.45
+    CRAG_MAX_REWRITES: int = 1
     
     # ANALYTICAL TABULAR STORAGE (DuckDB)
     DUCKDB_BACKEND: Literal["local", "s3_parquet", "motherduck"] = "local"

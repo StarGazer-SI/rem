@@ -19,9 +19,13 @@ from modules.mcp_server.dependencies import (
 from modules.mcp_server.resources.document_retrieval.guardrail import RetrievalGuardrail
 from modules.mcp_server.resources.document_retrieval.repository import DocumentRetrievalRepository
 from modules.mcp_server.resources.document_retrieval.schema import (
+    DocumentOutlineResponse,
     ExpandContextResponse,
+    OutlineSectionItem,
+    ReadDocumentSectionResponse,
     SearchChunksResponse,
 )
+from utils.tokenizer import count_tokens
 from modules.mcp_server.exceptions import GuardrailError
 from modules.mcp_server.schema import ToolRequestScope
 
@@ -181,6 +185,124 @@ class DocumentRetrievalService:
             query=params.query,
             chunks=hydrated,
             count=len(hydrated),
+        )
+
+    async def browse_document_outline(
+        self,
+        document_id: UUID | str,
+    ) -> DocumentOutlineResponse:
+        """Return a structured outline (headings, sheets, charts, pages) for a scoped document."""
+        guardrail = self._retrieval_guardrail or RetrievalGuardrail()
+        params = guardrail.validate_outline(document_id=document_id, scope=self._scope)
+        coll = self._collection_name_for_scope()
+
+        chunks = await self._repo.scroll_document_chunks(
+            document_id=params.document_id,
+            user_id=self._scope.user_id if self._scope else None,
+            collection_name=coll,
+            limit=200,
+        )
+
+        sections_by_key: dict[tuple[str, int | None], OutlineSectionItem] = {}
+        max_page: int | None = None
+
+        for ch in chunks:
+            if ch.page is not None and (max_page is None or ch.page > max_page):
+                max_page = ch.page
+            sec_label = (ch.path or f"Page {ch.page}" if ch.page else "Document Body").strip()
+            key = (sec_label, ch.page)
+            existing = sections_by_key.get(key)
+            if existing is None:
+                sections_by_key[key] = OutlineSectionItem(
+                    section_path=sec_label[:160],
+                    page_number=ch.page,
+                    chunk_count=1,
+                    chunk_types=[ch.chunk_type],
+                    sample_chunk_id=ch.chunk_id,
+                )
+            else:
+                existing.chunk_count += 1
+                if ch.chunk_type not in existing.chunk_types:
+                    existing.chunk_types.append(ch.chunk_type)
+
+        ordered_sections = sorted(
+            sections_by_key.values(),
+            key=lambda s: (s.page_number if s.page_number is not None else 0, s.section_path.lower()),
+        )[:60]
+
+        return DocumentOutlineResponse(
+            document_id=params.document_id,
+            total_chunks_scanned=len(chunks),
+            page_count=max_page,
+            sections=ordered_sections,
+        )
+
+    async def read_document_section(
+        self,
+        document_id: UUID | str,
+        *,
+        page_start: int | None = None,
+        page_end: int | None = None,
+        section_path: str | None = None,
+    ) -> ReadDocumentSectionResponse:
+        """Read ordered verbatim chunks from a specific page range or section of a scoped document."""
+        guardrail = self._retrieval_guardrail or RetrievalGuardrail()
+        params = guardrail.validate_read_section(
+            document_id=document_id,
+            page_start=page_start,
+            page_end=page_end,
+            section_path=section_path,
+            scope=self._scope,
+        )
+        coll = self._collection_name_for_scope()
+
+        chunks = await self._repo.scroll_document_chunks(
+            document_id=params.document_id,
+            user_id=self._scope.user_id if self._scope else None,
+            collection_name=coll,
+            page_start=params.page_start if params.section_path is None else None,
+            page_end=params.page_end if params.section_path is None else None,
+            limit=200,
+        )
+
+        if params.section_path:
+            needle = params.section_path.lower()
+            matched = [
+                ch
+                for ch in chunks
+                if ch.path and needle in ch.path.lower()
+            ]
+            if params.page_start is not None and params.page_end is not None:
+                matched = [
+                    ch
+                    for ch in matched
+                    if ch.page is None or (params.page_start <= ch.page <= params.page_end)
+                ]
+            chunks = matched
+
+        selected: list = []
+        used_tokens = 0
+        truncated = False
+        for ch in chunks:
+            toks = count_tokens(ch.content or ch.embed_text or "")
+            if used_tokens + toks > params.max_tokens and selected:
+                truncated = True
+                break
+            selected.append(ch)
+            used_tokens += toks
+
+        hydrated = await self._repo.hydrate_chunks(selected) if selected else []
+        if self._scope is not None and hydrated:
+            self._scope.register_chunks(hydrated)
+
+        return ReadDocumentSectionResponse(
+            document_id=params.document_id,
+            page_start=params.page_start,
+            page_end=params.page_end,
+            section_path=params.section_path,
+            chunks=hydrated,
+            count=len(hydrated),
+            truncated=truncated,
         )
 
 

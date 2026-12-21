@@ -12,6 +12,7 @@ from core.settings import settings
 MEMORY_HOT_CACHE_TTL_SEC = 86400  # 24 hours
 MEMORY_WRITE_LOCK_TTL_SEC = 30    # 30 seconds
 ATTACHMENT_PREVIEW_CACHE_TTL_SEC = 900  # 15 minutes
+DOC_MANIFEST_CACHE_TTL_SEC = 3600       # 1 hour
 
 # Atomic compare-and-delete so a worker never releases another worker's lock after TTL expiry.
 _RELEASE_LOCK_LUA = """
@@ -407,3 +408,64 @@ class MaintainCacheKeyUtils:
             await cache.delete(key)
         except Exception as exc:
             logger.warning(f"Failed to invalidate attachment preview cache for {document_id}: {exc}")
+
+    # =====================================================================
+    # Source Manifest Cache (Manifest-CAG / CRAG)
+    # =====================================================================
+
+    def get_document_manifest_key(self, document_id: str | UUID) -> str:
+        """Redis key for compact document outline & table manifest."""
+        return f"doc:manifest:{document_id}"
+
+    async def get_document_manifest_cache(
+        self,
+        document_id: str | UUID,
+    ) -> dict | None:
+        """Read cached compact manifest for ``document_id``, or None."""
+        cache = self.async_cache
+        if cache is None:
+            return None
+        key = self.get_document_manifest_key(document_id)
+        try:
+            raw = await cache.get(key)
+            if raw is None:
+                return None
+            data = json.loads(raw) if isinstance(raw, (str, bytes, bytearray)) else raw
+            return data if isinstance(data, dict) else None
+        except Exception as exc:
+            logger.warning(f"Failed to read document manifest cache for {document_id}: {exc}")
+            return None
+
+    async def set_document_manifest_cache(
+        self,
+        document_id: str | UUID,
+        payload: dict,
+        ttl_sec: int = DOC_MANIFEST_CACHE_TTL_SEC,
+    ) -> None:
+        """Cache compact document manifest with mandatory TTL."""
+        cache = self.async_cache
+        if cache is None:
+            return
+        key = self.get_document_manifest_key(document_id)
+        try:
+            await cache.set(
+                name=key,
+                value=json.dumps(payload, default=str),
+                ex=ttl_sec,
+            )
+        except Exception as exc:
+            logger.warning(f"Failed to cache document manifest for {document_id}: {exc}")
+
+    async def invalidate_document_manifest_cache(
+        self,
+        document_id: str | UUID,
+    ) -> None:
+        """Invalidate cached manifest after ingestion/re-ingestion."""
+        cache = self.async_cache
+        if cache is None:
+            return
+        key = self.get_document_manifest_key(document_id)
+        try:
+            await cache.delete(key)
+        except Exception as exc:
+            logger.warning(f"Failed to invalidate document manifest cache for {document_id}: {exc}")

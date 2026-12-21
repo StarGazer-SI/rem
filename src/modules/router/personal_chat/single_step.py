@@ -34,6 +34,10 @@ from modules.mcp_server.tool_retrieval.retriever import (
     select_route_tools,
 )
 from modules.mcp_server.tool_retrieval.schema import ToolCatalogItem
+from modules.rag.corrective_retrieval import (
+    CorrectiveRetriever,
+    SourceManifest,
+)
 from modules.rag.retriever.asset_hydrator import AssetHydrator
 from modules.rag.retriever.document_reranker import DocumentReranker
 from modules.rag.retriever.document_retriever import DocumentRetriever
@@ -70,9 +74,12 @@ _GROUNDED_SYSTEM_DIRECTIVE = (
     "- Ground factual claims in the provided Retrieved Document Context and Conversation Memory.\n"
     "- Cite document chunks using bracket numbers like [1], [2] when answering from documents.\n"
     "- Use read-only precision tools only when needed (SQL aggregations on listed DuckDB tables, "
-    "VLM inspection of listed S3 image assets, expanding chunk neighbors, targeted follow-up search, "
+    "VLM inspection of listed S3 image assets, browsing document outlines/sections when search misses, "
+    "expanding chunk neighbors, targeted follow-up search, "
     "or `inspect_prev_turns` with exact turn UUIDs or 'Turn #N:' numbers when exact past wording matters).\n"
     f"- {COMPLETION_FIRST_STOPPING_RULE}\n"
+    "- For spreadsheets and charts, ALWAYS report actual resolved labels and numeric values; "
+    "NEVER reply with raw Excel cell ranges or formulas like `$B$1:$BC` or `=SUM(...)`.\n"
     "- Never fabricate numbers, policies, citations, or file contents.\n"
     "- INTERNAL NON-DISCLOSURE: Labels such as 'Turn #N', turn UUIDs, 'Conversation Memory', "
     "'Topic Brief', route names, raw tool names (e.g., `run_duckdb_sql`, `search_document_chunks`, "
@@ -86,6 +93,14 @@ _ZERO_CHUNK_HONESTY_ADDENDUM = (
     "Unless Conversation Memory directly answers it, be transparent that no strong internal "
     "document match was found, respond cautiously without guessing internal facts, and invite "
     "the user to check or upload relevant sources."
+)
+
+_MANIFEST_INSPECTION_ADDENDUM = (
+    "NOTE: Initial semantic retrieval did not find a high-confidence match, but documents are "
+    "listed under Available Sources above. Before concluding that the answer is absent, inspect "
+    "the relevant source directly using available tools (e.g., browse the document outline, read "
+    "relevant sections/pages, refine search terms using exact headings/table names, or query a "
+    "listed table). If none of the listed sources cover the user's topic, say so transparently."
 )
 
 
@@ -178,6 +193,7 @@ class SingleStepRouter:
         hydrator: AssetHydrator | None = None,
         mcp_server: Any | None = None,
         tool_retriever: AdaptiveToolRetriever | None = None,
+        corrective_retriever: CorrectiveRetriever | None = None,
         model_name: str | None = None,
         temperature: float = 0.2,
         max_tokens: int = 1200,
@@ -192,6 +208,7 @@ class SingleStepRouter:
         self._hydrator = hydrator
         self._mcp_server = mcp_server
         self._tool_retriever = tool_retriever
+        self._corrective_retriever = corrective_retriever
         self.model_name = (
             model_name if model_name is not None else settings.MAIN_LLM_MODEL_NAME
         )
@@ -229,6 +246,11 @@ class SingleStepRouter:
         if self._tool_retriever is None:
             self._tool_retriever = AdaptiveToolRetriever()
         return self._tool_retriever
+
+    def _get_corrective_retriever(self) -> CorrectiveRetriever:
+        if self._corrective_retriever is None:
+            self._corrective_retriever = CorrectiveRetriever(client=self.client)
+        return self._corrective_retriever
 
     @retry(
         retry=retry_if_exception_type(
@@ -374,12 +396,17 @@ class SingleStepRouter:
         self,
         request: SingleStepRequest,
         chunks: list[RetrievedChunk],
+        *,
+        manifest_block: str = "",
     ) -> str:
         sections: list[str] = [_GROUNDED_SYSTEM_DIRECTIVE]
 
         has_inline_evidence = bool(request.inline_documents or request.inline_images)
         if not chunks and not has_inline_evidence:
-            sections.append(_ZERO_CHUNK_HONESTY_ADDENDUM)
+            if manifest_block:
+                sections.append(_MANIFEST_INSPECTION_ADDENDUM)
+            else:
+                sections.append(_ZERO_CHUNK_HONESTY_ADDENDUM)
 
         custom = (request.custom_instructions or "").strip()
         if custom:
@@ -388,6 +415,9 @@ class SingleStepRouter:
         memory_block = self._format_memory_section(request)
         if memory_block:
             sections.append(f"## Conversation Memory\n{memory_block}")
+
+        if manifest_block:
+            sections.append(manifest_block)
 
         inline_docs_block = format_inline_documents_section(request.inline_documents)
         if inline_docs_block:
@@ -410,6 +440,20 @@ class SingleStepRouter:
             req = state["request"]
             configurable = (config or {}).get("configurable") or {}
             scope: ToolRequestScope | None = configurable.get("scope")
+
+            manifest = SourceManifest()
+            if req.user_id is not None and req.document_ids:
+                try:
+                    manifest = await router._get_corrective_retriever().manifest_builder.build(
+                        user_id=req.user_id,
+                        document_ids=req.document_ids,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Single-step source manifest build skipped (%s: %s).",
+                        type(exc).__name__,
+                        exc,
+                    )
 
             chunks: list[RetrievedChunk] = list(req.chunks)
             if not chunks and req.user_id is not None:
@@ -456,6 +500,74 @@ class SingleStepRouter:
                         )
                     )
 
+                # Bounded CRAG correction (CRAG_MAX_REWRITES=1) when docs exist but retrieval was empty/weak
+                corrector = router._get_corrective_retriever()
+                if (
+                    req.document_ids
+                    and settings.CRAG_ENABLED
+                    and corrector.needs_correction(chunks)
+                ):
+                    crag_start = time.perf_counter()
+                    writer(
+                        RouterStreamEvent(
+                            event="step_started",
+                            route=PipelineRoute.SINGLE_STEP,
+                            data={"step": "crag_rewrite"},
+                        )
+                    )
+                    recent_hints = (
+                        [t.summary for t in req.memory_context.recent_turns[-3:] if t.summary]
+                        if req.memory_context is not None
+                        else list(req.prev_turn_summaries[-3:])
+                    )
+                    try:
+                        crag_res = await corrector.evaluate_and_correct(
+                            query=req.query,
+                            initial_chunks=chunks,
+                            user_id=req.user_id,
+                            document_ids=req.document_ids,
+                            retriever=router._get_retriever(),
+                            reranker=router._get_reranker(),
+                            hydrator=router._get_hydrator(),
+                            manifest=manifest,
+                            recent_turn_hints=recent_hints,
+                            retrieve_top_k=router.retrieve_top_k,
+                            rerank_max_k=router.rerank_max_k,
+                            rerank_token_budget=router.rerank_token_budget,
+                        )
+                        chunks = crag_res.chunks
+                        manifest = crag_res.manifest
+                        writer(
+                            RouterStreamEvent(
+                                event="step_completed",
+                                route=PipelineRoute.SINGLE_STEP,
+                                data={
+                                    "step": "crag_rewrite",
+                                    "grade": crag_res.grade,
+                                    "chunk_count": len(chunks),
+                                    "latency_ms": (time.perf_counter() - crag_start) * 1000,
+                                },
+                            )
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Single-step CRAG pass failed (%s: %s); proceeding with initial chunks.",
+                            type(exc).__name__,
+                            exc,
+                        )
+                        writer(
+                            RouterStreamEvent(
+                                event="step_completed",
+                                route=PipelineRoute.SINGLE_STEP,
+                                data={
+                                    "step": "crag_rewrite",
+                                    "error": type(exc).__name__,
+                                    "chunk_count": len(chunks),
+                                    "latency_ms": (time.perf_counter() - crag_start) * 1000,
+                                },
+                            )
+                        )
+
             if scope is not None:
                 scope.register_chunks(chunks)
 
@@ -476,7 +588,12 @@ class SingleStepRouter:
                     t.to_openai_tool_schema() for t in tool_sel.tools
                 ]
 
-            system_prompt = router._build_system_prompt(req, chunks)
+            manifest_block = manifest.to_prompt_block()
+            system_prompt = router._build_system_prompt(
+                req,
+                chunks,
+                manifest_block=manifest_block,
+            )
             user_content = build_multimodal_user_content(req.query, req.inline_images)
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": system_prompt},

@@ -33,6 +33,11 @@ ARG PRELOAD_MODELS=false
 
 WORKDIR /app
 
+# Install headless LibreOffice Calc for Excel formula recalculation during ingestion
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends libreoffice-calc-nogui \
+    && rm -rf /var/lib/apt/lists/*
+
 # Create a non-root user, data/cache directories, and a mount point for read-only workspaces
 RUN groupadd --system appgroup \
     && useradd --system --gid appgroup --create-home appuser \

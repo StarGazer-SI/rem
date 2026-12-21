@@ -221,6 +221,8 @@ _CLIENT_TOOL_LABELS: dict[str, tuple[str, str]] = {
     "search_document_chunks": ("Searching documents...", "Searched documents"),
     "retrieve_documents": ("Searching documents...", "Searched documents"),
     "expand_chunk_context": ("Reading surrounding context...", "Read surrounding context"),
+    "browse_document_outline": ("Reviewing document outline...", "Reviewed document outline"),
+    "read_document_section": ("Reading document section...", "Read document section"),
     "inspect_image": ("Inspecting image...", "Inspected image"),
     "inspect_prev_turns": ("Reviewing earlier conversation...", "Reviewed earlier conversation"),
     "create_workspace_document": ("Drafting document...", "Created document"),
@@ -232,6 +234,7 @@ _CLIENT_TOOL_LABELS: dict[str, tuple[str, str]] = {
 _CLIENT_STEP_LABELS: dict[str, tuple[str, str]] = {
     "retrieve": ("Searching documents...", "Searched documents"),
     "retrieve_all": ("Searching documents...", "Searched documents"),
+    "crag_rewrite": ("Refining search across your documents...", "Refined document search"),
     "plan_subqueries": ("Planning search...", "Planned search"),
     "plan_step": ("Thinking...", "Planned next step"),
     "plan": ("Planning response...", "Planned response"),

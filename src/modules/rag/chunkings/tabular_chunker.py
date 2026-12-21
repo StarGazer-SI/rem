@@ -14,6 +14,7 @@ from uuid import UUID
 
 import duckdb
 import openpyxl
+from openpyxl.utils import range_boundaries
 import pandas as pd
 from openpyxl.chartsheet.chartsheet import Chartsheet
 from openpyxl.worksheet.worksheet import Worksheet
@@ -471,6 +472,7 @@ class TabularChunker(BaseChunker):
                         chart_chunks.extend(
                             self._extract_chart_chunks(
                                 ws=ws_val,
+                                wb_val=wb_val,
                                 sheet_name=s_name,
                                 sheet_idx=s_idx,
                                 doc_source=doc_source,
@@ -1228,20 +1230,40 @@ class TabularChunker(BaseChunker):
         doc_source: str,
         file_hash: str,
         document_id: UUID,
+        wb_val: openpyxl.Workbook | None = None,
     ) -> list[DocumentChunk]:
         chunks: list[DocumentChunk] = []
         raw_charts: list[Any] = list(getattr(ws, "_charts", []))
 
         for idx, ch in enumerate(raw_charts, start=1):
-            title = self._extract_chart_title(ch, default=f"Chart {idx}")
+            title = self._extract_chart_title(
+                ch,
+                default=f"Chart {idx}",
+                wb_val=wb_val,
+                default_sheet=sheet_name,
+            )
 
-            refs: list[str] = []
-            for series in getattr(ch, "series", []):
+            series_entries: list[tuple[str, list[Any], list[Any]]] = []
+            for s_idx, series in enumerate(getattr(ch, "series", []), start=1):
+                s_name = self._extract_series_title(
+                    series,
+                    wb_val=wb_val,
+                    default_sheet=sheet_name,
+                    fallback=f"Series {s_idx}",
+                )
                 cat_obj = getattr(series, "cat", None) or getattr(series, "xVal", None)
                 val_obj = getattr(series, "val", None) or getattr(series, "yVal", None)
-                cat = self._extract_series_formula(cat_obj)
-                val = self._extract_series_formula(val_obj)
-                refs.append(f"categories={cat}, values={val}")
+                cats = self._resolve_axis_values(
+                    cat_obj,
+                    wb_val=wb_val,
+                    default_sheet=sheet_name,
+                )
+                vals = self._resolve_axis_values(
+                    val_obj,
+                    wb_val=wb_val,
+                    default_sheet=sheet_name,
+                )
+                series_entries.append((s_name, cats, vals))
 
             anchor_obj = getattr(ch, "anchor", None)
             from_anchor = getattr(anchor_obj, "_from", None)
@@ -1258,18 +1280,23 @@ class TabularChunker(BaseChunker):
                 bbox = []
 
             chart_type = type(ch).__name__
-            refs_text = "; ".join(refs) if refs else "none"
-            text = (
-                f"Chart: {title} ({chart_type}) on sheet '{sheet_name}'. "
-                f"Data ranges: {refs_text}."
+            text = self._format_resolved_chart_text(
+                title=title,
+                chart_type=chart_type,
+                sheet_name=sheet_name,
+                series_entries=series_entries,
             )
+            series_names = ", ".join(name for name, _, _ in series_entries)
+            embed_header = f"{sheet_name} > Chart > {title}"
+            if series_names:
+                embed_header += f" ({series_names})"
 
             chunks.append(
                 DocumentChunk(
                     document_id=document_id,
                     id=self._require_uuid(f"{doc_source}:{sheet_name}:chart:{idx}"),
                     type="text",
-                    embed_text=f"{sheet_name} > Chart > {title}\n{text}",
+                    embed_text=f"{embed_header}\n{text[:1200]}",
                     content=text,
                     metadata=DocumentMetadata(
                         source=doc_source,
@@ -1290,7 +1317,294 @@ class TabularChunker(BaseChunker):
             )
         return chunks
 
-    def _extract_chart_title(self, chart: Any, default: str) -> str:
+    @staticmethod
+    def _parse_excel_range_ref(
+        formula: str,
+        default_sheet: str,
+    ) -> tuple[str, str] | None:
+        cleaned = (formula or "").strip().lstrip("=")
+        if not cleaned or "!" not in cleaned:
+            if cleaned and re.match(r"^\$?[A-Za-z]{1,3}\$?\d+(?::\$?[A-Za-z]{1,3}\$?\d+)?$", cleaned):
+                return default_sheet, cleaned
+            return None
+        sheet_part, range_part = cleaned.rsplit("!", 1)
+        sheet_name = sheet_part.strip()
+        if len(sheet_name) >= 2 and sheet_name[0] == "'" and sheet_name[-1] == "'":
+            sheet_name = sheet_name[1:-1].replace("''", "'")
+        range_clean = range_part.strip()
+        if not sheet_name or not range_clean:
+            return None
+        return sheet_name, range_clean
+
+    def _read_workbook_range_values(
+        self,
+        formula: str | None,
+        *,
+        wb_val: openpyxl.Workbook | None,
+        default_sheet: str,
+    ) -> list[Any]:
+        if not formula or wb_val is None:
+            return []
+        parsed = self._parse_excel_range_ref(formula, default_sheet)
+        if parsed is None:
+            return []
+        target_sheet, range_str = parsed
+        if target_sheet not in wb_val.sheetnames:
+            return []
+        ws = wb_val[target_sheet]
+        if not isinstance(ws, Worksheet):
+            return []
+        try:
+            min_col, min_row, max_col, max_row = range_boundaries(range_str)
+        except ValueError:
+            return []
+
+        values: list[Any] = []
+        # Cap huge ranges defensively (up to 500 cells) so malformed whole-column refs (e.g. B:B) stay fast
+        cell_count = 0
+        for row in ws.iter_rows(
+            min_row=min_row,
+            max_row=min(max_row, min_row + 499),
+            min_col=min_col,
+            max_col=min(max_col, min_col + 199),
+            values_only=True,
+        ):
+            for val in row:
+                if isinstance(val, str) and val.startswith("="):
+                    values.append(None)
+                else:
+                    values.append(val)
+                cell_count += 1
+                if cell_count >= 500:
+                    return values
+        return values
+
+    def _resolve_axis_values(
+        self,
+        axis_obj: Any,
+        *,
+        wb_val: openpyxl.Workbook | None,
+        default_sheet: str,
+    ) -> list[Any]:
+        if axis_obj is None:
+            return []
+
+        # 1. Prefer cached values embedded in Excel chart XML (exact plotted labels/numbers)
+        for ref_attr, cache_attr in (
+            ("strRef", "strCache"),
+            ("numRef", "numCache"),
+        ):
+            ref = getattr(axis_obj, ref_attr, None)
+            if ref is None:
+                continue
+            cache = getattr(ref, cache_attr, None)
+            pts = list(getattr(cache, "pt", None) or []) if cache is not None else []
+            if pts:
+                ordered = sorted(pts, key=lambda p: getattr(p, "idx", 0) or 0)
+                return [self._coerce_chart_value(getattr(p, "v", None)) for p in ordered]
+            # Fallback: resolve range formula directly from evaluated workbook
+            formula = getattr(ref, "f", None)
+            if formula:
+                vals = self._read_workbook_range_values(
+                    str(formula),
+                    wb_val=wb_val,
+                    default_sheet=default_sheet,
+                )
+                if vals:
+                    return vals
+
+        multi_ref = getattr(axis_obj, "multiLvlStrRef", None)
+        if multi_ref is not None:
+            mcache = getattr(multi_ref, "multiLvlStrCache", None)
+            lvls = list(getattr(mcache, "lvl", None) or []) if mcache is not None else []
+            if lvls:
+                per_idx: dict[int, list[str]] = {}
+                for lvl in lvls:
+                    for p in getattr(lvl, "pt", None) or []:
+                        pidx = int(getattr(p, "idx", 0) or 0)
+                        val = getattr(p, "v", None)
+                        if val is not None and str(val).strip():
+                            per_idx.setdefault(pidx, []).append(str(val).strip())
+                if per_idx:
+                    return [" / ".join(per_idx[k]) for k in sorted(per_idx.keys())]
+            formula = getattr(multi_ref, "f", None)
+            if formula:
+                vals = self._read_workbook_range_values(
+                    str(formula),
+                    wb_val=wb_val,
+                    default_sheet=default_sheet,
+                )
+                if vals:
+                    return vals
+
+        for lit_attr in ("strLit", "numLit"):
+            lit = getattr(axis_obj, lit_attr, None)
+            pts = list(getattr(lit, "pt", None) or []) if lit is not None else []
+            if pts:
+                ordered = sorted(pts, key=lambda p: getattr(p, "idx", 0) or 0)
+                return [self._coerce_chart_value(getattr(p, "v", None)) for p in ordered]
+
+        return []
+
+    @staticmethod
+    def _coerce_chart_value(raw: Any) -> Any:
+        if raw is None:
+            return None
+        if isinstance(raw, (int, float)):
+            return raw
+        s = str(raw).strip()
+        if not s:
+            return None
+        try:
+            f = float(s)
+            return int(f) if f.is_integer() and "." not in s else f
+        except ValueError:
+            return s
+
+    @staticmethod
+    def _format_chart_cell(val: Any) -> str:
+        if val is None:
+            return ""
+        if isinstance(val, float):
+            if val.is_integer():
+                return f"{int(val):,}"
+            return f"{val:,.4f}".rstrip("0").rstrip(".")
+        if isinstance(val, int):
+            return f"{val:,}"
+        return str(val).replace("\n", " ").replace("|", "\\|").strip()[:80]
+
+    def _format_resolved_chart_text(
+        self,
+        *,
+        title: str,
+        chart_type: str,
+        sheet_name: str,
+        series_entries: list[tuple[str, list[Any], list[Any]]],
+    ) -> str:
+        lines: list[str] = [f"Chart: {title} ({chart_type}) on sheet '{sheet_name}'."]
+        if not series_entries or all(not vals for _, _, vals in series_entries):
+            lines.append("Chart contains no resolved data points in the workbook.")
+            return "\n".join(lines)
+
+        # Shared category axis (use longest non-empty category list)
+        categories: list[Any] = []
+        for _, cats, _ in series_entries:
+            if len(cats) > len(categories):
+                categories = cats
+
+        max_points = max(
+            len(categories),
+            *(len(vals) for _, _, vals in series_entries),
+        )
+        if not categories:
+            categories = [f"Point {i}" for i in range(1, max_points + 1)]
+
+        # Per-series numeric summary stats (min, max with category label, sum, avg)
+        stat_lines: list[str] = []
+        for s_name, s_cats, s_vals in series_entries:
+            active_cats = s_cats or categories
+            numeric_pairs: list[tuple[str, float]] = []
+            for idx_pt, v in enumerate(s_vals):
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    label = (
+                        self._format_chart_cell(active_cats[idx_pt])
+                        if idx_pt < len(active_cats) and active_cats[idx_pt] is not None
+                        else f"#{idx_pt + 1}"
+                    )
+                    numeric_pairs.append((label, float(v)))
+            if numeric_pairs:
+                nums = [p[1] for p in numeric_pairs]
+                min_pair = min(numeric_pairs, key=lambda p: p[1])
+                max_pair = max(numeric_pairs, key=lambda p: p[1])
+                total = sum(nums)
+                avg = total / len(nums)
+                stat_lines.append(
+                    f"- {s_name}: {len(nums)} points | "
+                    f"min={self._format_chart_cell(min_pair[1])} ({min_pair[0]}), "
+                    f"max={self._format_chart_cell(max_pair[1])} ({max_pair[0]}), "
+                    f"sum={self._format_chart_cell(total)}, "
+                    f"avg={self._format_chart_cell(avg)}"
+                )
+        if stat_lines:
+            lines.append("Series Summary:\n" + "\n".join(stat_lines))
+
+        # Markdown table of actual resolved (Category | Series...) values
+        headers = ["Category", *[name for name, _, _ in series_entries]]
+        table_lines = [
+            "| " + " | ".join(h.replace("|", "\\|") for h in headers) + " |",
+            "| " + " | ".join("---" for _ in headers) + " |",
+        ]
+
+        # If wide/long series (> 40 points), include first 20 + last 15 rows so token size stays clean
+        if max_points <= 40:
+            row_indices = list(range(max_points))
+            omitted = 0
+        else:
+            row_indices = list(range(20)) + [-1] + list(range(max_points - 15, max_points))
+            omitted = max_points - 35
+
+        for r_idx in row_indices:
+            if r_idx == -1:
+                table_lines.append(
+                    "| " + " | ".join([f"... ({omitted} intermediate points omitted) ..."] + ["..."] * len(series_entries)) + " |"
+                )
+                continue
+            cat_str = (
+                self._format_chart_cell(categories[r_idx])
+                if r_idx < len(categories)
+                else f"Point {r_idx + 1}"
+            )
+            row_cells = [cat_str]
+            for _, _, vals in series_entries:
+                cell = self._format_chart_cell(vals[r_idx]) if r_idx < len(vals) else ""
+                row_cells.append(cell)
+            table_lines.append("| " + " | ".join(row_cells) + " |")
+
+        lines.append("Data Table:\n" + "\n".join(table_lines))
+        return "\n\n".join(lines)
+
+    def _extract_series_title(
+        self,
+        series: Any,
+        *,
+        wb_val: openpyxl.Workbook | None,
+        default_sheet: str,
+        fallback: str,
+    ) -> str:
+        tx = getattr(series, "tx", None)
+        if tx is None:
+            return fallback
+        plain_v = getattr(tx, "v", None)
+        if plain_v is not None and str(plain_v).strip():
+            return str(plain_v).strip()
+        str_ref = getattr(tx, "strRef", None)
+        if str_ref is not None:
+            str_cache = getattr(str_ref, "strCache", None)
+            pts = list(getattr(str_cache, "pt", None) or []) if str_cache is not None else []
+            if pts:
+                val = getattr(pts[0], "v", None)
+                if val is not None and str(val).strip():
+                    return str(val).strip()
+            formula = getattr(str_ref, "f", None)
+            if formula:
+                vals = self._read_workbook_range_values(
+                    str(formula),
+                    wb_val=wb_val,
+                    default_sheet=default_sheet,
+                )
+                for v in vals:
+                    if v is not None and str(v).strip():
+                        return str(v).strip()
+        return fallback
+
+    def _extract_chart_title(
+        self,
+        chart: Any,
+        default: str,
+        *,
+        wb_val: openpyxl.Workbook | None = None,
+        default_sheet: str = "",
+    ) -> str:
         title_obj = getattr(chart, "title", None)
         tx = getattr(title_obj, "tx", None)
         if tx is None:
@@ -1320,24 +1634,20 @@ class TabularChunker(BaseChunker):
                     return cached
             formula = getattr(str_ref, "f", None)
             if formula:
-                return str(formula).strip()
+                vals = self._read_workbook_range_values(
+                    str(formula),
+                    wb_val=wb_val,
+                    default_sheet=default_sheet,
+                )
+                resolved = " ".join(str(v).strip() for v in vals if v is not None and str(v).strip()).strip()
+                if resolved:
+                    return resolved
 
         plain_v = getattr(tx, "v", None)
         if plain_v:
             return str(plain_v).strip()
 
         return default
-
-    def _extract_series_formula(self, axis_obj: Any) -> str | None:
-        if axis_obj is None:
-            return None
-        for attr in ("strRef", "numRef", "multiLvlStrRef"):
-            ref = getattr(axis_obj, attr, None)
-            if ref is not None:
-                formula = getattr(ref, "f", None)
-                if formula is not None:
-                    return str(formula)
-        return None
 
     def _extract_image_tasks(
         self,

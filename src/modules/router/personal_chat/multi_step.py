@@ -33,6 +33,10 @@ from modules.mcp_server.tool_retrieval.retriever import (
     AdaptiveToolRetriever,
     build_authorized_catalog,
 )
+from modules.rag.corrective_retrieval import (
+    CorrectiveRetriever,
+    SourceManifest,
+)
 from modules.rag.retriever.asset_hydrator import AssetHydrator
 from modules.rag.retriever.document_reranker import DocumentReranker
 from modules.rag.retriever.document_retriever import DocumentRetriever
@@ -81,6 +85,8 @@ _MULTI_STEP_SYNTHESIS_PROMPT = (
     "Rules:\n"
     "- Present the verified findings clearly, concisely, and completely.\n"
     "- Cite retrieved document chunks inline with bracket numbers like [1], [2].\n"
+    "- For spreadsheets and charts, ALWAYS report actual resolved labels and numeric values; "
+    "NEVER reply with raw Excel cell ranges or formulas like `$B$1:$BC` or `=SUM(...)`.\n"
     "- If the investigation hit a blocker or partial evidence gap, report it transparently without fabricating facts.\n"
     "- Honor any Custom Instructions and Conversation Memory constraints.\n"
     "- INTERNAL NON-DISCLOSURE: Never mention internal turn numbers (e.g., 'Turn #1'), turn UUIDs, "
@@ -106,6 +112,7 @@ class MultiStepState(TypedDict, total=False):
     request: MultiStepRequest
     route_start: float
     sub_queries: list[str]
+    source_manifest: SourceManifest
     chunks: list[RetrievedChunk]
     step_logs: list[MultiStepStepLog]
     labourer_output: ChildLabourerOutput
@@ -157,6 +164,7 @@ class MultiStepRouter:
         hydrator: AssetHydrator | None = None,
         mcp_server: Any | None = None,
         tool_retriever: AdaptiveToolRetriever | None = None,
+        corrective_retriever: CorrectiveRetriever | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         labourer: ChildLabourer | None = None,
         model_name: str | None = None,
@@ -175,6 +183,7 @@ class MultiStepRouter:
         self._hydrator = hydrator
         self._mcp_server = mcp_server
         self._tool_retriever = tool_retriever
+        self._corrective_retriever = corrective_retriever
         self.model_name = (
             model_name if model_name is not None else settings.MAIN_LLM_MODEL_NAME
         )
@@ -243,10 +252,23 @@ class MultiStepRouter:
             self._tool_retriever = AdaptiveToolRetriever()
         return self._tool_retriever
 
-    async def _plan_subqueries_llm(self, query: str) -> list[str]:
+    def _get_corrective_retriever(self) -> CorrectiveRetriever:
+        if self._corrective_retriever is None:
+            self._corrective_retriever = CorrectiveRetriever(client=self.client)
+        return self._corrective_retriever
+
+    async def _plan_subqueries_llm(
+        self,
+        query: str,
+        *,
+        manifest_block: str = "",
+    ) -> list[str]:
+        user_msg = (
+            f"{query}\n\n{manifest_block}" if manifest_block else query
+        )
         messages = [
             {"role": "system", "content": _SUBQUERY_SYSTEM_PROMPT},
-            {"role": "user", "content": query},
+            {"role": "user", "content": user_msg},
         ]
         fallback_prompt = (
             f"{_SUBQUERY_SYSTEM_PROMPT}\n"
@@ -362,10 +384,24 @@ class MultiStepRouter:
             writer = get_stream_writer()
             req = state["request"]
             step_logs: list[MultiStepStepLog] = []
+            manifest = SourceManifest()
+            if req.user_id is not None and req.document_ids:
+                try:
+                    manifest = await router._get_corrective_retriever().manifest_builder.build(
+                        user_id=req.user_id,
+                        document_ids=req.document_ids,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Multi-step source manifest build skipped (%s: %s).",
+                        type(exc).__name__,
+                        exc,
+                    )
 
             if req.chunks or req.user_id is None or not req.query:
                 return {
                     "sub_queries": [req.query] if req.query else [],
+                    "source_manifest": manifest,
                     "step_logs": step_logs,
                 }
 
@@ -378,7 +414,10 @@ class MultiStepRouter:
                 )
             )
             try:
-                raw_queries = await router._plan_subqueries_llm(req.query)
+                raw_queries = await router._plan_subqueries_llm(
+                    req.query,
+                    manifest_block=manifest.to_prompt_block(),
+                )
                 cleaned = list(
                     dict.fromkeys(
                         q.strip() for q in raw_queries if isinstance(q, str) and q.strip()
@@ -439,6 +478,7 @@ class MultiStepRouter:
 
             return {
                 "sub_queries": sub_queries,
+                "source_manifest": manifest,
                 "step_logs": step_logs,
             }
 
@@ -521,6 +561,54 @@ class MultiStepRouter:
                         )
                     )
 
+                corrector = router._get_corrective_retriever()
+                if (
+                    req.document_ids
+                    and settings.CRAG_ENABLED
+                    and corrector.needs_correction(chunks)
+                ):
+                    crag_start = time.perf_counter()
+                    writer(
+                        RouterStreamEvent(
+                            event="step_started",
+                            route=PipelineRoute.MULTI_STEP,
+                            data={"step": "crag_rewrite"},
+                        )
+                    )
+                    try:
+                        crag_res = await corrector.evaluate_and_correct(
+                            query=req.query,
+                            initial_chunks=chunks,
+                            user_id=req.user_id,
+                            document_ids=req.document_ids,
+                            retriever=router._get_retriever(),
+                            reranker=router._get_reranker(),
+                            hydrator=router._get_hydrator(),
+                            manifest=state.get("source_manifest"),
+                            retrieve_top_k=router.retrieve_top_k_per_query,
+                            rerank_max_k=router.rerank_max_k,
+                            rerank_token_budget=router.rerank_token_budget,
+                        )
+                        chunks = crag_res.chunks
+                        writer(
+                            RouterStreamEvent(
+                                event="step_completed",
+                                route=PipelineRoute.MULTI_STEP,
+                                data={
+                                    "step": "crag_rewrite",
+                                    "grade": crag_res.grade,
+                                    "chunk_count": len(chunks),
+                                    "latency_ms": (time.perf_counter() - crag_start) * 1000,
+                                },
+                            )
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "Multi-step CRAG pass failed (%s: %s).",
+                            type(exc).__name__,
+                            exc,
+                        )
+
             if scope is not None and chunks:
                 scope.register_chunks(chunks)
 
@@ -538,7 +626,12 @@ class MultiStepRouter:
             sub_queries = list(state.get("sub_queries") or [])
             step_logs = list(state.get("step_logs") or [])
 
+            manifest_obj = state.get("source_manifest")
+            manifest_prior = manifest_obj.to_prompt_block() if manifest_obj is not None else ""
             inline_docs_prior = format_inline_documents_section(req.inline_documents)
+            combined_prior = "\n\n".join(
+                p for p in (manifest_prior, inline_docs_prior) if p
+            )
             task = ChildLabourerInput(
                 task_id="multi_step",
                 title="Multi-Step Analytical Investigation",
@@ -550,7 +643,7 @@ class MultiStepRouter:
                     "Explicitly call out missing data or discrepancies instead of guessing.",
                 ],
                 tool_hints=sub_queries[:3],
-                prior_context=inline_docs_prior or None,
+                prior_context=combined_prior or None,
                 route=PipelineRoute.MULTI_STEP,
                 user_id=req.user_id,
                 thread_id=req.thread_id,
@@ -613,6 +706,10 @@ class MultiStepRouter:
             mem_block = SingleStepRouter._format_memory_section(proxy_req)
             if mem_block:
                 sys_sections.append(f"## Conversation Memory\n{mem_block}")
+            manifest_obj = state.get("source_manifest")
+            manifest_block = manifest_obj.to_prompt_block() if manifest_obj is not None else ""
+            if manifest_block:
+                sys_sections.append(manifest_block)
             inline_docs_block = format_inline_documents_section(req.inline_documents)
             if inline_docs_block:
                 sys_sections.append(inline_docs_block)

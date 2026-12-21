@@ -33,6 +33,10 @@ from modules.mcp_server.tool_retrieval.retriever import (
     AdaptiveToolRetriever,
     build_authorized_catalog,
 )
+from modules.rag.corrective_retrieval import (
+    SourceManifest,
+    SourceManifestBuilder,
+)
 from modules.rag.retriever.schema import RetrievedChunk
 from modules.router.personal_chat.child_labourer import ChildLabourer
 from modules.router.personal_chat.multi_step import _extract_interrupt_payload
@@ -108,6 +112,8 @@ _SYNTHESIS_SYSTEM_PROMPT = (
     "You are an office AI assistant delivering a clear, complete final response.\n"
     "Rules:\n"
     "- Combine all verified findings cleanly and cite document chunks inline as [1], [2].\n"
+    "- For spreadsheets and charts, ALWAYS report actual resolved labels and numeric values; "
+    "NEVER reply with raw Excel cell ranges or formulas like `$B$1:$BC` or `=SUM(...)`.\n"
     "- If any action was rejected by the user, blocked, or failed, acknowledge it transparently "
     "without fabricating completion.\n"
     "- Honor any Custom Instructions and Conversation Memory constraints.\n"
@@ -190,6 +196,7 @@ class AgenticState(TypedDict, total=False):
     route_start: float
     supervisor_cycle: int
     plan: AgenticPlan
+    source_manifest: SourceManifest | None
     supervisor_decision: Literal["clarify", "dispatch", "verify", "blocked"]
     dispatched_tasks: list[SubTask]
     worker_results: Annotated[dict[str, ChildLabourerOutput], _merge_worker_results]
@@ -272,6 +279,7 @@ class AgenticRouter:
         worker_client: AsyncOpenAI | None = None,
         mcp_server: Any | None = None,
         tool_retriever: AdaptiveToolRetriever | None = None,
+        manifest_builder: SourceManifestBuilder | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         labourer: ChildLabourer | None = None,
         model_name: str | None = None,
@@ -285,6 +293,7 @@ class AgenticRouter:
         self.worker_client = worker_client if worker_client is not None else self.client
         self._mcp_server = mcp_server
         self._tool_retriever = tool_retriever
+        self._manifest_builder = manifest_builder or SourceManifestBuilder()
         self.model_name = (
             model_name if model_name is not None else settings.MAIN_LLM_MODEL_NAME
         )
@@ -414,6 +423,21 @@ class AgenticRouter:
                 )
             )
 
+            manifest = state.get("source_manifest")
+            if manifest is None and req.user_id is not None and req.document_ids:
+                try:
+                    manifest = await router._manifest_builder.build(
+                        user_id=req.user_id,
+                        document_ids=req.document_ids,
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Agentic source manifest build skipped (%s: %s).",
+                        type(exc).__name__,
+                        exc,
+                    )
+                    manifest = SourceManifest()
+
             payload: dict[str, Any] = {
                 "query": req.query,
                 "cycle": cycle,
@@ -423,6 +447,8 @@ class AgenticRouter:
                     existing_plan.validation_criteria if existing_plan else []
                 ),
             }
+            if manifest is not None and not manifest.is_empty():
+                payload["available_sources"] = manifest.to_prompt_block()
             if req.custom_instructions:
                 payload["custom_instructions"] = req.custom_instructions
             if req.memory_context and req.memory_context.topic_briefs:
@@ -504,6 +530,7 @@ class AgenticRouter:
             return {
                 "supervisor_cycle": cycle,
                 "plan": plan,
+                "source_manifest": manifest,
                 "supervisor_decision": decision,
                 "dispatched_tasks": new_tasks,
                 "stagnation": stagnation,
@@ -534,6 +561,21 @@ class AgenticRouter:
             prior_summary = _format_worker_results_summary(
                 dict(state.get("worker_results") or {})
             )
+            manifest_obj = state.get("source_manifest")
+            manifest_block = (
+                manifest_obj.to_prompt_block()
+                if manifest_obj is not None and not manifest_obj.is_empty()
+                else ""
+            )
+            prior_parts = [
+                p
+                for p in (
+                    manifest_block,
+                    None if prior_summary == "(none yet)" else prior_summary,
+                )
+                if p
+            ]
+            combined_prior = "\n\n".join(prior_parts) or None
             chunks = list(state.get("chunks") or req.chunks)
 
             sends: list[Send] = []
@@ -545,7 +587,7 @@ class AgenticRouter:
                     instruction=task.instruction,
                     acceptance_criteria=list(task.acceptance_criteria),
                     tool_hints=list(task.tool_hints),
-                    prior_context=None if prior_summary == "(none yet)" else prior_summary,
+                    prior_context=combined_prior,
                     route=PipelineRoute.AGENTIC,
                     user_id=req.user_id,
                     thread_id=req.thread_id,
@@ -850,6 +892,9 @@ class AgenticRouter:
             mem_block = SingleStepRouter._format_memory_section(proxy_req)
             if mem_block:
                 sys_sections.append(f"## Conversation Memory\n{mem_block}")
+            manifest_obj = state.get("source_manifest")
+            if manifest_obj is not None and not manifest_obj.is_empty():
+                sys_sections.append(manifest_obj.to_prompt_block())
             inline_docs_block = format_inline_documents_section(req.inline_documents)
             if inline_docs_block:
                 sys_sections.append(inline_docs_block)
