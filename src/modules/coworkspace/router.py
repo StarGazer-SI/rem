@@ -1,16 +1,38 @@
+import asyncio
+import json
 from typing import Any
 from uuid import UUID
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, Query, Response, UploadFile, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    Query,
+    Response,
+    UploadFile,
+    WebSocket,
+    WebSocketDisconnect,
+    status,
+)
 from fastapi.responses import StreamingResponse
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from clients.postgres_client import postgres_session
 from database.db_session import get_async_db
 from dependencies.current_user import require_user_profile_and_get_id
 from dependencies.rate_limit import rate_limit_by_user
 from modules.coworkspace.model import WorkspaceDocStatus
+from modules.coworkspace.realtime import (
+    authenticate_cowork_websocket,
+    cowork_realtime_hub,
+)
+from modules.coworkspace.repository import CoWorkspaceRepository
 from modules.coworkspace.schema import (
+    AutoSaveDraftRequest,
+    AutoSaveDraftResponse,
     ClearCoAuthorHistoryResponse,
     CoAuthorHistoryResponse,
     CoAuthorRequest,
@@ -395,6 +417,275 @@ async def export_workspace_document(
     )
 
 
+def _extract_opt_int(event: dict[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        val = event.get(key)
+        if val is not None and not isinstance(val, bool):
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+@router.put(
+    "/{document_id}/draft",
+    summary="Auto-save CoWorkspace draft in place (coalesces within window to prevent version spam)",
+    status_code=status.HTTP_200_OK,
+    response_model=AutoSaveDraftResponse,
+    dependencies=[Depends(rate_limit_by_user(max_requests=300, window_sec=60))],
+)
+async def autosave_workspace_document_draft(
+    document_id: UUID,
+    payload: AutoSaveDraftRequest,
+    user_id: UUID = Depends(require_user_profile_and_get_id),
+    service: CoWorkspaceService = Depends(),
+) -> AutoSaveDraftResponse:
+    return await service.autosave_draft(
+        owner_user_id=user_id,
+        document_id=document_id,
+        payload=payload,
+    )
+
+
+@router.post(
+    "/{document_id}/draft",
+    summary="Beacon / keepalive alias for real-time CoWorkspace draft flush on pagehide/reload",
+    status_code=status.HTTP_200_OK,
+    response_model=AutoSaveDraftResponse,
+    dependencies=[Depends(rate_limit_by_user(max_requests=300, window_sec=60))],
+)
+async def autosave_workspace_document_draft_beacon(
+    document_id: UUID,
+    payload: AutoSaveDraftRequest,
+    user_id: UUID = Depends(require_user_profile_and_get_id),
+    service: CoWorkspaceService = Depends(),
+) -> AutoSaveDraftResponse:
+    return await service.autosave_draft(
+        owner_user_id=user_id,
+        document_id=document_id,
+        payload=payload,
+    )
+
+
+@router.websocket("/{document_id}/ws")
+async def coworkspace_document_websocket(
+    websocket: WebSocket,
+    document_id: UUID,
+) -> None:
+    """Real-time Yjs CRDT binary sync, live draft write-through, presence, and AI edit push room.
+
+    Never holds a Postgres session open across the WebSocket lifetime; buffers keystrokes
+    in RAM + Redis (<1ms) with throttled (~300ms) and disconnect-shielded Postgres flushes.
+    """
+    user_id = await authenticate_cowork_websocket(websocket)
+    if user_id is None:
+        await websocket.close(code=4401, reason="Unauthorized")
+        return
+
+    # Verify tenant ownership in a short-lived DB session (closed before accepting socket)
+    factory = postgres_session()
+    if factory is not None:
+        async with factory() as db:
+            doc = await CoWorkspaceRepository(db=db).get_document_by_id(
+                owner_user_id=user_id,
+                document_id=document_id,
+                include_current_revision=False,
+            )
+            if doc is None:
+                await websocket.close(code=4404, reason="Document not found")
+                return
+
+    await websocket.accept()
+    display_name = (websocket.query_params.get("display_name") or "").strip()[:80] or None
+    peer = await cowork_realtime_hub.join(
+        document_id=document_id,
+        websocket=websocket,
+        user_id=user_id,
+        display_name=display_name,
+    )
+    try:
+        while True:
+            message = await websocket.receive()
+            msg_type = message.get("type")
+            if msg_type == "websocket.disconnect":
+                break
+
+            raw_bytes = message.get("bytes")
+            if raw_bytes is not None:
+                await cowork_realtime_hub.broadcast_binary(
+                    document_id=document_id,
+                    data=raw_bytes,
+                    exclude_client_id=peer.client_id,
+                )
+                continue
+
+            raw_text = message.get("text")
+            if not raw_text:
+                continue
+            try:
+                event = json.loads(raw_text)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(event, dict):
+                continue
+
+            ev_type = str(event.get("type") or "").strip().lower()
+            content_text = (
+                event.get("contentText")
+                if isinstance(event.get("contentText"), str)
+                else event.get("content_text")
+                if isinstance(event.get("content_text"), str)
+                else None
+            )
+
+            if ev_type == "ping":
+                await websocket.send_json({"type": "pong"})
+            elif ev_type == "cursor_update":
+                await cowork_realtime_hub.broadcast_json(
+                    document_id=document_id,
+                    payload={
+                        "type": "cursor_update",
+                        "documentId": str(document_id),
+                        "clientId": peer.client_id,
+                        "userId": str(user_id),
+                        "displayName": peer.display_name,
+                        "cursor": event.get("cursor"),
+                    },
+                    exclude_client_id=peer.client_id,
+                )
+            elif ev_type == "draft_sync" and content_text is not None:
+                client_seq = _extract_opt_int(event, "clientSeq", "client_seq")
+                base_version = _extract_opt_int(event, "baseVersion", "base_version")
+                state, accepted = await cowork_realtime_hub.record_live_draft(
+                    document_id=document_id,
+                    owner_user_id=user_id,
+                    content_text=content_text,
+                    title=event.get("title"),
+                    client_id=peer.client_id,
+                    client_seq=client_seq,
+                    base_version=base_version,
+                )
+                await websocket.send_json(
+                    {
+                        "type": "draft_synced",
+                        "documentId": str(document_id),
+                        "clientSeq": state.client_seq,
+                        "accepted": accepted,
+                        "updatedAtMs": state.updated_at_ms,
+                    }
+                )
+                if accepted:
+                    await cowork_realtime_hub.broadcast_json(
+                        document_id=document_id,
+                        payload={
+                            "type": "draft_live_update",
+                            "documentId": str(document_id),
+                            "clientId": peer.client_id,
+                            "userId": str(user_id),
+                            "displayName": peer.display_name,
+                            "contentText": state.content_text,
+                            "title": state.title,
+                            "clientSeq": state.client_seq,
+                            "updatedAtMs": state.updated_at_ms,
+                        },
+                        exclude_client_id=peer.client_id,
+                    )
+            elif ev_type == "draft_save" and content_text is not None:
+                client_seq = _extract_opt_int(event, "clientSeq", "client_seq")
+                base_version = _extract_opt_int(event, "baseVersion", "base_version")
+                # Buffer immediately in RAM + Redis so even an instant reload never drops it
+                state, _ = await cowork_realtime_hub.record_live_draft(
+                    document_id=document_id,
+                    owner_user_id=user_id,
+                    content_text=content_text,
+                    title=event.get("title"),
+                    client_id=peer.client_id,
+                    client_seq=client_seq,
+                    base_version=base_version,
+                    schedule_flush=False,
+                )
+                db_factory = postgres_session()
+                if db_factory is None:
+                    await websocket.send_json(
+                        {
+                            "type": "draft_synced",
+                            "documentId": str(document_id),
+                            "clientSeq": state.client_seq,
+                            "accepted": True,
+                            "updatedAtMs": state.updated_at_ms,
+                        }
+                    )
+                    continue
+                try:
+                    async def _commit_draft_save() -> AutoSaveDraftResponse:
+                        async with db_factory() as db:
+                            svc = CoWorkspaceService(repo=CoWorkspaceRepository(db=db))
+                            return await svc.autosave_draft(
+                                owner_user_id=user_id,
+                                document_id=document_id,
+                                payload=AutoSaveDraftRequest(
+                                    content_text=content_text,
+                                    title=event.get("title"),
+                                    base_hash=event.get("baseHash") or event.get("base_hash"),
+                                    base_version=base_version,
+                                    client_seq=client_seq,
+                                    force_checkpoint=bool(
+                                        event.get("forceCheckpoint")
+                                        or event.get("force_checkpoint", False)
+                                    ),
+                                    change_summary=(
+                                        event.get("changeSummary")
+                                        or event.get("change_summary")
+                                    ),
+                                ),
+                                exclude_ws_client_id=peer.client_id,
+                                from_live_flush=True,
+                            )
+
+                    saved = await asyncio.shield(_commit_draft_save())
+                    await cowork_realtime_hub.clear_live_draft(
+                        document_id,
+                        expected_max_updated_at_ms=state.updated_at_ms,
+                    )
+                    await websocket.send_json(
+                        {
+                            "type": "draft_saved_ack",
+                            "documentId": str(document_id),
+                            "versionNumber": saved.version_number,
+                            "contentHash": saved.content_hash,
+                            "coalesced": saved.coalesced,
+                            "deduplicated": saved.deduplicated,
+                            "savedAt": saved.saved_at.isoformat(),
+                        }
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "CoWork WS draft_save failed for doc={} user={} ({}: {}).",
+                        document_id,
+                        user_id,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    await websocket.send_json(
+                        {
+                            "type": "draft_save_error",
+                            "documentId": str(document_id),
+                            "error": getattr(exc, "error_code", type(exc).__name__),
+                            "message": getattr(exc, "message", str(exc)),
+                        }
+                    )
+    except WebSocketDisconnect:
+        pass
+    finally:
+        await asyncio.shield(
+            cowork_realtime_hub.leave(
+                document_id=document_id,
+                client_id=peer.client_id,
+            )
+        )
+
+
 @router.post(
     "/{document_id}/publish-to-rag",
     summary="Finalize a CoWorkspace document and auto-pin it strictly to its originating conversation's RAG",
@@ -410,7 +701,7 @@ async def publish_workspace_document_to_rag(
     ingestion_service: Any = Depends(_get_ingestion_pipeline_service),
 ) -> PublishToRAGResponse:
     response, confirmed_docs = await service.publish_to_rag(
-        owner_user_id=owner_user_id if False else user_id,
+        owner_user_id=user_id,
         document_id=document_id,
         ingestion_service=ingestion_service,
     )

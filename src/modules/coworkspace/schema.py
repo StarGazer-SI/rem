@@ -56,6 +56,51 @@ class UpdateWorkspaceDocumentRequest(BaseSchema):
         return cleaned
 
 
+class AutoSaveDraftRequest(BaseSchema):
+    """Lightweight real-time auto-save payload (coalesces into active revision within window)."""
+
+    content_text: str = Field(max_length=2_000_000)
+    title: str | None = Field(default=None, min_length=1, max_length=255)
+    base_hash: str | None = Field(
+        default=None,
+        max_length=64,
+        description="Optional SHA-256 content hash the editor started from (409 on conflict if stale).",
+    )
+    base_version: int | None = Field(
+        default=None,
+        ge=1,
+        description="Optional revision version the editor started from (blocks overwriting newer AI revisions without self-conflicting same-user real-time typing).",
+    )
+    client_seq: int | None = Field(
+        default=None,
+        ge=0,
+        description="Optional monotonic sequence number per client session to drop stale out-of-order WS frames.",
+    )
+    force_checkpoint: bool = Field(
+        default=False,
+        description="Set True to force an immutable version snapshot (e.g., named milestone).",
+    )
+    change_summary: str | None = Field(default=None, max_length=500)
+
+
+class AutoSaveDraftResponse(BaseSchema):
+    """Compact auto-save response indicating whether the edit was coalesced or snapshotted."""
+
+    document_id: UUID
+    version_number: int
+    content_hash: str
+    coalesced: bool = Field(
+        default=True,
+        description="True when saved in-place into the current revision; False when a new version snapshot was created.",
+    )
+    deduplicated: bool = Field(
+        default=False,
+        description="True when content matched the latest hash and no DB write was needed.",
+    )
+    saved_at: datetime
+    response_details: SchemaResponseDetails
+
+
 class CreateDocumentRevisionRequest(BaseSchema):
     """Payload to append a new immutable revision v(N+1) from a user edit."""
 
@@ -260,6 +305,8 @@ __all__ = [
     "CoAuthorMode",
     "CreateWorkspaceDocumentRequest",
     "UpdateWorkspaceDocumentRequest",
+    "AutoSaveDraftRequest",
+    "AutoSaveDraftResponse",
     "CreateDocumentRevisionRequest",
     "RollbackDocumentRequest",
     "DocumentRevisionResponse",

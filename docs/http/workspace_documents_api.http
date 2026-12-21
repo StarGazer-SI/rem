@@ -130,7 +130,42 @@ Content-Type: image/png
 
 
 ###
-# 7. Append New Immutable Revision v(N+1) (Private - Owner Only)
+# 7. Lightweight Coalesced Auto-Save Draft (Private - Owner Only)
+# Replaces manual Save button: updates current revision IN PLACE within the 10-min
+# coalesce window for the same author (zero version spam), or creates v(N+1) on author
+# switch / idle window / forceCheckpoint=true. Optional `baseHash` or `baseVersion` detects conflicts (409).
+# Expected: HTTP 200 OK.
+PUT {{host}}/api/private/chat/documents/{{workspaceDocId}}/draft
+Content-Type: application/json
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+{
+  "contentText": "# Q4 Hybrid & Remote Work Policy\n\n## Core Guidelines\n- Up to 3 remote days per week.\n- Home office stipend: $500/year.\n",
+  "title": "Q4 Hybrid & Remote Work Policy",
+  "baseVersion": 1,
+  "forceCheckpoint": false
+}
+
+
+###
+# 7a. Real-Time Unload Flush Alias (POST /draft for navigator.sendBeacon & fetch keepalive)
+# Identical to PUT /draft; survives browser pagehide/hard reload.
+# Expected: HTTP 200 OK.
+POST {{host}}/api/private/chat/documents/{{workspaceDocId}}/draft
+Content-Type: application/json
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+{
+  "contentText": "# Q4 Hybrid & Remote Work Policy\n\n## Core Guidelines\n- Up to 3 remote days per week.\n- Home office stipend: $500/year.\n",
+  "title": "Q4 Hybrid & Remote Work Policy",
+  "baseVersion": 1
+}
+
+
+###
+# 7b. Append Explicit Immutable Revision Checkpoint v(N+1) (Private - Owner Only)
 # SHA-256 deduplicated: identical content returns existing revision without incrementing version.
 # Expected: HTTP 201 Created.
 POST {{host}}/api/private/chat/documents/{{workspaceDocId}}/revisions

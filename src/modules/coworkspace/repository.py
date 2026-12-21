@@ -1,3 +1,4 @@
+from datetime import datetime, timezone
 from typing import Any
 from uuid import UUID
 
@@ -185,6 +186,26 @@ class CoWorkspaceRepository:
             .limit(1)
         )
         return (await self.db.execute(stmt)).scalars().first()
+
+    async def update_revision_in_place(
+        self,
+        *,
+        document: WorkspaceDocument,
+        revision: DocumentRevision,
+        content_text: str,
+        content_hash: str,
+        change_summary: str | None = None,
+    ) -> DocumentRevision:
+        """Coalesce an auto-save draft edit into the active revision without inflating version numbers."""
+        revision.content_text = content_text
+        revision.content_hash = content_hash
+        if change_summary is not None:
+            revision.change_summary = change_summary
+        document.updated_at = datetime.now(timezone.utc)
+        self.db.add(revision)
+        self.db.add(document)
+        await self.db.flush()
+        return revision
 
     # ------------------------------------------------------------------
     # CoAuthor Side-Panel Persisted History (JSONB)

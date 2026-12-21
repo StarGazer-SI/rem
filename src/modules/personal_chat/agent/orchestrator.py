@@ -13,6 +13,7 @@ from clients.langgraph_checkpointer import get_langgraph_checkpointer
 from clients.postgres_client import postgres_session
 from core.settings import settings
 from exceptions.app_exception import ConflictException, NotFoundException
+from modules.coworkspace.latex import normalize_latex_markdown
 from modules.mcp_server.registry.repository import MCPRegistryRepository
 from modules.mcp_server.registry.service import MCPRegistryService
 from modules.model_memory.personal_chat.schema import MemoryWriteRequest
@@ -1469,6 +1470,7 @@ class ChatOrchestratorService:
                 for idx, c in enumerate(raw_citations, start=1)
             }
             final_answer = strip_invalid_citation_markers(final_answer, valid_cit_indices)
+            final_answer = normalize_latex_markdown(final_answer)
             cited_in_final = extract_cited_indices(final_answer)
             citation_meta_map: dict[str, dict[str, Any]] = {}
             for idx, c in enumerate(raw_citations, start=1):

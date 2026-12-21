@@ -252,6 +252,7 @@ class Settings(BaseSettings):
     AGENT_SOFT_CYCLE_CHECKPOINT: int = 12
     AGENT_GRAPH_RECURSION_LIMIT: int = 120
     HIL_APPROVAL_TTL_SEC: int = 3600
+    COWORK_AUTOSAVE_COALESCE_SEC: int = 600
     
     # MODELS - LLM & VLM (VLM overrides fall back to LLM settings when sharing a provider)
     LLM_PROVIDER_URL: str = "https://api.openai.com/v1"

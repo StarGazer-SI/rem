@@ -23,6 +23,7 @@ from reportlab.platypus import (
 )
 
 from exceptions.app_exception import BadRequestException
+from modules.coworkspace.latex import latex_math_to_readable, normalize_latex_markdown
 
 ExportFormat = Literal["docx", "pdf", "md"]
 
@@ -505,7 +506,8 @@ class WorkspaceDocumentExporter:
         asset_bytes: dict[str, bytes] | None = None,
     ) -> tuple[bytes, str, str]:
         """Return `(file_bytes, media_type, filename)` without blocking the event loop."""
-        raw_bytes = (content_text or "").encode("utf-8")
+        normalized_md = normalize_latex_markdown(content_text or "")
+        raw_bytes = normalized_md.encode("utf-8")
         if len(raw_bytes) > self.max_bytes:
             raise BadRequestException(
                 message=f"Document exceeds maximum export size ({self.max_bytes} bytes).",
@@ -515,11 +517,13 @@ class WorkspaceDocumentExporter:
         filename = build_export_filename(title, fmt, version=version)
         if fmt == "md":
             return raw_bytes, "text/markdown; charset=utf-8", filename
+
+        readable_content = latex_math_to_readable(normalized_md)
         if fmt == "docx":
             data = await asyncio.to_thread(
                 _render_docx_sync,
                 title,
-                content_text,
+                readable_content,
                 asset_bytes,
             )
             return (
@@ -531,7 +535,7 @@ class WorkspaceDocumentExporter:
             data = await asyncio.to_thread(
                 _render_pdf_sync,
                 title,
-                content_text,
+                readable_content,
                 asset_bytes,
             )
             return data, "application/pdf", filename

@@ -1,3 +1,4 @@
+import asyncio
 from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 import difflib
@@ -32,6 +33,7 @@ from modules.coworkspace.exporter import (
     build_export_filename,
 )
 from modules.coworkspace.importer import import_office_file_to_markdown
+from modules.coworkspace.latex import normalize_latex_markdown
 from modules.coworkspace.model import (
     DocAuthorType,
     DocContentFormat,
@@ -40,8 +42,11 @@ from modules.coworkspace.model import (
     WorkspaceDocType,
     WorkspaceDocument,
 )
+from modules.coworkspace.realtime import cowork_realtime_hub
 from modules.coworkspace.repository import CoWorkspaceRepository
 from modules.coworkspace.schema import (
+    AutoSaveDraftRequest,
+    AutoSaveDraftResponse,
     ClearCoAuthorHistoryResponse,
     CoAuthorHistoryResponse,
     CoAuthorMessageItem,
@@ -272,7 +277,7 @@ class CoWorkspaceService:
             conversation_id=payload.conversation_id,
         )
 
-        initial_text = payload.initial_content or ""
+        initial_text = normalize_latex_markdown(payload.initial_content or "")
         content_hash = _sha256_text(initial_text)
         try:
             doc = await self.repo.create_document(
@@ -336,6 +341,75 @@ class CoWorkspaceService:
             ),
         )
 
+    async def _sync_pending_live_draft(
+        self,
+        *,
+        owner_user_id: UUID,
+        doc: WorkspaceDocument,
+        curr_rev: DocumentRevision | None,
+    ) -> tuple[WorkspaceDocument, DocumentRevision | None]:
+        """Flush any dirty real-time live draft to Postgres for read-your-own-writes."""
+        live = await cowork_realtime_hub.get_live_draft(
+            doc.id,
+            owner_user_id=owner_user_id,
+        )
+        if live is None or not live.dirty:
+            return doc, curr_rev
+
+        snapshot_ms = live.updated_at_ms
+        try:
+            saved = await self.autosave_draft(
+                owner_user_id=owner_user_id,
+                document_id=doc.id,
+                payload=AutoSaveDraftRequest(
+                    content_text=live.content_text,
+                    title=live.title,
+                    base_version=live.base_version,
+                    client_seq=live.client_seq,
+                ),
+                exclude_ws_client_id=live.client_id,
+                from_live_flush=True,
+            )
+            await cowork_realtime_hub.clear_live_draft(
+                doc.id,
+                expected_max_updated_at_ms=snapshot_ms,
+            )
+            refreshed = await self.repo.get_document_by_id(
+                owner_user_id=owner_user_id,
+                document_id=doc.id,
+                include_current_revision=True,
+            )
+            if refreshed is not None:
+                doc = refreshed
+                curr_rev = _safe_rel(doc, "current_revision")
+                if curr_rev is None and doc.current_version >= 1:
+                    curr_rev = await self.repo.get_revision_by_version(
+                        document_id=doc.id,
+                        version_number=doc.current_version,
+                    )
+            if curr_rev is not None and saved.content_hash != curr_rev.content_hash:
+                curr_rev.content_text = normalize_latex_markdown(live.content_text)
+                curr_rev.content_hash = saved.content_hash
+        except ConflictException:
+            await cowork_realtime_hub.clear_live_draft(
+                doc.id,
+                expected_max_updated_at_ms=snapshot_ms,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Live draft read-through flush failed for doc={} ({}: {}); serving live overlay.",
+                doc.id,
+                type(exc).__name__,
+                exc,
+            )
+            if curr_rev is not None:
+                normalized = normalize_latex_markdown(live.content_text)
+                curr_rev.content_text = normalized
+                curr_rev.content_hash = _sha256_text(normalized)
+            if live.title and live.title.strip():
+                doc.title = live.title.strip()
+        return doc, curr_rev
+
     async def get_document(
         self,
         *,
@@ -353,6 +427,11 @@ class CoWorkspaceService:
                 document_id=doc.id,
                 version_number=doc.current_version,
             )
+        doc, curr_rev = await self._sync_pending_live_draft(
+            owner_user_id=owner_user_id,
+            doc=doc,
+            curr_rev=curr_rev,
+        )
         hydrated_rev = (
             await self._hydrate_revision(owner_user_id=owner_user_id, rev=curr_rev)
             if curr_rev is not None
@@ -426,6 +505,7 @@ class CoWorkspaceService:
         except Exception:
             await self.repo.db.rollback()
             raise
+        await cowork_realtime_hub.clear_live_draft(document_id)
 
         return DeleteWorkspaceDocumentResponse(
             deleted=True,
@@ -631,7 +711,8 @@ class CoWorkspaceService:
                 version_number=doc.current_version,
             )
 
-        new_hash = _sha256_text(payload.content_text)
+        normalized_content = normalize_latex_markdown(payload.content_text or "")
+        new_hash = _sha256_text(normalized_content)
         if curr_rev is not None and curr_rev.content_hash == new_hash:
             hydrated_rev = await self._hydrate_revision(
                 owner_user_id=owner_user_id,
@@ -653,6 +734,15 @@ class CoWorkspaceService:
             if author_type == DocAuthorType.AGENT and agent_run_id is not None:
                 await self.repo.update_document(doc, {"locked_by_run_id": agent_run_id})
                 lock_acquired = True
+                await cowork_realtime_hub.broadcast_json(
+                    document_id=doc.id,
+                    payload={
+                        "type": "ai_lock_changed",
+                        "documentId": str(doc.id),
+                        "isLocked": True,
+                        "lockedByRunId": str(agent_run_id),
+                    },
+                )
 
             rev = await self.repo.create_revision(
                 document=doc,
@@ -663,12 +753,21 @@ class CoWorkspaceService:
                 ),
                 source_message_id=payload.source_message_id,
                 change_summary=payload.change_summary,
-                content_text=payload.content_text,
+                content_text=normalized_content,
                 content_hash=new_hash,
             )
             if lock_acquired:
                 await self.repo.update_document(doc, {"locked_by_run_id": None})
                 lock_acquired = False
+                await cowork_realtime_hub.broadcast_json(
+                    document_id=doc.id,
+                    payload={
+                        "type": "ai_lock_changed",
+                        "documentId": str(doc.id),
+                        "isLocked": False,
+                        "lockedByRunId": None,
+                    },
+                )
             await self.repo.db.commit()
         except Exception:
             await self.repo.db.rollback()
@@ -682,12 +781,187 @@ class CoWorkspaceService:
                     await self.repo.db.rollback()
 
         hydrated_rev = await self._hydrate_revision(owner_user_id=owner_user_id, rev=rev)
+        await cowork_realtime_hub.clear_live_draft(doc.id)
+        if author_type == DocAuthorType.AGENT:
+            cowork_realtime_hub.clear_yjs_buffer(doc.id)
+            await cowork_realtime_hub.broadcast_json(
+                document_id=doc.id,
+                payload={
+                    "type": "ai_document_updated",
+                    "documentId": str(doc.id),
+                    "title": doc.title,
+                    "versionNumber": rev.version_number,
+                    "contentHash": rev.content_hash,
+                    "contentText": hydrated_rev.content_text,
+                    "hydratedContentText": hydrated_rev.hydrated_content_text,
+                    "resolvedAssets": hydrated_rev.resolved_assets,
+                    "changeSummary": rev.change_summary,
+                    "authorType": "agent",
+                },
+            )
         return DocumentRevisionDetailResponse(
             revision=hydrated_rev,
             deduplicated=False,
             response_details=SchemaResponseDetails(
                 status=True,
                 description=f"Created revision v{rev.version_number} successfully.",
+                count=1,
+            ),
+        )
+
+    async def autosave_draft(
+        self,
+        *,
+        owner_user_id: UUID,
+        document_id: UUID,
+        payload: AutoSaveDraftRequest,
+        exclude_ws_client_id: str | None = None,
+        from_live_flush: bool = False,
+    ) -> AutoSaveDraftResponse:
+        """Lightweight Google Docs-style auto-save coalescing same-author edits within the window.
+
+        - Updates the latest revision IN PLACE when authored by the same user within
+          `COWORK_AUTOSAVE_COALESCE_SEC` (zero version history spam).
+        - Creates a new immutable revision snapshot ONLY on author switch (User <-> AI or
+          User A <-> User B), idle window expiry, or `force_checkpoint=True`.
+        """
+        doc = await self._require_owned_doc(
+            owner_user_id=owner_user_id,
+            document_id=document_id,
+            include_current_revision=True,
+        )
+        self._assert_not_locked(doc)
+
+        curr_rev = _safe_rel(doc, "current_revision")
+        if curr_rev is None and doc.current_version >= 1:
+            curr_rev = await self.repo.get_revision_by_version(
+                document_id=doc.id,
+                version_number=doc.current_version,
+            )
+
+        if (
+            payload.base_hash
+            and curr_rev is not None
+            and curr_rev.content_hash != payload.base_hash
+        ):
+            raise ConflictException(
+                message="Document has been updated elsewhere. Refresh before saving.",
+                error_code="DRAFT_CONFLICT",
+            )
+
+        if (
+            payload.base_version is not None
+            and curr_rev is not None
+            and curr_rev.version_number > payload.base_version
+            and curr_rev.author_type == DocAuthorType.AGENT
+        ):
+            raise ConflictException(
+                message="Document was updated by AI since your last sync. Refresh before saving.",
+                error_code="DRAFT_CONFLICT",
+            )
+
+        normalized_content = normalize_latex_markdown(payload.content_text or "")
+        new_hash = _sha256_text(normalized_content)
+        title_changed = bool(
+            payload.title is not None and payload.title.strip() and payload.title.strip() != doc.title
+        )
+        now = datetime.now(timezone.utc)
+
+        if curr_rev is not None and curr_rev.content_hash == new_hash and not title_changed:
+            if not from_live_flush:
+                await cowork_realtime_hub.clear_live_draft(doc.id)
+            return AutoSaveDraftResponse(
+                document_id=doc.id,
+                version_number=curr_rev.version_number,
+                content_hash=curr_rev.content_hash,
+                coalesced=True,
+                deduplicated=True,
+                saved_at=getattr(doc, "updated_at", None) or now,
+                response_details=SchemaResponseDetails(
+                    status=True,
+                    description="Draft unchanged.",
+                    count=1,
+                ),
+            )
+
+        coalesce_sec = max(0, int(getattr(settings, "COWORK_AUTOSAVE_COALESCE_SEC", 600)))
+        last_activity = getattr(doc, "updated_at", None) or getattr(curr_rev, "created_at", None)
+        if last_activity is not None and last_activity.tzinfo is None:
+            last_activity = last_activity.replace(tzinfo=timezone.utc)
+        within_window = (
+            last_activity is not None
+            and (now - last_activity).total_seconds() <= coalesce_sec
+        )
+        can_coalesce = (
+            not payload.force_checkpoint
+            and curr_rev is not None
+            and curr_rev.author_type == DocAuthorType.USER
+            and curr_rev.author_user_id == owner_user_id
+            and within_window
+        )
+
+        try:
+            if title_changed and payload.title:
+                await self.repo.update_document(doc, {"title": payload.title.strip()})
+
+            if can_coalesce and curr_rev is not None:
+                rev = await self.repo.update_revision_in_place(
+                    document=doc,
+                    revision=curr_rev,
+                    content_text=normalized_content,
+                    content_hash=new_hash,
+                    change_summary=payload.change_summary,
+                )
+                coalesced = True
+            else:
+                next_version = (curr_rev.version_number if curr_rev is not None else 0) + 1
+                rev = await self.repo.create_revision(
+                    document=doc,
+                    version_number=next_version,
+                    author_type=DocAuthorType.USER,
+                    author_user_id=owner_user_id,
+                    source_message_id=None,
+                    change_summary=payload.change_summary or "Auto-saved draft",
+                    content_text=normalized_content,
+                    content_hash=new_hash,
+                )
+                coalesced = False
+            await asyncio.shield(self.repo.db.commit())
+        except Exception:
+            await self.repo.db.rollback()
+            raise
+
+        if not from_live_flush:
+            await cowork_realtime_hub.clear_live_draft(doc.id)
+
+        await cowork_realtime_hub.broadcast_json(
+            document_id=doc.id,
+            payload={
+                "type": "draft_saved",
+                "documentId": str(doc.id),
+                "versionNumber": rev.version_number,
+                "contentHash": new_hash,
+                "coalesced": coalesced,
+                "savedAt": now.isoformat(),
+                "authorUserId": str(owner_user_id),
+            },
+            exclude_client_id=exclude_ws_client_id,
+        )
+
+        return AutoSaveDraftResponse(
+            document_id=doc.id,
+            version_number=rev.version_number,
+            content_hash=new_hash,
+            coalesced=coalesced,
+            deduplicated=False,
+            saved_at=now,
+            response_details=SchemaResponseDetails(
+                status=True,
+                description=(
+                    f"Auto-saved in place (v{rev.version_number})."
+                    if coalesced
+                    else f"Saved new version checkpoint v{rev.version_number}."
+                ),
                 count=1,
             ),
         )
@@ -933,6 +1207,11 @@ class CoWorkspaceService:
                 document_id=doc.id,
                 version_number=doc.current_version,
             )
+        doc, curr_rev = await self._sync_pending_live_draft(
+            owner_user_id=owner_user_id,
+            doc=doc,
+            curr_rev=curr_rev,
+        )
         original_content = curr_rev.content_text if curr_rev is not None else ""
         pinned_ids = await self.repo.list_conversation_pinned_document_ids(
             conversation_id=doc.conversation_id
@@ -1169,6 +1448,11 @@ class CoWorkspaceService:
                     document_id=document_id,
                     version_number=doc.current_version,
                 )
+            doc, rev = await self._sync_pending_live_draft(
+                owner_user_id=owner_user_id,
+                doc=doc,
+                curr_rev=rev,
+            )
 
         content_text = rev.content_text if rev is not None else ""
         ver_num = rev.version_number if rev is not None else doc.current_version
@@ -1215,6 +1499,11 @@ class CoWorkspaceService:
                 document_id=document_id,
                 version_number=doc.current_version,
             )
+        doc, rev = await self._sync_pending_live_draft(
+            owner_user_id=owner_user_id,
+            doc=doc,
+            curr_rev=rev,
+        )
         content_text = (rev.content_text if rev is not None else "").strip()
         if not content_text:
             raise BadRequestException(

@@ -17,6 +17,7 @@ from clients.openai_client import get_llm_client
 from clients.web_search_client import is_web_search_available
 from core.settings import settings
 from modules.coworkspace.assets import COWORK_ASSET_SCHEME, render_chart_png
+from modules.coworkspace.latex import normalize_latex_markdown
 from modules.coworkspace.schema import CoAuthorMode
 from modules.mcp_server.context import tool_request_scope
 from modules.mcp_server.schema import ToolRequestScope
@@ -646,7 +647,9 @@ class CoAuthorAgent:
 
                         if isinstance(find_text, str) and find_text and isinstance(replace_with, str):
                             if find_text in working_content:
-                                working_content = working_content.replace(find_text, replace_with, 1)
+                                working_content = normalize_latex_markdown(
+                                    working_content.replace(find_text, replace_with, 1)
+                                )
                                 document_edited = True
                                 change_summary = summary
                                 output_str = json.dumps(
@@ -657,7 +660,7 @@ class CoAuthorAgent:
                                 err_msg = "find_text was not found verbatim in the active document; use updated_markdown or copy exact text."
                                 output_str = json.dumps({"applied": False, "error": err_msg})
                         elif isinstance(updated_md, str) and updated_md.strip():
-                            working_content = updated_md
+                            working_content = normalize_latex_markdown(updated_md)
                             document_edited = True
                             change_summary = summary
                             output_str = json.dumps(
