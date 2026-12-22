@@ -1,6 +1,13 @@
-# REM: Harness for Team Workspace (v0.1)
+<div align="center">
 
-A production-oriented, **model-, infrastructure-, and environment-agnostic** multimodal RAG platform combining hybrid vector search, visual and tabular document understanding, MCP tool execution, and enterprise-grade authentication and tenant isolation.
+ # Rem: Agent for Team Workspace (v0.1)
+ 
+ <img width="1917" height="872" alt="Preview" src="https://github.com/user-attachments/assets/42bb1eb3-4ab1-4158-be19-a51c77004d3f" />
+
+</div>
+
+
+A production-oriented, **model, infrastructure, and environment-agnostic** multimodal RAG platform combining hybrid vector search, visual and tabular document understanding, MCP tool execution, and enterprise-grade authentication and tenant isolation.
 
 ### Quick Start
 
