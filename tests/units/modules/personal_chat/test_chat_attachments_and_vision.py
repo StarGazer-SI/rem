@@ -261,7 +261,7 @@ async def test_attachment_loader_extracts_pdf_scanned_pdf_csv_and_caches_in_redi
 
     loader = AttachmentContextLoader(s3_service=fake_s3, cache_utils=fake_cache)
     with patch(
-        "modules.personal_chat.agent.attachment_loader.should_inline_vlm_image",
+        "modules.personal_chat.agent.attachment_loader.should_inline_image",
         return_value=True,
     ):
         imgs, docs = await loader.load(candidates)
@@ -625,10 +625,8 @@ async def test_query_router_and_snapshot_direct_vision_no_tool_no_rag() -> None:
 
     main_client = MagicMock()
     main_client.chat.completions.create = AsyncMock(side_effect=_fake_stream_create)
-    vlm_client = MagicMock()
-    vlm_client.chat.completions.create = AsyncMock(side_effect=_fake_stream_create)
 
-    snap = SnapshotRouter(client=main_client, model_name="text-only-llm")
+    snap = SnapshotRouter(client=main_client, model_name="unified-multimodal-llm")
     req = SnapshotRequest(
         query="What color is this?",
         inline_images=[
@@ -640,28 +638,14 @@ async def test_query_router_and_snapshot_direct_vision_no_tool_no_rag() -> None:
         ],
     )
 
-    # Case A: MAIN_LLM_SUPPORTS_VISION=True -> uses main_client directly
-    with patch.object(settings, "MAIN_LLM_SUPPORTS_VISION", True):
-        events = [ev async for ev in snap.stream_snapshot(req)]
+    # Unified multimodal LLM always handles direct image_url blocks directly
+    events = [ev async for ev in snap.stream_snapshot(req)]
     assert any(ev.event == "done" and "blue square" in ev.data["model_answer"] for ev in events)
-    assert captured_calls[-1]["model"] == "text-only-llm"
+    assert captured_calls[-1]["model"] == "unified-multimodal-llm"
     user_msg = captured_calls[-1]["messages"][1]["content"]
     assert isinstance(user_msg, list)
     assert user_msg[1]["type"] == "image_url"
     assert user_msg[1]["image_url"]["url"] == "data:image/png;base64,AAAA"
-
-    # Case B: MAIN_LLM_SUPPORTS_VISION=False -> seamlessly falls back to VLM client + VLM_MODEL_NAME
-    with (
-        patch.object(settings, "MAIN_LLM_SUPPORTS_VISION", False),
-        patch.object(settings, "VLM_MODEL_NAME", "vision-vlm-1"),
-        patch(
-            "modules.router.personal_chat.multimodal.get_vlm_client",
-            return_value=vlm_client,
-        ),
-    ):
-        events_vlm = [ev async for ev in snap.stream_snapshot(req)]
-    assert any(ev.event == "done" and ev.data["model_name"] == "vision-vlm-1" for ev in events_vlm)
-    assert captured_calls[-1]["model"] == "vision-vlm-1"
 
     # SingleStepRouter skips _ZERO_CHUNK_HONESTY_ADDENDUM when inline_documents are present
     ss = SingleStepRouter(client=main_client)
@@ -690,7 +674,7 @@ async def test_gemini_auto_inlines_base64_and_single_step_image_error_and_citati
 ) -> None:
     from modules.mcp_server.resources.image_vision.repository import (
         requires_base64_image_delivery,
-        should_inline_vlm_image,
+        should_inline_image,
     )
     from modules.rag.retriever.schema import RetrievedChunk
     from modules.router.personal_chat.single_step import (
@@ -699,7 +683,7 @@ async def test_gemini_auto_inlines_base64_and_single_step_image_error_and_citati
     )
 
     # 1. Gemini OpenAI-compat endpoint forces base64 in "auto" mode even with public Supabase S3
-    monkeypatch.setattr(settings, "VLM_IMAGE_DELIVERY", "auto")
+    monkeypatch.setattr(settings, "LLM_IMAGE_DELIVERY", "auto")
     monkeypatch.setattr(
         settings,
         "S3_ENDPOINT_URL",
@@ -710,12 +694,12 @@ async def test_gemini_auto_inlines_base64_and_single_step_image_error_and_citati
         "https://generativelanguage.googleapis.com/v1beta/openai/"
     )
     assert (
-        should_inline_vlm_image(
+        should_inline_image(
             provider_url="https://generativelanguage.googleapis.com/v1beta/openai/"
         )
         is True
     )
-    assert should_inline_vlm_image(provider_url="https://api.openai.com/v1") is False
+    assert should_inline_image(provider_url="https://api.openai.com/v1") is False
 
     unrelated_chunk = RetrievedChunk(
         chunk_id=uuid4(),

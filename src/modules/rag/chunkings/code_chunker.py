@@ -8,8 +8,10 @@ from llama_index.core.node_parser import CodeSplitter, SentenceSplitter
 from llama_index.core.node_parser.text.sentence import CHUNKING_REGEX
 from llama_index.core.node_parser.text.utils import split_by_regex
 from llama_index.core.schema import BaseNode, MetadataMode
-from tree_sitter_language_pack import get_parser
+from loguru import logger
+from tree_sitter_language_pack import DownloadError, get_parser
 
+from core.runtime_config import get_runtime_config
 from modules.rag.chunkings.base import BaseChunker
 from modules.rag.chunkings.schema import DocumentChunk, DocumentMetadata
 from utils.tokenizer import get_tokenizer
@@ -60,18 +62,24 @@ class CodeChunker(BaseChunker):
         self, 
         path: Path | str | None = None, 
         source: str | None = None,
-        chunk_lines: int = 40,
-        chunk_lines_overlap: int = 15,
-        max_chars: int = 1500,
+        chunk_lines: int | None = None,
+        chunk_lines_overlap: int | None = None,
+        max_chars: int | None = None,
         tokenizer_encoding: str | None = None,
     ):
         super().__init__(path=path, source=source)
-        self.chunk_lines = chunk_lines
-        self.chunk_lines_overlap = chunk_lines_overlap
-        self.max_chars = max_chars
+        c_cfg = get_runtime_config().rag_chunking
+        self.chunk_lines = chunk_lines if chunk_lines is not None else c_cfg.code_chunk_lines
+        self.chunk_lines_overlap = (
+            chunk_lines_overlap
+            if chunk_lines_overlap is not None
+            else c_cfg.code_chunk_lines_overlap
+        )
+        self.max_chars = max_chars if max_chars is not None else c_cfg.code_max_chars
         self._tokenizer_encoding = tokenizer_encoding
         self._tokenizer: Any | None = None
         self._splitters: dict[str, CodeSplitter] = {}
+        self._unavailable_langs: set[str] = set()
 
     @property
     def tokenizer(self) -> Any:
@@ -86,9 +94,14 @@ class CodeChunker(BaseChunker):
         path: Path | str | None = None,
         source: str | None = None,
         content_hash: str | None = None,
-        chunk_size: int = 450,
-        chunk_overlap: int = 50,
+        chunk_size: int | None = None,
+        chunk_overlap: int | None = None,
     ) -> list[DocumentChunk]:
+        c_cfg = get_runtime_config().rag_chunking
+        chunk_size = chunk_size if chunk_size is not None else c_cfg.code_chunk_size
+        chunk_overlap = (
+            chunk_overlap if chunk_overlap is not None else c_cfg.code_chunk_overlap
+        )
         target_path = path if path is not None else self.path
         if target_path is None:
             raise ValueError("Provide a file path.")
@@ -196,17 +209,31 @@ class CodeChunker(BaseChunker):
         chunk_overlap: int = 50,
     ) -> IngestionPipeline:
         transformations = []
-        if lang is not None:
+        splitter: Any | None = None
+        if lang is not None and lang not in self._unavailable_langs:
             if lang not in self._splitters:
-                parser = get_parser(lang)
-                self._splitters[lang] = CodeSplitter(
-                    language=lang,
-                    chunk_lines=self.chunk_lines,
-                    chunk_lines_overlap=self.chunk_lines_overlap,
-                    max_chars=self.max_chars,
-                    parser=parser,
-                )
-            transformations.append(self._splitters[lang])
+                try:
+                    parser = get_parser(lang)
+                    self._splitters[lang] = CodeSplitter(
+                        language=lang,
+                        chunk_lines=self.chunk_lines,
+                        chunk_lines_overlap=self.chunk_lines_overlap,
+                        max_chars=self.max_chars,
+                        parser=parser,
+                    )
+                except DownloadError as exc:
+                    self._unavailable_langs.add(lang)
+                    logger.warning(
+                        "Tree-sitter parser unavailable for '{}' ({}: {}); "
+                        "falling back to SentenceSplitter.",
+                        lang,
+                        type(exc).__name__,
+                        exc,
+                    )
+            splitter = self._splitters.get(lang)
+
+        if splitter is not None:
+            transformations.append(splitter)
         else:
             transformations.append(
                 SentenceSplitter(

@@ -22,6 +22,7 @@ from tenacity import (
 )
 
 from clients.openai_client import get_llm_client, optional_reasoning_kwargs
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from modules.model_memory.personal_chat.schema import (
     SummarizerInput,
@@ -106,18 +107,26 @@ class MemorySummarizerEngine:
     def __init__(
         self,
         model_name: str | None = None,
-        temperature: float = 0.1,
-        max_tokens: int = 2500,
-        timeout: float = 45.0,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
         client: AsyncOpenAI | None = None,
     ) -> None:
+        cfg = get_runtime_config()
+        m_cfg = cfg.memory_config
         self.client = client if client is not None else get_llm_client()
         self.model_name = (
-            model_name if model_name is not None else settings.resolved_router_model_name
+            model_name if model_name is not None else cfg.models_active.resolved_router_model
         )
-        self.temperature = temperature
-        self.max_tokens = max_tokens
-        self.timeout = timeout
+        self.temperature = (
+            temperature if temperature is not None else m_cfg.summarizer_temperature
+        )
+        self.max_tokens = (
+            max_tokens if max_tokens is not None else m_cfg.summarizer_max_tokens
+        )
+        self.timeout = (
+            timeout if timeout is not None else m_cfg.summarizer_timeout_sec
+        )
 
     @retry(
         retry=retry_if_exception_type(

@@ -260,11 +260,22 @@ class TestDocumentRerankerRetriesAndFallback:
     async def test_init_reads_settings_dynamically_at_instantiation(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(reranker_mod.settings, "RERANKER_MIN_SCORE", 0.65)
-        monkeypatch.setattr(reranker_mod.settings, "RERANKER_RELATIVE_RATIO", 0.75)
+        from core.runtime_config import runtime_config_store
+
         dynamic = DocumentReranker()
-        assert dynamic.min_score == 0.65
-        assert dynamic.relative_ratio == 0.75
+        try:
+            runtime_config_store.apply_overrides(
+                version=1,
+                overrides={
+                    "rag.reranker": {"min_score": 0.65, "relative_ratio": 0.75}
+                },
+                hydrated=True,
+            )
+            # Even an already-instantiated reranker (e.g. FastMCP Shared) hot-reloads live
+            assert dynamic.min_score == 0.65
+            assert dynamic.relative_ratio == 0.75
+        finally:
+            runtime_config_store.reset_to_defaults()
 
 
 # ---------------------------------------------------------------------------

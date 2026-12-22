@@ -7,6 +7,7 @@ from langgraph.graph import END, START, StateGraph
 from loguru import logger
 
 from modules.model_memory.personal_chat.model import ConversationTopic
+from core.runtime_config import get_runtime_config
 from modules.model_memory.personal_chat.pruner import MemoryPrunerEngine
 from modules.model_memory.personal_chat.repository import PersonalMemoryRepository
 from modules.model_memory.personal_chat.schema import (
@@ -103,8 +104,8 @@ def build_memory_read_graph(
     vector_store: PersonalMemoryVectorStore | None = None,
     pruner: MemoryPrunerEngine | None = None,
     cache_utils: MaintainCacheKeyUtils | None = None,
-    topic_candidate_limit: int = 4,
-    turn_candidate_limit: int = 10,
+    topic_candidate_limit: int | None = None,
+    turn_candidate_limit: int | None = None,
 ):
     """Build and compile the route-aware Memory Read LangGraph ``StateGraph``.
 
@@ -114,6 +115,17 @@ def build_memory_read_graph(
     - ``working`` (``single_step``, ``multi_step``, ``agentic``):
       ``START -> fetch_working_candidates -> prune_candidates -> assemble_context -> END``.
     """
+    m_cfg = get_runtime_config().memory_config
+    topic_candidate_limit = (
+        topic_candidate_limit
+        if topic_candidate_limit is not None
+        else m_cfg.topic_candidate_limit
+    )
+    turn_candidate_limit = (
+        turn_candidate_limit
+        if turn_candidate_limit is not None
+        else m_cfg.turn_candidate_limit
+    )
     eff_vector_store = vector_store or PersonalMemoryVectorStore()
     eff_pruner = pruner or MemoryPrunerEngine()
     eff_cache = cache_utils or MaintainCacheKeyUtils()

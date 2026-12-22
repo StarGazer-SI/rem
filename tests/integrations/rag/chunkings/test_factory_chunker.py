@@ -375,7 +375,7 @@ def stub_vlm_client(monkeypatch):
         "Main takeaway: performance improves consistently across stages."
     )
     FakeAsyncOpenAI.next_side_effect = None
-    monkeypatch.setattr("modules.rag.chunkings.base.create_vlm_client", FakeAsyncOpenAI)
+    monkeypatch.setattr("modules.rag.chunkings.base.create_llm_client", FakeAsyncOpenAI)
     return FakeAsyncOpenAI
 
 

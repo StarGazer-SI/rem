@@ -12,6 +12,7 @@ import clients.openai_client as openai_client_module
 from clients.postgres_client import postgres_session
 from clients.qdrant_client import qdrant_client
 from clients.redis_client import redis_client
+from core.runtime_config import get_runtime_config
 from database.s3_service import S3StorageService
 from modules.mcp_server.context import get_request_scope
 from modules.mcp_server.schema import ToolRequestScope
@@ -166,28 +167,41 @@ def get_sql_guardrail() -> "DuckDBSQLGuardrail":
     """Shared stateless DuckDB read-only SQL guardrail."""
     from modules.mcp_server.resources.duckdb_sql.guardrail import DuckDBSQLGuardrail
 
-    return DuckDBSQLGuardrail(max_rows=100, max_query_length=4000)
+    g = get_runtime_config().mcp_guardrails
+    return DuckDBSQLGuardrail(
+        max_rows=g.duckdb_max_rows,
+        max_query_length=g.duckdb_max_query_length,
+    )
 
 
 def get_vision_guardrail() -> "VisionGuardrail":
     """Shared stateless S3 image inspection guardrail."""
     from modules.mcp_server.resources.image_vision.guardrail import VisionGuardrail
 
-    return VisionGuardrail(max_question_length=1000)
+    g = get_runtime_config().mcp_guardrails
+    return VisionGuardrail(max_question_length=g.vision_max_question_length)
 
 
 def get_retrieval_guardrail() -> "RetrievalGuardrail":
     """Shared stateless retrieval expansion guardrail."""
     from modules.mcp_server.resources.document_retrieval.guardrail import RetrievalGuardrail
 
-    return RetrievalGuardrail(max_query_length=500, max_top_k=6)
+    g = get_runtime_config().mcp_guardrails
+    return RetrievalGuardrail(
+        max_query_length=g.retrieval_max_query_length,
+        max_top_k=g.retrieval_max_top_k,
+    )
 
 
 def get_memory_guardrail() -> "MemoryGuardrail":
     """Shared stateless thread-isolated turn lookup guardrail."""
     from modules.mcp_server.resources.turn_memory.guardrail import MemoryGuardrail
 
-    return MemoryGuardrail(max_turns=3, max_id_length=128)
+    g = get_runtime_config().mcp_guardrails
+    return MemoryGuardrail(
+        max_turns=g.memory_max_turns,
+        max_id_length=g.memory_max_id_length,
+    )
 
 
 def get_s3_service() -> S3StorageService:
@@ -209,6 +223,6 @@ def get_document_reranker() -> "_AsyncValueContext[DocumentReranker]":
     return _AsyncValueContext(DocumentReranker())
 
 
-def get_vlm_client() -> _AsyncValueContext[AsyncOpenAI]:
-    """Shared OpenAI-compatible async client used for VLM image inspection."""
-    return _AsyncValueContext(openai_client_module.get_vlm_client())
+def get_llm_client() -> _AsyncValueContext[AsyncOpenAI]:
+    """Shared OpenAI-compatible async client for unified multimodal LLM/vision inference."""
+    return _AsyncValueContext(openai_client_module.get_llm_client())

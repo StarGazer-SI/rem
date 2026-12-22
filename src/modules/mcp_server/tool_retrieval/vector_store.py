@@ -33,6 +33,7 @@ from tenacity import (
 )
 
 from clients.qdrant_client import qdrant_client
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from modules.mcp_server.tool_retrieval.schema import ToolRetrievalHit
 from modules.rag.embeddings.document_embedder import DocumentEmbedder
@@ -424,7 +425,15 @@ class ToolCatalogVectorStore:
             response = await client.query_points(
                 collection_name=self.collection_name,
                 prefetch=prefetch,
-                query=RrfQuery(rrf=Rrf(k=_RRF_K, weights=_RRF_WEIGHTS)),
+                query=RrfQuery(
+                    rrf=Rrf(
+                        k=get_runtime_config().rag_retrieval.mcp_tool_rrf_k,
+                        weights=[
+                            get_runtime_config().rag_retrieval.mcp_tool_rrf_dense_weight,
+                            get_runtime_config().rag_retrieval.mcp_tool_rrf_sparse_weight,
+                        ],
+                    )
+                ),
                 limit=limit,
                 with_payload=True,
             )

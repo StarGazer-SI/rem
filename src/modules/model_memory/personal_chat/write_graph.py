@@ -5,6 +5,7 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, StateGraph
 from loguru import logger
 
+from core.runtime_config import get_runtime_config
 from modules.model_memory.personal_chat.model import ConversationTopic
 from modules.model_memory.personal_chat.repository import (
     CompactedTurnInsert,
@@ -121,8 +122,8 @@ def build_memory_write_graph(
     drift_engine: TopicDriftEngine | None = None,
     summarizer: MemorySummarizerEngine | None = None,
     cache_utils: MaintainCacheKeyUtils | None = None,
-    max_uncompacted_batch: int = 10,
-    max_brief_tokens: int = 500,
+    max_uncompacted_batch: int | None = None,
+    max_brief_tokens: int | None = None,
 ):
     """Build and compile the background batch-compaction Memory Write LangGraph ``StateGraph``.
 
@@ -131,6 +132,17 @@ def build_memory_write_graph(
     2. Latest turn's dense cosine similarity to the current focus topic drops below
        ``request.drift_flush_threshold`` (0.55).
     """
+    m_cfg = get_runtime_config().memory_config
+    max_uncompacted_batch = (
+        max_uncompacted_batch
+        if max_uncompacted_batch is not None
+        else m_cfg.max_uncompacted_batch
+    )
+    max_brief_tokens = (
+        max_brief_tokens
+        if max_brief_tokens is not None
+        else m_cfg.default_max_brief_tokens
+    )
     eff_vector_store = vector_store or PersonalMemoryVectorStore()
     eff_drift = drift_engine or TopicDriftEngine(
         default_max_brief_tokens=max_brief_tokens

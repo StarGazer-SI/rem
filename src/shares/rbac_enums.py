@@ -90,6 +90,7 @@ class ResourceName(str, Enum):
     MCP_SERVER = "MCP_SERVER"
     MCP_TOOL = "MCP_TOOL"
     MCP_CONNECTION = "MCP_CONNECTION"
+    CONFIG = "CONFIG"
 
 
 # Detailed descriptions for client UI and administrative metadata
@@ -109,6 +110,7 @@ RESOURCE_DESCRIPTIONS: dict[ResourceName, str] = {
     ResourceName.MCP_SERVER: "Admin-registered internal, self-hosted, and provider MCP servers.",
     ResourceName.MCP_TOOL: "Synced MCP tools, risk classifications, HIL defaults, and execution gates.",
     ResourceName.MCP_CONNECTION: "Per-user MCP server credential bindings and tool availability policies.",
+    ResourceName.CONFIG: "Tier 1 dynamic runtime system configuration sections, history, imports, and rollbacks.",
 }
 
 
@@ -129,6 +131,8 @@ class ActionName(str, Enum):
     REVOKE = "REVOKE"          # Revoke assigned privileges or invalidate sessions
     GRANT = "GRANT"            # Grant specific privileges
     EXPORT = "EXPORT"          # Export records or report data
+    IMPORT = "IMPORT"          # Import structured configuration or data payloads
+    ROLLBACK = "ROLLBACK"      # Restore a previous immutable configuration snapshot
     EXECUTE = "EXECUTE"        # Invoke or execute a registered tool or automated action
 
     # Authentication & Security Lifecycle
@@ -154,6 +158,8 @@ ACTION_DESCRIPTIONS: dict[ActionName, str] = {
     ActionName.REVOKE: "Revoke assigned privileges or invalidate sessions",
     ActionName.GRANT: "Grant specific privilege to a role or user",
     ActionName.EXPORT: "Generate and download exported file or data report",
+    ActionName.IMPORT: "Import structured configuration or data payloads",
+    ActionName.ROLLBACK: "Restore a previous immutable configuration snapshot",
     ActionName.EXECUTE: "Invoke or execute a registered tool or automated action",
     ActionName.LOGIN: "Successful user sign-on and session issuance",
     ActionName.FAILED_LOGIN: "Failed sign-on attempt with invalid credentials",
@@ -217,6 +223,12 @@ class SystemPermission(str, Enum):
     MCP_CONNECTION_UPDATE = f"{ModuleName.MCP.value}:{ResourceName.MCP_CONNECTION.value}:{ActionName.UPDATE.value}"
     MCP_CONNECTION_DELETE = f"{ModuleName.MCP.value}:{ResourceName.MCP_CONNECTION.value}:{ActionName.DELETE.value}"
 
+    # System Runtime Configuration Module
+    SYSTEM_CONFIG_READ = f"{ModuleName.SYSTEM.value}:{ResourceName.CONFIG.value}:{ActionName.READ.value}"
+    SYSTEM_CONFIG_UPDATE = f"{ModuleName.SYSTEM.value}:{ResourceName.CONFIG.value}:{ActionName.UPDATE.value}"
+    SYSTEM_CONFIG_ROLLBACK = f"{ModuleName.SYSTEM.value}:{ResourceName.CONFIG.value}:{ActionName.ROLLBACK.value}"
+    SYSTEM_CONFIG_IMPORT = f"{ModuleName.SYSTEM.value}:{ResourceName.CONFIG.value}:{ActionName.IMPORT.value}"
+
 
 class AuditSeverity(str, Enum):
     """Statutory and operational log severity levels."""
@@ -239,6 +251,8 @@ ROLE_DEFAULT_PERMISSIONS: dict[RoleName, set[SystemPermission]] = {
         SystemPermission.MCP_CONNECTION_READ,
         SystemPermission.MCP_CONNECTION_UPDATE,
         SystemPermission.MCP_CONNECTION_DELETE,
+        SystemPermission.SYSTEM_CONFIG_READ,
+        SystemPermission.SYSTEM_CONFIG_UPDATE,
     },
     RoleName.ADMIN: {
         SystemPermission.AUTHENTICATION_USER_READ,
@@ -269,6 +283,8 @@ ROLE_DEFAULT_PERMISSIONS: dict[RoleName, set[SystemPermission]] = {
         SystemPermission.MCP_CONNECTION_READ,
         SystemPermission.MCP_CONNECTION_UPDATE,
         SystemPermission.MCP_CONNECTION_DELETE,
+        SystemPermission.SYSTEM_CONFIG_READ,
+        SystemPermission.SYSTEM_CONFIG_UPDATE,
     },
     RoleName.SUPER_ADMIN: set(SystemPermission),
     RoleName.PUBLIC_USER: set(),

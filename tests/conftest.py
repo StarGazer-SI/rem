@@ -234,7 +234,6 @@ def mock_model_client(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
     mock_client.chat.completions.create = AsyncMock(return_value=mock_response)
 
     monkeypatch.setattr(openai_module, "model_client", mock_client)
-    monkeypatch.setattr(openai_module, "vlm_client", mock_client)
     return mock_client
 
 

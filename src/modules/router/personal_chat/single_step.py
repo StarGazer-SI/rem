@@ -24,6 +24,7 @@ from tenacity import (
 )
 
 from clients.openai_client import get_llm_client
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from modules.mcp_server.context import tool_request_scope
 from modules.mcp_server.dispatcher import MultiServerMCPClient
@@ -55,7 +56,6 @@ from modules.router.guardrails import (
 from modules.router.personal_chat.multimodal import (
     build_multimodal_user_content,
     format_inline_documents_section,
-    select_multimodal_client_and_model,
 )
 from modules.router.personal_chat.schema import (
     Citation,
@@ -299,13 +299,15 @@ class SingleStepRouter:
         tool_retriever: AdaptiveToolRetriever | None = None,
         corrective_retriever: CorrectiveRetriever | None = None,
         model_name: str | None = None,
-        temperature: float = 0.2,
-        max_tokens: int = 1200,
-        timeout: float = 45.0,
-        retrieve_top_k: int = 16,
-        rerank_max_k: int = 8,
-        rerank_token_budget: int = 3000,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+        retrieve_top_k: int | None = None,
+        rerank_max_k: int | None = None,
+        rerank_token_budget: int | None = None,
     ) -> None:
+        cfg = get_runtime_config()
+        ss_cfg = cfg.router_execution.single_step
         self.client = client if client is not None else get_llm_client()
         self._retriever = retriever
         self._reranker = reranker
@@ -314,14 +316,22 @@ class SingleStepRouter:
         self._tool_retriever = tool_retriever
         self._corrective_retriever = corrective_retriever
         self.model_name = (
-            model_name if model_name is not None else settings.MAIN_LLM_MODEL_NAME
+            model_name if model_name is not None else cfg.models_active.main_llm_model
         )
-        self.temperature = temperature
-        self.max_tokens = max_tokens
-        self.timeout = timeout
-        self.retrieve_top_k = retrieve_top_k
-        self.rerank_max_k = rerank_max_k
-        self.rerank_token_budget = rerank_token_budget
+        self.temperature = temperature if temperature is not None else ss_cfg.temperature
+        self.max_tokens = max_tokens if max_tokens is not None else ss_cfg.max_tokens
+        self.timeout = timeout if timeout is not None else ss_cfg.timeout_sec
+        self.retrieve_top_k = (
+            retrieve_top_k if retrieve_top_k is not None else ss_cfg.retrieve_top_k
+        )
+        self.rerank_max_k = (
+            rerank_max_k if rerank_max_k is not None else ss_cfg.rerank_max_k
+        )
+        self.rerank_token_budget = (
+            rerank_token_budget
+            if rerank_token_budget is not None
+            else ss_cfg.rerank_token_budget
+        )
         self.graph = self._build_graph()
 
     def _get_retriever(self) -> DocumentRetriever:
@@ -376,13 +386,8 @@ class SingleStepRouter:
         tools: list[dict[str, Any]] | None,
         has_images: bool = False,
     ) -> Any:
-        active_client, active_model = select_multimodal_client_and_model(
-            self.client,
-            self.model_name,
-            has_images=has_images,
-        )
         kwargs: dict[str, Any] = {
-            "model": active_model,
+            "model": self.model_name,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "timeout": self.timeout,
@@ -392,7 +397,7 @@ class SingleStepRouter:
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
-        return await active_client.chat.completions.create(**kwargs)
+        return await self.client.chat.completions.create(**kwargs)
 
     async def _retrieve_and_hydrate(
         self,

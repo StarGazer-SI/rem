@@ -4,6 +4,7 @@ from uuid import UUID, uuid5, NAMESPACE_OID
 from loguru import logger
 
 from clients.reranker_client import is_reranker_active
+from core.runtime_config import get_runtime_config
 from modules.model_memory.personal_chat.schema import (
     DEFAULT_TOPIC_PRUNE_BUDGET,
     DEFAULT_TURN_PRUNE_BUDGET,
@@ -35,20 +36,33 @@ class MemoryPrunerEngine:
 
     def __init__(
         self,
-        topic_budget: MemoryPruneBudget = DEFAULT_TOPIC_PRUNE_BUDGET,
-        turn_budget: MemoryPruneBudget = DEFAULT_TURN_PRUNE_BUDGET,
+        topic_budget: MemoryPruneBudget | None = None,
+        turn_budget: MemoryPruneBudget | None = None,
         topic_reranker: DocumentReranker | None = None,
         turn_reranker: DocumentReranker | None = None,
     ) -> None:
-        self.topic_budget = topic_budget
-        self.turn_budget = turn_budget
+        m_cfg = get_runtime_config().memory_config
+        resolved_topic_budget = topic_budget or MemoryPruneBudget(
+            max_k=m_cfg.topic_prune.max_k,
+            min_score=m_cfg.topic_prune.min_score,
+            relative_ratio=m_cfg.topic_prune.relative_ratio,
+            token_budget=m_cfg.topic_prune.token_budget,
+        )
+        resolved_turn_budget = turn_budget or MemoryPruneBudget(
+            max_k=m_cfg.turn_prune.max_k,
+            min_score=m_cfg.turn_prune.min_score,
+            relative_ratio=m_cfg.turn_prune.relative_ratio,
+            token_budget=m_cfg.turn_prune.token_budget,
+        )
+        self.topic_budget = resolved_topic_budget
+        self.turn_budget = resolved_turn_budget
         self.topic_reranker = topic_reranker or DocumentReranker(
-            min_score=topic_budget.min_score,
-            relative_ratio=topic_budget.relative_ratio,
+            min_score=resolved_topic_budget.min_score,
+            relative_ratio=resolved_topic_budget.relative_ratio,
         )
         self.turn_reranker = turn_reranker or DocumentReranker(
-            min_score=turn_budget.min_score,
-            relative_ratio=turn_budget.relative_ratio,
+            min_score=resolved_turn_budget.min_score,
+            relative_ratio=resolved_turn_budget.relative_ratio,
         )
 
     async def prune(

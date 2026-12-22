@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from clients.langgraph_checkpointer import get_langgraph_checkpointer
 from clients.openai_client import get_llm_client, parse_structured_completion
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from modules.mcp_server.context import tool_request_scope
 from modules.mcp_server.dispatcher import MultiServerMCPClient
@@ -49,7 +50,6 @@ from modules.router.personal_chat.child_labourer import ChildLabourer
 from modules.router.personal_chat.multimodal import (
     build_multimodal_user_content,
     format_inline_documents_section,
-    select_multimodal_client_and_model,
 )
 from modules.router.personal_chat.schema import (
     ChildLabourerInput,
@@ -174,15 +174,17 @@ class MultiStepRouter:
         checkpointer: BaseCheckpointSaver | None = None,
         labourer: ChildLabourer | None = None,
         model_name: str | None = None,
-        temperature: float = 0.2,
-        max_tokens: int = 1800,
-        timeout: float = 60.0,
-        retrieve_top_k_per_query: int = 10,
-        rerank_max_k: int = 12,
-        rerank_token_budget: int = 5000,
-        max_sub_queries: int = 3,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+        retrieve_top_k_per_query: int | None = None,
+        rerank_max_k: int | None = None,
+        rerank_token_budget: int | None = None,
+        max_sub_queries: int | None = None,
         retry_policy: RetryPolicy | None = ...,  # type: ignore[assignment]
     ) -> None:
+        cfg = get_runtime_config()
+        ms_cfg = cfg.router_execution.multi_step
         self.client = client if client is not None else get_llm_client()
         self._retriever = retriever
         self._reranker = reranker
@@ -191,15 +193,28 @@ class MultiStepRouter:
         self._tool_retriever = tool_retriever
         self._corrective_retriever = corrective_retriever
         self.model_name = (
-            model_name if model_name is not None else settings.MAIN_LLM_MODEL_NAME
+            model_name if model_name is not None else cfg.models_active.main_llm_model
         )
-        self.temperature = temperature
-        self.max_tokens = max_tokens
-        self.timeout = timeout
-        self.retrieve_top_k_per_query = retrieve_top_k_per_query
-        self.rerank_max_k = rerank_max_k
-        self.rerank_token_budget = rerank_token_budget
-        self.max_sub_queries = max(1, min(3, max_sub_queries))
+        self.temperature = temperature if temperature is not None else ms_cfg.temperature
+        self.max_tokens = max_tokens if max_tokens is not None else ms_cfg.max_tokens
+        self.timeout = timeout if timeout is not None else ms_cfg.timeout_sec
+        self.retrieve_top_k_per_query = (
+            retrieve_top_k_per_query
+            if retrieve_top_k_per_query is not None
+            else ms_cfg.retrieve_top_k_per_query
+        )
+        self.rerank_max_k = (
+            rerank_max_k if rerank_max_k is not None else ms_cfg.rerank_max_k
+        )
+        self.rerank_token_budget = (
+            rerank_token_budget
+            if rerank_token_budget is not None
+            else ms_cfg.rerank_token_budget
+        )
+        resolved_max_sub = (
+            max_sub_queries if max_sub_queries is not None else ms_cfg.max_sub_queries
+        )
+        self.max_sub_queries = max(1, min(10, resolved_max_sub))
         if retry_policy is ...:
             self._retry_policy: RetryPolicy | None = RetryPolicy(
                 initial_interval=0.5,
@@ -309,13 +324,8 @@ class MultiStepRouter:
         messages: list[dict[str, Any]],
         has_images: bool = False,
     ) -> Any:
-        active_client, active_model = select_multimodal_client_and_model(
-            self.client,
-            self.model_name,
-            has_images=has_images,
-        )
-        return await active_client.chat.completions.create(
-            model=active_model,
+        return await self.client.chat.completions.create(
+            model=self.model_name,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,

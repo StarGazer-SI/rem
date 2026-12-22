@@ -8,6 +8,7 @@ from uuid import NAMESPACE_OID, UUID, uuid5
 from loguru import logger
 
 from clients.web_search_client import WEB_TOOL_NAMES, is_web_search_available
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from modules.mcp_server.model import MCPApprovalMode, MCPToolRisk, MCPTransport
 from modules.mcp_server.registry.schema import ResolvedToolEntry
@@ -283,28 +284,36 @@ class AdaptiveToolRetriever:
         max_k: int | None = None,
         min_score: float | None = None,
         relative_ratio: float | None = None,
-        recall_top_k: int = 12,
-        token_budget: int = 4000,
+        recall_top_k: int | None = None,
+        token_budget: int | None = None,
     ) -> None:
+        cfg = get_runtime_config()
+        g_cfg = cfg.agent_guardrails
         self.vector_store = vector_store or ToolCatalogVectorStore()
         self.bypass_threshold = (
             bypass_threshold
             if bypass_threshold is not None
-            else settings.MCP_TOOL_BYPASS_THRESHOLD
+            else g_cfg.mcp_tool_bypass_threshold
         )
-        self.max_k = max_k if max_k is not None else settings.MCP_TOOL_RETRIEVAL_MAX_K
+        self.max_k = max_k if max_k is not None else g_cfg.mcp_tool_retrieval_max_k
         self.min_score = (
             min_score
             if min_score is not None
-            else settings.MCP_TOOL_RETRIEVAL_MIN_SCORE
+            else g_cfg.mcp_tool_retrieval_min_score
         )
         self.relative_ratio = (
             relative_ratio
             if relative_ratio is not None
-            else settings.RERANKER_RELATIVE_RATIO
+            else cfg.rag_reranker.relative_ratio
         )
-        self.recall_top_k = max(1, recall_top_k)
-        self.token_budget = max(256, token_budget)
+        resolved_recall = (
+            recall_top_k if recall_top_k is not None else g_cfg.mcp_tool_recall_top_k
+        )
+        resolved_budget = (
+            token_budget if token_budget is not None else g_cfg.mcp_tool_token_budget
+        )
+        self.recall_top_k = max(1, resolved_recall)
+        self.token_budget = max(256, resolved_budget)
         self.reranker = reranker or DocumentReranker(
             min_score=self.min_score,
             relative_ratio=self.relative_ratio,

@@ -21,6 +21,7 @@ from modules.system.rbac import rbac_model  # noqa: F401
 from modules.system.profile import user_profile_model  # noqa: F401
 from modules.system.session import session_model  # noqa: F401
 from modules.system.audit_trail import audit_trail_model  # noqa: F401
+from modules.system.config import model as system_config_model  # noqa: F401
 from modules.personal_chat.chat import model as chat_model  # noqa: F401
 from modules.coworkspace import model as workspace_documents_model  # noqa: F401
 from modules.personal_chat.agent import model as agent_model  # noqa: F401

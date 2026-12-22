@@ -13,6 +13,7 @@ import httpx
 from loguru import logger
 import pymupdf
 
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from exceptions.app_exception import BadRequestException
 from modules.mcp_server.crypto import validate_mcp_endpoint_url
@@ -126,7 +127,7 @@ class WebConnectivityGuard:
         self._last_reason: str | None = None
 
     def is_available(self) -> bool:
-        if not settings.ENABLE_WEB_SEARCH:
+        if not get_runtime_config().features_toggles.web_search_enabled:
             return False
         if self._offline_until is None:
             return True
@@ -139,7 +140,7 @@ class WebConnectivityGuard:
         return True
 
     def mark_offline(self, reason: str = "") -> None:
-        cooldown = int(getattr(settings, "WEB_OFFLINE_COOLDOWN_SEC", 300))
+        cooldown = int(get_runtime_config().features_toggles.web_offline_cooldown_sec)
         was_available = self._offline_until is None
         if cooldown <= 0:
             self._offline_until = math.inf
@@ -304,20 +305,21 @@ def _ddgs_search_sync(
 ) -> list[dict[str, Any]]:
     from ddgs import DDGS
 
+    web_cfg = get_runtime_config().features_toggles
     with DDGS(timeout=int(max(1, round(timeout)))) as ddgs:
         if topic == "news":
             rows = ddgs.news(
                 query,
-                region=settings.WEB_SEARCH_REGION,
-                safesearch=settings.WEB_SEARCH_SAFESEARCH,
+                region=web_cfg.web_search_region,
+                safesearch=web_cfg.web_search_safesearch,
                 timelimit=time_range,
                 max_results=max_results,
             )
         else:
             rows = ddgs.text(
                 query,
-                region=settings.WEB_SEARCH_REGION,
-                safesearch=settings.WEB_SEARCH_SAFESEARCH,
+                region=web_cfg.web_search_region,
+                safesearch=web_cfg.web_search_safesearch,
                 timelimit=time_range,
                 max_results=max_results,
             )

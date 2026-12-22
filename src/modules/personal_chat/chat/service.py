@@ -7,6 +7,7 @@ from fastapi import Depends
 from loguru import logger
 from sqlalchemy.exc import IntegrityError
 
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from database.s3_service import S3StorageService
 from exceptions.app_exception import ConflictException, NotFoundException
@@ -1183,7 +1184,11 @@ class ChatService:
         folder_model = (
             (folder.default_model or "").strip() or None if folder is not None else None
         )
-        effective_model = conv_model or folder_model or settings.MAIN_LLM_MODEL_NAME
+        effective_model = (
+            conv_model
+            or folder_model
+            or get_runtime_config().models_active.main_llm_model
+        )
 
         ordered_doc_ids: list[UUID] = []
         seen_ids: set[UUID] = set()

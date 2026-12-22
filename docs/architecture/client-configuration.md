@@ -12,49 +12,41 @@ All clients read runtime configuration from `src/core/settings.py` (loaded from 
 
 ---
 
-## 1. LLM & VLM (`src/clients/openai_client.py`)
+## 1. Unified Multimodal LLM (`src/clients/openai_client.py`)
+
+Project Rem requires a **vision-capable multimodal model** as `MAIN_LLM_MODEL_NAME`, handling chat, attachments, MCP image inspection, and PDF/tabular image ingestion without a separate VLM provider stack. An optional `ROUTER_LLM_MODEL_NAME` may be configured for fast text routing (falls back to `MAIN_LLM_MODEL_NAME`).
 
 | Env Variable | Default | Purpose |
 | --- | --- | --- |
-| `LLM_PROVIDER_URL` | `https://api.openai.com/v1` | OpenAI-compatible base URL for LLM completions and query routing |
-| `LLM_API_KEY` | `None` | LLM provider API key (leave blank for unauthenticated local/VPC endpoints) |
+| `LLM_PROVIDER_URL` | `https://api.openai.com/v1` | OpenAI-compatible base URL for unified multimodal LLM completions and routing |
+| `LLM_API_KEY` | `None` | Provider API key (leave blank for keyless local Ollama/vLLM/llama.cpp; setting a key or cloud URL hard-disables local model auto-detection) |
 | `LLM_AUTH_REQUIRED` | `None` (`true` \| `false`) | Optional override for key enforcement (`None` auto-detects known cloud hosts) |
-| `MAIN_LLM_MODEL_NAME` | `gpt-4o-mini` | Primary LLM model ID |
-| `VLM_PROVIDER_URL` | `None` | Optional dedicated VLM base URL (falls back to `LLM_PROVIDER_URL`) |
-| `VLM_API_KEY` | `None` | Optional dedicated VLM API key (inherits `LLM_API_KEY` **only** when sharing `LLM_PROVIDER_URL`) |
-| `VLM_AUTH_REQUIRED` | `None` (`true` \| `false`) | Optional VLM auth enforcement override (inherits `LLM_AUTH_REQUIRED` only when sharing URL) |
-| `VLM_MODEL_NAME` | `gpt-4o-mini` | Multimodal VLM model ID |
-| `VLM_IMAGE_DELIVERY` | `auto` (`auto` \| `base64` \| `presigned_url`) | How MCP VLM tool delivers S3 images (`auto` inlines base64 when S3 is private/local and VLM is public) |
+| `MAIN_LLM_MODEL_NAME` | `gpt-4o-mini` | Primary unified multimodal (vision-capable) LLM model ID (bridged to Tier 1 `models.active`) |
+| `ROUTER_LLM_MODEL_NAME` | `None` | Optional fast text model for routing/summarization (falls back to `MAIN_LLM_MODEL_NAME`) |
+| `LLM_IMAGE_DELIVERY` | `auto` (`auto` \| `base64` \| `presigned_url`) | How image attachments and MCP vision tools deliver S3 images (`auto` inlines base64 when S3 is private/local or the provider requires data URIs) |
+| `LLM_VALIDATE_VISION_ON_STARTUP` | `false` | When `true`, runs a lightweight 1×1 PNG multimodal vision probe during FastAPI startup |
+| `SYSTEM_CONFIG_SEED_PATH` | `None` | Optional JSON file applied strictly seed-if-absent on startup for Tier 1 runtime configuration |
+| `SYSTEM_CONFIG_POLL_INTERVAL_SEC` | `30` | Safety-net DB `MAX(version)` polling interval for multi-worker runtime config sync |
 
 **Setup examples:**
 
 ```env
-# OpenAI (shared LLM + VLM)
+# OpenAI (unified multimodal LLM)
 LLM_PROVIDER_URL=https://api.openai.com/v1
 LLM_API_KEY=sk-...
 MAIN_LLM_MODEL_NAME=gpt-4o-mini
-VLM_MODEL_NAME=gpt-4o-mini
 
-# OpenRouter (shared LLM + VLM)
+# OpenRouter (unified multimodal LLM + optional fast router model)
 LLM_PROVIDER_URL=https://openrouter.ai/api/v1
 LLM_API_KEY=sk-or-...
-MAIN_LLM_MODEL_NAME=openai/gpt-4o-mini
-VLM_MODEL_NAME=qwen/qwen2.5-vl-72b-instruct
+MAIN_LLM_MODEL_NAME=google/gemini-2.5-flash
+ROUTER_LLM_MODEL_NAME=openai/gpt-4o-mini
 
-# Local Ollama (no API key required)
+# Local Ollama (keyless — enables automatic local vision model discovery via /v1/models + /api/show)
 LLM_PROVIDER_URL=http://localhost:11434/v1
 LLM_API_KEY=
-MAIN_LLM_MODEL_NAME=qwen2.5:14b
-VLM_MODEL_NAME=qwen2.5vl:7b
-VLM_IMAGE_DELIVERY=base64
-
-# Mixed: Cloud OpenRouter LLM + Local Ollama VLM (no cloud key leaked to Ollama)
-LLM_PROVIDER_URL=https://openrouter.ai/api/v1
-LLM_API_KEY=sk-or-...
-MAIN_LLM_MODEL_NAME=openai/gpt-4o-mini
-VLM_PROVIDER_URL=http://host.docker.internal:11434/v1
-VLM_API_KEY=
-VLM_MODEL_NAME=qwen2.5vl:7b
+MAIN_LLM_MODEL_NAME=qwen2.5vl:7b
+LLM_IMAGE_DELIVERY=base64
 ```
 
 ---
@@ -444,9 +436,8 @@ S3_REGION=local
 
 LLM_PROVIDER_URL=http://host.docker.internal:11434/v1
 LLM_API_KEY=
-MAIN_LLM_MODEL_NAME=qwen2.5:14b
-VLM_MODEL_NAME=qwen2.5vl:7b
-VLM_IMAGE_DELIVERY=base64
+MAIN_LLM_MODEL_NAME=qwen2.5vl:7b
+LLM_IMAGE_DELIVERY=base64
 
 EMBEDDING_MODEL_PROVIDER_URL=http://host.docker.internal:11434/v1
 EMBEDDING_MODEL_API_KEY=

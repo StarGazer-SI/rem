@@ -1,9 +1,5 @@
 from typing import Any
 
-from openai import AsyncOpenAI
-
-from clients.openai_client import get_vlm_client
-from core.settings import settings
 from modules.router.personal_chat.schema import (
     InlineDocumentAttachment,
     InlineImageAttachment,
@@ -53,15 +49,3 @@ def build_multimodal_user_content(
             }
         )
     return blocks
-
-
-def select_multimodal_client_and_model(
-    default_client: AsyncOpenAI,
-    default_model: str,
-    *,
-    has_images: bool,
-) -> tuple[AsyncOpenAI, str]:
-    """Use the active model when vision-capable, or fall back transparently to VLM_MODEL_NAME."""
-    if has_images and not settings.MAIN_LLM_SUPPORTS_VISION:
-        return get_vlm_client(), settings.VLM_MODEL_NAME
-    return default_client, default_model

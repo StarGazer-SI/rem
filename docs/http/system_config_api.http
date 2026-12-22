@@ -1,0 +1,147 @@
+### System Runtime Configuration & Capabilities API Specs
+### Base URL & Auth Token variables (configure in REST Client environment)
+@baseUrl = http://127.0.0.1:8000
+@accessToken = {{accessToken}}
+@etag = W/"cfg-0-000000000000"
+
+### ---------------------------------------------------------------------------
+### 1. Readiness Probe (includes runtime_config hydration check for Orchestrator)
+### ---------------------------------------------------------------------------
+GET {{baseUrl}}/ready
+Accept: application/json
+
+### ---------------------------------------------------------------------------
+### 2. End-User Capabilities (RAM-served, strictly allowlisted, ETag / 304)
+### ---------------------------------------------------------------------------
+GET {{baseUrl}}/api/private/system/capabilities
+Authorization: Bearer {{accessToken}}
+Accept: application/json
+
+### End-User Capabilities (Conditional 304 Not Modified)
+GET {{baseUrl}}/api/private/system/capabilities
+Authorization: Bearer {{accessToken}}
+If-None-Match: {{etag}}
+Accept: application/json
+
+### ---------------------------------------------------------------------------
+### 3. Admin Overview (Tier 1 effective values + provenance + Tier 0 read-only)
+### ---------------------------------------------------------------------------
+GET {{baseUrl}}/api/private/admin/system/config
+Authorization: Bearer {{accessToken}}
+Accept: application/json
+
+### Get Single Typed Section
+GET {{baseUrl}}/api/private/admin/system/config/rag.retrieval
+Authorization: Bearer {{accessToken}}
+Accept: application/json
+
+### ---------------------------------------------------------------------------
+### 4. Update STANDARD Section (ADMIN or SUPER_ADMIN — no sudo required)
+### ---------------------------------------------------------------------------
+PATCH {{baseUrl}}/api/private/admin/system/config/rag.retrieval
+Authorization: Bearer {{accessToken}}
+Content-Type: application/json
+
+{
+  "patch": {
+    "doc_rrf_dense_weight": 1.4,
+    "doc_rrf_sparse_weight": 0.6
+  },
+  "reason": "Increase dense semantic weighting after eval batch #14"
+}
+
+### Update Per-Model Pricing (strict Decimal serialized as strings)
+PATCH {{baseUrl}}/api/private/admin/system/config/pricing.models
+Authorization: Bearer {{accessToken}}
+Content-Type: application/json
+
+{
+  "patch": {
+    "overrides": {
+      "gpt-4o-mini": {
+        "prompt_per_1m": "0.150000",
+        "completion_per_1m": "0.600000"
+      }
+    }
+  },
+  "reason": "Register explicit Decimal pricing for gpt-4o-mini"
+}
+
+### ---------------------------------------------------------------------------
+### 5. Update HIGH_IMPACT Section (SUPER_ADMIN + sudo credentials + 1x1 vision probe)
+### ---------------------------------------------------------------------------
+PATCH {{baseUrl}}/api/private/admin/system/config/models.active
+Authorization: Bearer {{accessToken}}
+Content-Type: application/json
+
+{
+  "patch": {
+    "main_llm_model": "gpt-4o-mini",
+    "auto_detect_local_models": true
+  },
+  "reason": "Update primary multimodal model",
+  "adminUsername": "superadmin1",
+  "adminPassword": "Admin@123456"
+}
+
+### ---------------------------------------------------------------------------
+### 6. Reset Section Back to Tier 0 / Tier -1 Baseline
+### ---------------------------------------------------------------------------
+DELETE {{baseUrl}}/api/private/admin/system/config/rag.retrieval
+Authorization: Bearer {{accessToken}}
+Content-Type: application/json
+
+{
+  "reason": "Revert RRF weights back to tested Tier -1 baseline"
+}
+
+### ---------------------------------------------------------------------------
+### 7. Immutable Version History & 1-Click Rollback (SUPER_ADMIN + sudo)
+### ---------------------------------------------------------------------------
+GET {{baseUrl}}/api/private/admin/system/config/history?limit=20&offset=0
+Authorization: Bearer {{accessToken}}
+Accept: application/json
+
+### Rollback to specific version
+POST {{baseUrl}}/api/private/admin/system/config/rollback/1
+Authorization: Bearer {{accessToken}}
+Content-Type: application/json
+
+{
+  "reason": "Rollback retrieval weights to version 1",
+  "adminUsername": "superadmin1",
+  "adminPassword": "Admin@123456"
+}
+
+### ---------------------------------------------------------------------------
+### 8. GitOps Export & Import (merge / replace + dryRun preview)
+### ---------------------------------------------------------------------------
+GET {{baseUrl}}/api/private/admin/system/config/export
+Authorization: Bearer {{accessToken}}
+Accept: application/json
+
+### Dry-Run Import Preview (SUPER_ADMIN + sudo)
+POST {{baseUrl}}/api/private/admin/system/config/import
+Authorization: Bearer {{accessToken}}
+Content-Type: application/json
+
+{
+  "mode": "merge",
+  "dryRun": true,
+  "sections": {
+    "rag.retrieval": {
+      "doc_rrf_dense_weight": 1.25,
+      "doc_rrf_sparse_weight": 0.75
+    }
+  },
+  "reason": "Preview CI/CD config sync",
+  "adminUsername": "superadmin1",
+  "adminPassword": "Admin@123456"
+}
+
+### ---------------------------------------------------------------------------
+### 9. Force Refresh Local Model Auto-Detection Cache
+### ---------------------------------------------------------------------------
+POST {{baseUrl}}/api/private/admin/system/config/models/refresh
+Authorization: Bearer {{accessToken}}
+Accept: application/json

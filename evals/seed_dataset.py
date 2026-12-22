@@ -60,7 +60,7 @@ from sqlalchemy import text
 
 from clients.duckdb_client import close_duckdb_connection, init_duckdb_client
 from clients.embedder_client import close_embedder_connection, init_embedder_client
-from clients.openai_client import create_vlm_client, resolve_openai_api_key
+from clients.openai_client import create_llm_client, resolve_openai_api_key
 from clients.postgres_client import (
     close_postgres_connection,
     init_postgres_client,
@@ -427,7 +427,7 @@ class ResilientVLMDispatcher:
         primary_max_retries: int = 3,
         fallback_max_retries: int = 4,
         base_backoff_sec: float = 2.0,
-        primary_client_factory=create_vlm_client,
+        primary_client_factory=create_llm_client,
         fallback_client_factory=None,
     ):
         self.fallback_config = fallback_config
@@ -438,7 +438,7 @@ class ResilientVLMDispatcher:
         self._primary_client_factory = primary_client_factory
         self._fallback_client_factory = fallback_client_factory or self._default_fallback_client
         self.telemetry = VLMFailoverTelemetry(
-            primary_model=settings.VLM_MODEL_NAME,
+            primary_model=settings.MAIN_LLM_MODEL_NAME,
             fallback_model=fallback_config.model_name if fallback_config else None,
         )
 
@@ -461,7 +461,7 @@ class ResilientVLMDispatcher:
         if not image_tasks:
             return []
 
-        primary_model = vlm_name if vlm_name is not None else settings.VLM_MODEL_NAME
+        primary_model = vlm_name if vlm_name is not None else settings.MAIN_LLM_MODEL_NAME
         effective_concurrency = min(max_concurrency, self.max_concurrency)
         sem = asyncio.Semaphore(effective_concurrency)
 
@@ -949,7 +949,7 @@ async def run_seeder(args: argparse.Namespace) -> int:
     print(f"User ID         : {user_id}")
     print(f"Collection Name : {collection_name}")
     print(f"Discovered Files: {len(all_files)} supported ({len(skipped_discovery)} skipped), selected={len(selected_files)}")
-    print(f"Primary VLM     : {settings.VLM_MODEL_NAME} ({settings.resolved_vlm_provider_url})")
+    print(f"Primary LLM/VLM : {settings.MAIN_LLM_MODEL_NAME} ({settings.LLM_PROVIDER_URL})")
     print(
         f"Eval Fallback   : {fallback_cfg.model_name} ({fallback_cfg.base_url})"
         if fallback_cfg

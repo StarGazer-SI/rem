@@ -98,7 +98,6 @@ def test_user_collection_name_rejects_blank_prefix(monkeypatch: pytest.MonkeyPat
 def test_secret_fields_default_to_none_not_placeholder(monkeypatch: pytest.MonkeyPatch):
     for var in (
         "LLM_API_KEY",
-        "VLM_API_KEY",
         "EMBEDDING_MODEL_API_KEY",
         "RERANKER_MODEL_API_KEY",
         "QDRANT_API_KEY",
@@ -110,7 +109,9 @@ def test_secret_fields_default_to_none_not_placeholder(monkeypatch: pytest.Monke
 
     s = Settings(_env_file=None)
     assert s.LLM_API_KEY is None
-    assert s.VLM_API_KEY is None
+    assert not hasattr(s, "VLM_API_KEY")
+    assert not hasattr(s, "VLM_MODEL_NAME")
+    assert not hasattr(s, "MAIN_LLM_SUPPORTS_VISION")
     assert s.EMBEDDING_MODEL_API_KEY is None
     assert s.RERANKER_MODEL_API_KEY is None
     assert s.QDRANT_API_KEY is None
@@ -123,24 +124,20 @@ def test_empty_and_whitespace_secrets_and_optional_urls_normalize_to_none(
     monkeypatch: pytest.MonkeyPatch,
 ):
     monkeypatch.setenv("LLM_API_KEY", "")
-    monkeypatch.setenv("VLM_API_KEY", "   ")
     monkeypatch.setenv("EMBEDDING_MODEL_API_KEY", "")
     monkeypatch.setenv("QDRANT_API_KEY", "")
     monkeypatch.setenv("S3_ACCESS_KEY", "  ")
     monkeypatch.setenv("S3_SECRET_KEY", "")
     monkeypatch.setenv("S3_ENDPOINT_URL", "")
-    monkeypatch.setenv("VLM_PROVIDER_URL", "   ")
     monkeypatch.setenv("REDIS_KEY", "")
 
     s = Settings(_env_file=None)
     assert s.LLM_API_KEY is None
-    assert s.VLM_API_KEY is None
     assert s.EMBEDDING_MODEL_API_KEY is None
     assert s.QDRANT_API_KEY is None
     assert s.S3_ACCESS_KEY is None
     assert s.S3_SECRET_KEY is None
     assert s.S3_ENDPOINT_URL is None
-    assert s.VLM_PROVIDER_URL is None
     assert s.REDIS_KEY is None
 
     # Programmatic blank SecretStr also normalizes to None
@@ -152,43 +149,7 @@ def test_empty_and_whitespace_secrets_and_optional_urls_normalize_to_none(
     assert Settings.get_secret(None) is None
 
 
-def test_resolved_vlm_provider_inherits_or_isolates_credentials(
-    monkeypatch: pytest.MonkeyPatch,
-):
-    for var in ("LLM_PROVIDER_URL", "LLM_API_KEY", "VLM_PROVIDER_URL", "VLM_API_KEY"):
-        monkeypatch.delenv(var, raising=False)
-
-    # Shared provider: VLM inherits LLM URL and API key
-    shared = Settings(
-        _env_file=None,
-        LLM_PROVIDER_URL="https://openrouter.ai/api/v1",
-        LLM_API_KEY=SecretStr("sk-shared"),
-    )
-    assert shared.resolved_vlm_provider_url == "https://openrouter.ai/api/v1"
-    assert shared.resolved_vlm_api_key == "sk-shared"
-
-    # Mixed provider: separate VLM URL must NOT inherit/leak cloud LLM_API_KEY
-    mixed = Settings(
-        _env_file=None,
-        LLM_PROVIDER_URL="https://openrouter.ai/api/v1",
-        LLM_API_KEY=SecretStr("sk-cloud-only"),
-        VLM_PROVIDER_URL="http://localhost:11434/v1",
-        VLM_API_KEY=None,
-    )
-    assert mixed.resolved_vlm_provider_url == "http://localhost:11434/v1"
-    assert mixed.resolved_vlm_api_key is None
-
-    # Dedicated VLM key overrides LLM key even on the same provider
-    dedicated = Settings(
-        _env_file=None,
-        LLM_PROVIDER_URL="https://openrouter.ai/api/v1",
-        LLM_API_KEY=SecretStr("sk-llm"),
-        VLM_API_KEY=SecretStr("sk-vlm"),
-    )
-    assert dedicated.resolved_vlm_api_key == "sk-vlm"
-
-
-def test_s3_and_vlm_delivery_settings_defaults_and_parsing(
+def test_s3_and_llm_image_delivery_settings_defaults_and_parsing(
     monkeypatch: pytest.MonkeyPatch,
 ):
     for var in (
@@ -197,13 +158,14 @@ def test_s3_and_vlm_delivery_settings_defaults_and_parsing(
         "S3_ADDRESSING_STYLE",
         "S3_VERIFY_SSL",
         "S3_AUTO_CREATE_BUCKET",
-        "VLM_IMAGE_DELIVERY",
+        "LLM_IMAGE_DELIVERY",
     ):
         monkeypatch.delenv(var, raising=False)
 
     defaults = Settings(_env_file=None)
     assert not hasattr(defaults, "RUNNING_LOCALLY")
-    assert defaults.VLM_IMAGE_DELIVERY == "auto"
+    assert not hasattr(defaults, "VLM_IMAGE_DELIVERY")
+    assert defaults.LLM_IMAGE_DELIVERY == "auto"
     assert defaults.S3_ADDRESSING_STYLE == "auto"
     assert defaults.S3_PUBLIC_ENDPOINT_URL is None
     assert defaults.S3_VERIFY_SSL is True
@@ -218,13 +180,13 @@ def test_s3_and_vlm_delivery_settings_defaults_and_parsing(
         S3_PUBLIC_ENDPOINT_URL="https://storage.example.com",
         S3_ADDRESSING_STYLE="virtual",
         S3_AUTO_CREATE_BUCKET=True,
-        VLM_IMAGE_DELIVERY="presigned_url",
+        LLM_IMAGE_DELIVERY="presigned_url",
     )
     assert split.resolved_s3_endpoint_url == "http://minio:9000"
     assert split.resolved_s3_public_endpoint_url == "https://storage.example.com"
     assert split.S3_ADDRESSING_STYLE == "virtual"
     assert split.S3_AUTO_CREATE_BUCKET is True
-    assert split.VLM_IMAGE_DELIVERY == "presigned_url"
+    assert split.LLM_IMAGE_DELIVERY == "presigned_url"
 
     # Native AWS S3 (blank endpoints normalize to None)
     aws = Settings(_env_file=None, S3_ENDPOINT_URL="", S3_PUBLIC_ENDPOINT_URL="   ")
@@ -254,7 +216,6 @@ def test_section_c_model_reranker_tokenizer_and_docling_settings(
     for var in (
         "LLM_PROVIDER_URL",
         "MAIN_LLM_MODEL_NAME",
-        "VLM_MODEL_NAME",
         "EMBEDDING_MODEL_PROVIDER_URL",
         "EMBEDDING_MODEL_NAME",
         "EMBEDDING_DIMENSIONS",
@@ -279,7 +240,6 @@ def test_section_c_model_reranker_tokenizer_and_docling_settings(
 
     s = Settings(_env_file=None)
     assert ":free" not in s.MAIN_LLM_MODEL_NAME
-    assert ":free" not in s.VLM_MODEL_NAME
     assert ":free" not in s.RERANKER_MODEL_MODEL_NAME
     assert s.EMBEDDING_DIMENSIONS is None
     assert s.EMBEDDING_SEND_DIMENSIONS is False

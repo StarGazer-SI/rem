@@ -135,3 +135,20 @@ class TooManyRequestsException(AppException):
             error_code=error_code,
             details=details,
         )
+
+
+class UnprocessableEntityException(AppException):
+    """Raised when a syntactically valid payload fails domain/invariant validation (HTTP 422)."""
+
+    def __init__(
+        self,
+        message: str = "Unprocessable entity",
+        error_code: str = "UNPROCESSABLE_ENTITY",
+        details: Optional[Any] = None,
+    ):
+        super().__init__(
+            status_code=422,
+            message=message,
+            error_code=error_code,
+            details=details,
+        )

@@ -2,6 +2,7 @@ import hashlib
 import json
 import re
 
+from core.runtime_config import get_runtime_config
 from modules.model_memory.personal_chat.schema import (
     DriftHint,
     DriftHintDecision,
@@ -20,12 +21,34 @@ class TopicDriftEngine:
 
     def __init__(
         self,
-        active_sticky_threshold: float = 0.78,
-        return_topic_threshold: float = 0.72,
-        return_margin: float = 0.10,
-        dedup_threshold: float = 0.85,
-        default_max_brief_tokens: int = 500,
+        active_sticky_threshold: float | None = None,
+        return_topic_threshold: float | None = None,
+        return_margin: float | None = None,
+        dedup_threshold: float | None = None,
+        default_max_brief_tokens: int | None = None,
     ) -> None:
+        m_cfg = get_runtime_config().memory_config
+        active_sticky_threshold = (
+            active_sticky_threshold
+            if active_sticky_threshold is not None
+            else m_cfg.active_sticky_threshold
+        )
+        return_topic_threshold = (
+            return_topic_threshold
+            if return_topic_threshold is not None
+            else m_cfg.return_topic_threshold
+        )
+        return_margin = (
+            return_margin if return_margin is not None else m_cfg.return_margin
+        )
+        dedup_threshold = (
+            dedup_threshold if dedup_threshold is not None else m_cfg.dedup_threshold
+        )
+        default_max_brief_tokens = (
+            default_max_brief_tokens
+            if default_max_brief_tokens is not None
+            else m_cfg.default_max_brief_tokens
+        )
         for name, val in (
             ("active_sticky_threshold", active_sticky_threshold),
             ("return_topic_threshold", return_topic_threshold),

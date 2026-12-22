@@ -11,6 +11,7 @@ from tenacity import (
 )
 
 from clients.embedder_client import get_embedder_client
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from modules.rag.chunkings.schema import DocumentChunk
 from modules.rag.embeddings.schema import EmbeddedChunk
@@ -24,9 +25,10 @@ class DocumentEmbedder:
         model_name: str | None = None,
         dimensions: int | None = None,
         send_dimensions: bool | None = None,
-        max_concurrency: int = 5,
-        batch_size: int = 32,
+        max_concurrency: int | None = None,
+        batch_size: int | None = None,
     ):
+        c_cfg = get_runtime_config().rag_chunking
         self.model_name = (
             model_name if model_name is not None else settings.EMBEDDING_MODEL_NAME
         )
@@ -38,8 +40,14 @@ class DocumentEmbedder:
             if send_dimensions is not None
             else (True if dimensions is not None else settings.EMBEDDING_SEND_DIMENSIONS)
         )
-        self.max_concurrency = max_concurrency
-        self.batch_size = batch_size
+        self.max_concurrency = (
+            max_concurrency
+            if max_concurrency is not None
+            else c_cfg.embedder_max_concurrency
+        )
+        self.batch_size = (
+            batch_size if batch_size is not None else c_cfg.embedder_batch_size
+        )
         self.detected_dimensions: int | None = None
 
     @retry(

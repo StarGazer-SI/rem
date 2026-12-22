@@ -11,7 +11,7 @@ from PIL import Image
 
 from core.settings import settings
 from database.s3_service import S3StorageService
-from modules.mcp_server.resources.image_vision.repository import should_inline_vlm_image
+from modules.mcp_server.resources.image_vision.repository import should_inline_image
 from modules.rag.ingestion_pipeline.model import IngestionStatus
 from modules.rag.ingestion_pipeline.schema import is_image_mime_type
 from modules.router.personal_chat.schema import (
@@ -407,7 +407,7 @@ class AttachmentContextLoader:
 
     Design guarantees:
     1. Standalone chat images (`image/*`) are resolved straight into OpenAI multimodal
-       `image_url` blocks (auto base64 vs presigned URL via `should_inline_vlm_image()`).
+       `image_url` blocks (auto base64 vs presigned URL via `should_inline_image()`).
     2. Documents still ingesting (`pending`..`indexing`) — whether explicitly attached on
        Turn 1 OR pinned to the conversation on Turn 2+ — stay injected via fast extraction
        + Redis ephemeral preview cache (`chat:attach_preview:{doc_id}`, TTL 900s) until
@@ -464,13 +464,8 @@ class AttachmentContextLoader:
         if s3 is None:
             return None
 
-        target_provider_url = (
-            settings.LLM_PROVIDER_URL
-            if settings.MAIN_LLM_SUPPORTS_VISION
-            else settings.resolved_vlm_provider_url
-        )
         try:
-            if should_inline_vlm_image(provider_url=target_provider_url):
+            if should_inline_image(provider_url=settings.LLM_PROVIDER_URL):
                 raw_bytes, content_type = await s3.download_bytes(candidate.storage_key)
                 if not raw_bytes:
                     return None

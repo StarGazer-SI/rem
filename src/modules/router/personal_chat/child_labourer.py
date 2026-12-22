@@ -22,6 +22,7 @@ from openai import (
 from pydantic import BaseModel, ConfigDict, Field
 
 from clients.openai_client import get_llm_client, parse_structured_completion
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from modules.mcp_server.schema import ToolRequestScope
 from modules.mcp_server.tool_retrieval.retriever import (
@@ -269,19 +270,21 @@ class ChildLabourer:
         tool_retriever: AdaptiveToolRetriever | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
         model_name: str | None = None,
-        temperature: float = 0.2,
-        max_tokens: int = 1600,
-        timeout: float = 45.0,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
         retry_policy: RetryPolicy | None = ...,  # type: ignore[assignment]
     ) -> None:
+        cfg = get_runtime_config()
+        cl_cfg = cfg.router_execution.child_labourer
         self.client = client if client is not None else get_llm_client()
         self._tool_retriever = tool_retriever
         self.model_name = (
-            model_name if model_name is not None else settings.MAIN_LLM_MODEL_NAME
+            model_name if model_name is not None else cfg.models_active.main_llm_model
         )
-        self.temperature = temperature
-        self.max_tokens = max_tokens
-        self.timeout = timeout
+        self.temperature = temperature if temperature is not None else cl_cfg.temperature
+        self.max_tokens = max_tokens if max_tokens is not None else cl_cfg.max_tokens
+        self.timeout = timeout if timeout is not None else cl_cfg.timeout_sec
         if retry_policy is ...:
             self._retry_policy: RetryPolicy | None = RetryPolicy(
                 initial_interval=0.5,

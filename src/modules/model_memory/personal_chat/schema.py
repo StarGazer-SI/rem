@@ -5,6 +5,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from core.runtime_config import get_runtime_config
 from shares.route_enums import PipelineRoute
 
 
@@ -403,7 +404,7 @@ class MemoryReadRequest(BaseModel):
         description="Selected pipeline route controlling memory depth and latency budget.",
     )
     recent_turns_limit: int = Field(
-        default=3,
+        default_factory=lambda: get_runtime_config().memory_config.recent_turns_limit,
         ge=1,
         le=5,
         description="Number of most recent active-branch turns to include in the sliding window.",
@@ -461,17 +462,17 @@ class MemoryWriteRequest(BaseModel):
         description="Optional compact trace of MCP tool calls made during this turn.",
     )
     cold_archive_turn_gap: int = Field(
-        default=50,
+        default_factory=lambda: get_runtime_config().memory_config.cold_archive_turn_gap,
         ge=5,
         description="Mark untouched topics cold (`is_active=False`) after this many turns.",
     )
     compaction_token_threshold: int = Field(
-        default=600,
+        default_factory=lambda: get_runtime_config().memory_config.compaction_token_threshold,
         ge=200,
         description="Trigger batched background summarization once uncompacted turns reach this token threshold.",
     )
     drift_flush_threshold: float = Field(
-        default=0.55,
+        default_factory=lambda: get_runtime_config().memory_config.drift_flush_threshold,
         ge=0.0,
         le=1.0,
         description="Flush uncompacted turns early when similarity to the current focus topic drops below this threshold.",

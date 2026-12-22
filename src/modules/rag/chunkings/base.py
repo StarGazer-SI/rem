@@ -23,7 +23,8 @@ from openai import (
 from PIL import Image
 
 from modules.rag.chunkings.schema import ChunkResult, DocumentChunk
-from clients.openai_client import create_vlm_client
+from clients.openai_client import create_llm_client
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 
 MODEL_CLIENT_ERROR = (
@@ -180,11 +181,15 @@ class BaseChunker(ABC):
         image_from_pdf: bool = False,
         max_concurrency: int = 5,
     ) -> list[tuple[DocumentChunk, Image.Image]]:
-        """Pass extracted images + surrounding context to VLM to generate search descriptions."""
-        resolved_vlm_name = vlm_name if vlm_name is not None else settings.VLM_MODEL_NAME
+        """Pass extracted images + surrounding context to the unified multimodal LLM to generate search descriptions."""
+        resolved_vlm_name = (
+            vlm_name
+            if vlm_name is not None
+            else get_runtime_config().models_active.main_llm_model
+        )
         sem = asyncio.Semaphore(max_concurrency)
         owns_client = vlm_client is None
-        client = create_vlm_client() if owns_client else vlm_client
+        client = create_llm_client() if owns_client else vlm_client
 
         async def _enrich(task: ImageTask) -> tuple[DocumentChunk, Image.Image] | None:
             chunk = task.chunk

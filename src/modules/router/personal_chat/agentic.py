@@ -43,7 +43,6 @@ from modules.router.personal_chat.multi_step import _extract_interrupt_payload
 from modules.router.personal_chat.multimodal import (
     build_multimodal_user_content,
     format_inline_documents_section,
-    select_multimodal_client_and_model,
 )
 from modules.router.personal_chat.schema import (
     AgenticPlan,
@@ -395,13 +394,8 @@ class AgenticRouter:
         messages: list[dict[str, Any]],
         has_images: bool = False,
     ) -> Any:
-        active_client, active_model = select_multimodal_client_and_model(
-            self.client,
-            self.model_name,
-            has_images=has_images,
-        )
-        return await active_client.chat.completions.create(
-            model=active_model,
+        return await self.client.chat.completions.create(
+            model=self.model_name,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,

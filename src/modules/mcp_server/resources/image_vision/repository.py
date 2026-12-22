@@ -1,12 +1,11 @@
 import base64
-import ipaddress
 import mimetypes
-from urllib.parse import urlparse
 
 from openai import (
     APIConnectionError,
     APITimeoutError,
     AsyncOpenAI,
+    BadRequestError,
     InternalServerError,
     RateLimitError,
 )
@@ -17,81 +16,26 @@ from tenacity import (
     wait_random_exponential,
 )
 
+from clients.openai_client import VisionCapabilityError, is_vision_unsupported_error
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from database.s3_service import S3StorageService
+from utils.network import is_private_or_local_url, requires_base64_image_delivery
 
-_MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB safety cap for inline VLM base64
-_PRIVATE_DNS_SUFFIXES: tuple[str, ...] = (
-    ".localhost",
-    ".local",
-    ".localdomain",
-    ".internal",
-    ".lan",
-    ".home",
-    ".arpa",
-    ".corp",
-    ".intranet",
-    ".svc",
-    ".cluster.local",
-)
-_VLM_SYSTEM_INSTRUCTION = (
+_MAX_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB safety cap for inline base64 images
+_VISION_SYSTEM_INSTRUCTION = (
     "Inspect the provided image and answer the question strictly from what is "
     "visibly present. Be concise and factual. Never guess or fabricate unreadable "
     "text, numbers, or labels."
 )
 
 
-def is_private_or_local_url(endpoint_url: str | None) -> bool:
-    """Return True when ``endpoint_url`` targets loopback, private/RFC1918 IPs,
-    single-label container hostnames, or internal DNS suffixes.
-
-    ``None`` or blank returns False (e.g., native public AWS S3).
-    """
-    cleaned = (endpoint_url or "").strip()
-    if not cleaned:
-        return False
-
-    parsed = urlparse(cleaned if "://" in cleaned else f"http://{cleaned}")
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    if not host:
-        return True
-
-    try:
-        ip = ipaddress.ip_address(host)
-    except ValueError:
-        pass
-    else:
-        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-            return not ip.ipv4_mapped.is_global
-        return not ip.is_global
-
-    if "." not in host:
-        return True
-
-    return any(host.endswith(suffix) for suffix in _PRIVATE_DNS_SUFFIXES)
-
-
-_BASE64_REQUIRED_PROVIDER_HOSTS: tuple[str, ...] = (
-    "generativelanguage.googleapis.com",
-    "aiplatform.googleapis.com",
-    "api.anthropic.com",
-)
-
-
-def requires_base64_image_delivery(provider_url: str | None) -> bool:
-    """Return True for LLM/VLM endpoints whose OpenAI-compatible API requires inline data URIs."""
-    cleaned = (provider_url or "").strip()
-    if not cleaned:
-        return False
-    parsed = urlparse(cleaned if "://" in cleaned else f"https://{cleaned}")
-    host = (parsed.hostname or "").strip().lower().rstrip(".")
-    return any(
-        host == h or host.endswith(f".{h}") for h in _BASE64_REQUIRED_PROVIDER_HOSTS
-    )
-
-
-def should_inline_vlm_image(provider_url: str | None = None) -> bool:
-    """Resolve whether VLM images should be sent as inline base64 or presigned URLs.
+def should_inline_image(
+    provider_url: str | None = None,
+    *,
+    delivery_mode: str | None = None,
+) -> bool:
+    """Resolve whether images should be sent as inline base64 or presigned URLs.
 
     - ``"base64"``: always inline.
     - ``"presigned_url"``: always send presigned URLs.
@@ -102,14 +46,18 @@ def should_inline_vlm_image(provider_url: str | None = None) -> bool:
       3. The external S3 endpoint is private/local (unreachable from cloud providers).
       Only public S3 + public URL-capable cloud providers (e.g., OpenAI/OpenRouter) use presigned URLs.
     """
-    mode = settings.VLM_IMAGE_DELIVERY
+    mode = (
+        delivery_mode
+        if delivery_mode is not None
+        else get_runtime_config().models_active.llm_image_delivery
+    )
     if mode == "base64":
         return True
     if mode == "presigned_url":
         return False
 
     external_s3_url = settings.resolved_s3_public_endpoint_url
-    target_provider_url = provider_url or settings.resolved_vlm_provider_url
+    target_provider_url = provider_url or settings.LLM_PROVIDER_URL
     return (
         requires_base64_image_delivery(target_provider_url)
         or is_private_or_local_url(target_provider_url)
@@ -118,28 +66,37 @@ def should_inline_vlm_image(provider_url: str | None = None) -> bool:
 
 
 class ImageVisionRepository:
-    """S3 image resolution and VLM inference access layer for image inspection tools."""
+    """S3 image resolution and unified multimodal LLM inference access layer."""
 
     def __init__(
         self,
         s3_service: S3StorageService | None = None,
-        vlm_client: AsyncOpenAI | None = None,
+        llm_client: AsyncOpenAI | None = None,
     ):
         self._s3_service = s3_service
-        self._vlm_client = vlm_client
+        self._llm_client = llm_client
 
-    async def resolve_image_for_vlm(self, object_key: str) -> str:
-        """Return an image URL or inline base64 data URI reachable by the VLM provider."""
+    async def resolve_image_for_vlm(
+        self,
+        object_key: str,
+        *,
+        delivery_mode: str | None = None,
+    ) -> str:
+        """Return an image URL or inline base64 data URI reachable by the LLM provider."""
         if self._s3_service is None:
             raise RuntimeError("S3StorageService was not provided to ImageVisionRepository.")
 
-        if should_inline_vlm_image():
+        if should_inline_image(delivery_mode=delivery_mode):
             raw_bytes, content_type = await self._s3_service.download_bytes(object_key)
             if not raw_bytes:
                 raise ValueError(f"Image asset '{object_key}' is empty.")
-            if len(raw_bytes) > _MAX_IMAGE_BYTES:
+            max_bytes = min(
+                _MAX_IMAGE_BYTES,
+                get_runtime_config().mcp_guardrails.vision_max_image_bytes,
+            )
+            if len(raw_bytes) > max_bytes:
                 raise ValueError(
-                    f"Image asset '{object_key}' exceeds maximum size of {_MAX_IMAGE_BYTES} bytes."
+                    f"Image asset '{object_key}' exceeds maximum size of {max_bytes} bytes."
                 )
             guessed_mime, _ = mimetypes.guess_type(object_key)
             mime = (
@@ -174,26 +131,39 @@ class ImageVisionRepository:
         question: str,
         model_name: str | None = None,
     ) -> str:
-        """Send an image URL or data URI to the configured VLM for focused inspection."""
-        if self._vlm_client is None:
-            raise RuntimeError("VLM AsyncOpenAI client was not provided to ImageVisionRepository.")
+        """Send an image URL or data URI to the unified multimodal LLM for focused inspection."""
+        if self._llm_client is None:
+            raise RuntimeError("AsyncOpenAI client was not provided to ImageVisionRepository.")
 
-        resolved_model = model_name if model_name is not None else settings.VLM_MODEL_NAME
-        response = await self._vlm_client.chat.completions.create(
-            model=resolved_model,
-            temperature=0.0,
-            max_tokens=500,
-            timeout=30.0,
-            messages=[
-                {"role": "system", "content": _VLM_SYSTEM_INSTRUCTION},
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": question},
-                        {"type": "image_url", "image_url": {"url": image_url}},
-                    ],
-                },
-            ],
+        resolved_model = (
+            model_name
+            if model_name is not None
+            else get_runtime_config().models_active.main_llm_model
         )
+        vision_cfg = get_runtime_config().mcp_guardrails
+        try:
+            response = await self._llm_client.chat.completions.create(
+                model=resolved_model,
+                temperature=0.0,
+                max_tokens=vision_cfg.vision_max_tokens,
+                timeout=vision_cfg.vision_timeout_sec,
+                messages=[
+                    {"role": "system", "content": _VISION_SYSTEM_INSTRUCTION},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": question},
+                            {"type": "image_url", "image_url": {"url": image_url}},
+                        ],
+                    },
+                ],
+            )
+        except BadRequestError as exc:
+            if is_vision_unsupported_error(exc):
+                raise VisionCapabilityError(
+                    f"Active model '{resolved_model}' does not support image inputs. "
+                    "Configure a vision-capable multimodal model as the primary LLM."
+                ) from exc
+            raise
         content = (response.choices[0].message.content or "").strip()
         return content or "No readable visual details could be extracted from the image."

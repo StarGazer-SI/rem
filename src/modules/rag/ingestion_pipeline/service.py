@@ -14,6 +14,7 @@ from fastapi import Depends, HTTPException
 from PIL import Image
 from sqlalchemy.exc import IntegrityError
 
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from database.s3_service import S3StorageService
 from modules.rag.chunkings.factory_chunker import FactoryChunker
@@ -70,13 +71,26 @@ def _sanitize_storage_filename(filename: str) -> str:
     return f"{clean_stem}.{clean_suffix}" if clean_suffix else clean_stem
 
 _chunker_singleton: FactoryChunker | None = None
+_chunker_config_fingerprint: tuple[object, ...] | None = None
 
 
 def _get_factory_chunker() -> FactoryChunker:
-    """Lazily initialize FactoryChunker once so heavy models aren't reloaded per request."""
-    global _chunker_singleton
-    if _chunker_singleton is None:
+    """Lazily initialize FactoryChunker once, resetting only when rag.chunking config changes."""
+    global _chunker_singleton, _chunker_config_fingerprint
+    c_cfg = get_runtime_config().rag_chunking
+    fingerprint = (
+        c_cfg.pdf_max_tokens,
+        c_cfg.pdf_merge_peers,
+        c_cfg.pdf_image_scale,
+        c_cfg.code_chunk_lines,
+        c_cfg.code_chunk_lines_overlap,
+        c_cfg.code_max_chars,
+        c_cfg.tabular_max_tokens,
+        c_cfg.tabular_small_table_row_limit,
+    )
+    if _chunker_singleton is None or _chunker_config_fingerprint != fingerprint:
         _chunker_singleton = FactoryChunker()
+        _chunker_config_fingerprint = fingerprint
     return _chunker_singleton
 
 
@@ -188,7 +202,8 @@ class IngestionPipelineService:
                 object_key=file.storage_key
             )
 
-            if byte_size is not None and 0 < byte_size <= MAX_FILE_SIZE_BYTES:
+            max_bytes = get_runtime_config().features_toggles.max_file_size_bytes
+            if byte_size is not None and 0 < byte_size <= max_bytes:
                 logger.info("File confirmed in S3: %s (%d bytes)", file.storage_key, byte_size)
                 is_image = is_image_mime_type(file.mime_type)
                 doc_entry: dict = {
@@ -735,7 +750,7 @@ class IngestionPipelineService:
                 "page": img_chunk.metadata.page,
                 "bbox": img_chunk.asset_metadata.bbox,
                 "vlm_description": img_chunk.content,
-                "vlm_model": settings.VLM_MODEL_NAME,
+                "vlm_model": get_runtime_config().models_active.main_llm_model,
             }
             return img_chunk.id, asset_uri, asset_record
 

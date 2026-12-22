@@ -254,7 +254,11 @@ class Settings(BaseSettings):
     HIL_APPROVAL_TTL_SEC: int = 3600
     COWORK_AUTOSAVE_COALESCE_SEC: int = 600
     
-    # MODELS - LLM & VLM (VLM overrides fall back to LLM settings when sharing a provider)
+    # SYSTEM RUNTIME CONFIGURATION (Tier 0 -> Tier 1 Bridge)
+    SYSTEM_CONFIG_SEED_PATH: OptionalStr = None
+    SYSTEM_CONFIG_POLL_INTERVAL_SEC: int = 30
+
+    # MODELS - UNIFIED MULTIMODAL LLM (Main LLM must support vision; optional fast router model)
     LLM_PROVIDER_URL: str = "https://api.openai.com/v1"
     LLM_API_KEY: OptionalSecretStr = None
     LLM_AUTH_REQUIRED: bool | None = None
@@ -262,13 +266,8 @@ class Settings(BaseSettings):
     ROUTER_LLM_MODEL_NAME: OptionalStr = None
     LLM_REASONING_EFFORT: OptionalReasoningEffort = None
     LLM_STRUCTURED_MAX_TOKENS_CAP: int = 4096
-
-    VLM_PROVIDER_URL: OptionalStr = None
-    VLM_API_KEY: OptionalSecretStr = None
-    VLM_AUTH_REQUIRED: bool | None = None
-    VLM_MODEL_NAME: str = "gpt-4o-mini"
-    VLM_IMAGE_DELIVERY: Literal["auto", "base64", "presigned_url"] = "auto"
-    MAIN_LLM_SUPPORTS_VISION: bool = True
+    LLM_IMAGE_DELIVERY: Literal["auto", "base64", "presigned_url"] = "auto"
+    LLM_VALIDATE_VISION_ON_STARTUP: bool = False
     ATTACHMENT_INLINE_MAX_TOKENS: int = 6000
     ATTACHMENT_SMALL_DOC_INLINE_MAX_TOKENS: int = 4000
 
@@ -404,36 +403,6 @@ class Settings(BaseSettings):
     def resolved_router_model_name(self) -> str:
         """Return dedicated ROUTER_LLM_MODEL_NAME when configured, else MAIN_LLM_MODEL_NAME."""
         return (self.ROUTER_LLM_MODEL_NAME or "").strip() or self.MAIN_LLM_MODEL_NAME
-
-    @property
-    def resolved_vlm_provider_url(self) -> str:
-        """Return dedicated VLM_PROVIDER_URL when configured, else LLM_PROVIDER_URL."""
-        return (self.VLM_PROVIDER_URL or "").strip() or self.LLM_PROVIDER_URL
-
-    @property
-    def resolved_vlm_api_key(self) -> str | None:
-        """Return dedicated VLM_API_KEY when set, or fall back to LLM_API_KEY only
-        when VLM shares the same provider URL (preventing cross-provider key leakage).
-        """
-        dedicated = self.get_secret(self.VLM_API_KEY)
-        if dedicated is not None:
-            return dedicated
-        custom_vlm_url = (self.VLM_PROVIDER_URL or "").strip()
-        if custom_vlm_url and custom_vlm_url.rstrip("/") != self.LLM_PROVIDER_URL.rstrip("/"):
-            return None
-        return self.get_secret(self.LLM_API_KEY)
-
-    @property
-    def resolved_vlm_auth_required(self) -> bool | None:
-        """Return explicit VLM_AUTH_REQUIRED when set, or inherit LLM_AUTH_REQUIRED
-        only when sharing the same provider URL.
-        """
-        if self.VLM_AUTH_REQUIRED is not None:
-            return self.VLM_AUTH_REQUIRED
-        custom_vlm_url = (self.VLM_PROVIDER_URL or "").strip()
-        if custom_vlm_url and custom_vlm_url.rstrip("/") != self.LLM_PROVIDER_URL.rstrip("/"):
-            return None
-        return self.LLM_AUTH_REQUIRED
 
     @property
     def resolved_s3_endpoint_url(self) -> str | None:

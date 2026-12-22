@@ -3,6 +3,7 @@ from loguru import logger
 from pydantic import BaseModel, Field
 
 from clients.reranker_client import is_reranker_active, reranker_client
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 
 CALIBRATION_QUERY = "Who is Natsuki Subaru?"
@@ -38,7 +39,7 @@ _calibration_cache: dict[tuple[str, str], RerankerAnchors] = {}
 
 def get_cached_anchors(model_name: str | None = None) -> RerankerAnchors | None:
     """Return cached anchors for the active (or specified) reranker model, if present."""
-    resolved_model = model_name or settings.RERANKER_MODEL_MODEL_NAME
+    resolved_model = model_name or get_runtime_config().models_active.reranker_model
     return _calibration_cache.get((settings.RERANKER_BACKEND, resolved_model))
 
 
@@ -60,7 +61,7 @@ async def calibrate_reranker(
     if not is_reranker_active():
         return None
 
-    resolved_model = model_name or settings.RERANKER_MODEL_MODEL_NAME
+    resolved_model = model_name or get_runtime_config().models_active.reranker_model
     cache_key = (settings.RERANKER_BACKEND, resolved_model)
     if not force and cache_key in _calibration_cache:
         return _calibration_cache[cache_key]

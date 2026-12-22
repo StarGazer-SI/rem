@@ -2,12 +2,17 @@ import asyncio
 from contextlib import asynccontextmanager
 from typing import Any, AsyncGenerator
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from loguru import logger
 from sqlalchemy import text
 
 from core.logging import setup_logging
+from core.runtime_config import (
+    get_runtime_config,
+    pin_runtime_config,
+    runtime_config_store,
+)
 from core.settings import settings
 
 # import clients
@@ -21,7 +26,11 @@ from clients.langgraph_checkpointer import (
     close_langgraph_checkpointer,
     init_langgraph_checkpointer,
 )
-from clients.openai_client import close_model_connection, init_model_clients
+from clients.openai_client import (
+    close_model_connection,
+    init_model_clients,
+    probe_model_vision_support,
+)
 from clients.postgres_client import (
     close_postgres_connection,
     get_db_engine,
@@ -57,6 +66,7 @@ from modules.coworkspace import model as workspace_documents_model  # noqa: F401
 from modules.rag.ingestion_pipeline import *  # noqa: F401, F403
 from modules.system.audit_trail import audit_trail_model  # noqa: F401
 from modules.system.authentication import auth_model  # noqa: F401
+from modules.system.config import model as system_config_model  # noqa: F401
 from modules.system.profile import user_profile_model  # noqa: F401
 from modules.system.rbac import rbac_model  # noqa: F401
 from modules.system.session import session_model  # noqa: F401
@@ -77,6 +87,9 @@ from modules.rag.document_source.router import router as document_source_router
 from modules.rag.ingestion_pipeline.router import router as ingestion_router
 from modules.system.audit_trail.audit_trail_router import router as audit_trail_router
 from modules.system.authentication.auth_router import router as auth_router
+from modules.system.config.repository import SystemConfigRepository
+from modules.system.config.router import router as system_config_router
+from modules.system.config.service import seed_system_config_if_absent
 from modules.system.rbac.rbac_router import router as rbac_router
 from modules.system.session.session_router import router as session_router
 
@@ -186,7 +199,45 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
                 logger.info(" Startup -> DuckDB disabled by configuration (ENABLE_DUCKDB=False).")
 
             await init_model_clients()
-            logger.info(" Startup -> LLM/VLM clients initialized successfully.")
+            logger.info(" Startup -> LLM client initialized successfully.")
+
+            # Hydrate Tier 1 runtime configuration store (seed-if-absent -> DB load -> Pub/Sub + 30s poll)
+            if settings.SYSTEM_CONFIG_SEED_PATH:
+                async with session_factory() as seed_session:
+                    seeded_sections = await seed_system_config_if_absent(
+                        repo=SystemConfigRepository(db=seed_session),
+                        seed_path=settings.SYSTEM_CONFIG_SEED_PATH,
+                    )
+                    logger.info(
+                        f" Startup -> Tier 1 config seed-if-absent completed ({seeded_sections} seeded)."
+                    )
+
+            async def _load_config_entries():
+                async with session_factory() as cfg_session:
+                    return await SystemConfigRepository(db=cfg_session).load_effective_entries_map()
+
+            async def _load_config_max_version() -> int:
+                async with session_factory() as cfg_session:
+                    return await SystemConfigRepository(db=cfg_session).get_max_version()
+
+            runtime_config_store.configure_loaders(
+                entries_loader=_load_config_entries,
+                version_loader=_load_config_max_version,
+            )
+            await runtime_config_store.reload(force=True)
+            await runtime_config_store.start_background_sync(
+                redis_client_getter=redis_client,
+            )
+            logger.info(
+                f" Startup -> RuntimeConfigStore hydrated (version={runtime_config_store.version})."
+            )
+
+            if settings.LLM_VALIDATE_VISION_ON_STARTUP:
+                active_main_model = get_runtime_config().models_active.main_llm_model
+                await probe_model_vision_support(active_main_model)
+                logger.info(
+                    f" Startup -> Verified multimodal vision capability for '{active_main_model}'."
+                )
 
             await init_embedder_client()
             logger.info(" Startup -> Embedder client initialized successfully.")
@@ -210,6 +261,11 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             yield
     finally:
         logger.info(f" Shutting down {settings.APP_NAME} clients...")
+        try:
+            await runtime_config_store.stop_background_sync()
+            logger.info(" Shutdown -> RuntimeConfigStore background sync stopped cleanly.")
+        except Exception:
+            logger.exception(" Error stopping RuntimeConfigStore background sync.")
         try:
             await agent_run_manager.shutdown()
             logger.info(" Shutdown -> Detached agent runs drained cleanly.")
@@ -244,6 +300,13 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+# Pin immutable Tier 1 runtime config snapshot per HTTP request (zero mid-request tearing)
+@app.middleware("http")
+async def pin_runtime_config_middleware(request: Request, call_next):
+    with pin_runtime_config():
+        return await call_next(request)
+
+
 # Register global middleware (LIFO order: last added = outermost)
 # CORSMiddleware must be registered last so preflight OPTIONS bypass JWTValidator
 # and error responses (401/403/500) still carry CORS headers.
@@ -261,6 +324,7 @@ app.include_router(auth_router)
 app.include_router(session_router)
 app.include_router(rbac_router)
 app.include_router(audit_trail_router)
+app.include_router(system_config_router)
 app.include_router(ingestion_router)
 app.include_router(document_source_router)
 app.include_router(personal_chat_folders_router)
@@ -345,15 +409,22 @@ async def _check_duckdb_ready() -> dict[str, str]:
         return {"status": "error", "detail": f"{type(exc).__name__}: {exc}"}
 
 
+async def _check_runtime_config_ready() -> dict[str, Any]:
+    if not runtime_config_store.is_hydrated:
+        return {"status": "error", "detail": "RuntimeConfigStore is not hydrated."}
+    return {"status": "ok", "version": runtime_config_store.version}
+
+
 @app.get("/ready", tags=["System"])
 async def readiness_check():
     """Readiness probe verifying live connectivity across all enabled infrastructure backends."""
-    postgres_res, redis_res, qdrant_res, s3_res, duckdb_res = await asyncio.gather(
+    postgres_res, redis_res, qdrant_res, s3_res, duckdb_res, config_res = await asyncio.gather(
         _check_postgres_ready(),
         _check_redis_ready(),
         _check_qdrant_ready(),
         _check_s3_ready(),
         _check_duckdb_ready(),
+        _check_runtime_config_ready(),
     )
     checks: dict[str, Any] = {
         "postgres": postgres_res,
@@ -361,6 +432,7 @@ async def readiness_check():
         "qdrant": qdrant_res,
         "s3": s3_res,
         "duckdb": duckdb_res,
+        "runtime_config": config_res,
     }
     all_ready = all(c["status"] in ("ok", "disabled") for c in checks.values())
     status_code = 200 if all_ready else 503

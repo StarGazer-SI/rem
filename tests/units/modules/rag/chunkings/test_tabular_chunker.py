@@ -65,7 +65,7 @@ def stub_vlm(monkeypatch: pytest.MonkeyPatch):
     FakeAsyncOpenAI.reply_text = (
         "Revenue dashboard screenshot showing Q1 pipeline growth across regions."
     )
-    monkeypatch.setattr("modules.rag.chunkings.base.create_vlm_client", FakeAsyncOpenAI)
+    monkeypatch.setattr("modules.rag.chunkings.base.create_llm_client", FakeAsyncOpenAI)
     return FakeAsyncOpenAI
 
 

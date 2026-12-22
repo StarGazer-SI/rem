@@ -7,6 +7,7 @@ from loguru import logger
 from openai import AsyncOpenAI
 
 from clients.openai_client import get_llm_client, parse_structured_completion
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from modules.rag.corrective_retrieval.manifest import SourceManifestBuilder
 from modules.rag.corrective_retrieval.schema import (
@@ -52,22 +53,19 @@ class CorrectiveRetriever:
         min_confidence: float | None = None,
         max_rewrites: int | None = None,
     ) -> None:
+        cfg = get_runtime_config()
         self._client = client
-        self.model_name = (
-            model_name
-            or settings.ROUTER_LLM_MODEL_NAME
-            or settings.MAIN_LLM_MODEL_NAME
-        )
+        self.model_name = model_name or cfg.models_active.resolved_router_model
         self.manifest_builder = manifest_builder or SourceManifestBuilder()
         self.min_confidence = (
             min_confidence
             if min_confidence is not None
-            else float(settings.CRAG_MIN_CONFIDENCE)
+            else float(cfg.rag_reranker.crag_min_confidence)
         )
         self.max_rewrites = (
             max_rewrites
             if max_rewrites is not None
-            else max(0, int(settings.CRAG_MAX_REWRITES))
+            else max(0, int(cfg.rag_reranker.crag_max_rewrites))
         )
 
     def _get_client(self) -> AsyncOpenAI:
@@ -108,9 +106,9 @@ class CorrectiveRetriever:
                 f"{_CRAG_REWRITE_SYSTEM_PROMPT}\n"
                 'Return ONLY JSON with keys: "source_match_likely", "rewritten_queries", "reason".'
             ),
-            temperature=0.0,
-            max_tokens=300,
-            timeout=15.0,
+            temperature=get_runtime_config().rag_reranker.crag_rewrite_temperature,
+            max_tokens=get_runtime_config().rag_reranker.crag_rewrite_max_tokens,
+            timeout=get_runtime_config().rag_reranker.crag_rewrite_timeout_sec,
         )
         if isinstance(parsed, CRAGRewriteDecision):
             return parsed

@@ -181,25 +181,24 @@ class TestDynamicRuntimeSettingsResolution:
     async def test_schemas_and_services_resolve_settings_dynamically_after_import(
         self, monkeypatch: pytest.MonkeyPatch, mock_model_client: MagicMock
     ) -> None:
-        monkeypatch.setattr(settings, "MAIN_LLM_MODEL_NAME", "runtime-llm-v2")
-        monkeypatch.setattr(settings, "VLM_MODEL_NAME", "runtime-vlm-v2")
+        monkeypatch.setattr(settings, "MAIN_LLM_MODEL_NAME", "runtime-multimodal-v2")
         monkeypatch.setattr(settings, "EXPIRES_IN", 999)
 
-        assert SnapshotResponse(latency_ms=1.0).model_name == "runtime-llm-v2"
+        assert SnapshotResponse(latency_ms=1.0).model_name == "runtime-multimodal-v2"
         assert (
             SingleStepResponse(model_answer="ok", latency_ms=1.0).model_name
-            == "runtime-llm-v2"
+            == "runtime-multimodal-v2"
         )
         assert (
             InspectImageResponse(
                 asset_key="s3://b/k.png", question="q", analysis="a"
             ).model_name
-            == "runtime-vlm-v2"
+            == "runtime-multimodal-v2"
         )
         assert AssetHydrator().url_expires_in == 999
-        assert SnapshotRouter(client=mock_model_client).model_name == "runtime-llm-v2"
+        assert SnapshotRouter(client=mock_model_client).model_name == "runtime-multimodal-v2"
 
-        # BaseChunker.describe_image_chunks resolves VLM_MODEL_NAME at call time
+        # BaseChunker.describe_image_chunks resolves unified MAIN_LLM_MODEL_NAME at call time
         chunker = FactoryChunker().md_chunker
         img_chunk = DocumentChunk(
             id=uuid4(),
@@ -215,5 +214,5 @@ class TestDynamicRuntimeSettingsResolution:
         await chunker.describe_image_chunks([task], vlm_client=mock_model_client)
         assert (
             mock_model_client.chat.completions.create.await_args.kwargs["model"]
-            == "runtime-vlm-v2"
+            == "runtime-multimodal-v2"
         )

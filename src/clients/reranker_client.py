@@ -5,6 +5,7 @@ from typing import Any
 import httpx
 from litellm import RerankResponse, arerank
 
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 
 _RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504})
@@ -24,7 +25,8 @@ class RerankerTransientError(Exception):
 
 def is_reranker_active() -> bool:
     """Return True when reranking is enabled and a concrete backend is selected."""
-    return bool(settings.RERANKER_ENABLED) and settings.RERANKER_BACKEND != "none"
+    enabled = get_runtime_config().features_toggles.reranker_enabled
+    return bool(enabled) and settings.RERANKER_BACKEND != "none"
 
 
 def clear_cross_encoder_cache() -> None:
@@ -91,7 +93,7 @@ async def _rerank_litellm(
     api_key: str | None,
 ) -> RerankResponse:
     kwargs: dict[str, Any] = {
-        "model": settings.RERANKER_MODEL_MODEL_NAME,
+        "model": get_runtime_config().models_active.reranker_model,
         "custom_llm_provider": settings.RERANKER_PROVIDER,
         "api_base": settings.RERANKER_MODEL_PROVIDER_URL,
         "query": query,
@@ -150,7 +152,7 @@ async def _rerank_local_cross_encoder(
     if not documents:
         return SimpleNamespace(results=[])
 
-    model = _get_cross_encoder(settings.RERANKER_MODEL_MODEL_NAME)
+    model = _get_cross_encoder(get_runtime_config().models_active.reranker_model)
     pairs = [(query, doc) for doc in documents]
     scores = await asyncio.to_thread(model.predict, pairs)
     raw_items = [
@@ -164,11 +166,14 @@ async def reranker_client(
     query: str,
     documents: list[str],
     top_k: int = 5,
-    timeout: float = 30.0,
+    timeout: float | None = None,
 ) -> RerankResponse | SimpleNamespace:
     if not is_reranker_active():
         return SimpleNamespace(results=[])
 
+    effective_timeout = (
+        timeout if timeout is not None else get_runtime_config().rag_reranker.timeout_sec
+    )
     backend = settings.RERANKER_BACKEND
     api_key = settings.get_secret(settings.RERANKER_MODEL_API_KEY)
 
@@ -178,7 +183,7 @@ async def reranker_client(
                 query=query,
                 documents=documents,
                 top_k=top_k,
-                timeout=timeout,
+                timeout=effective_timeout,
                 api_key=api_key,
             )
         if backend == "tei_http":
@@ -186,7 +191,7 @@ async def reranker_client(
                 query=query,
                 documents=documents,
                 top_k=top_k,
-                timeout=timeout,
+                timeout=effective_timeout,
                 api_key=api_key,
             )
         if backend == "local_cross_encoder":

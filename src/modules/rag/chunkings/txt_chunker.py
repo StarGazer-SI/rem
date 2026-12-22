@@ -10,6 +10,7 @@ from llama_index.core.node_parser import SemanticSplitterNodeParser, SentenceSpl
 from llama_index.core.schema import BaseNode, MetadataMode
 
 from modules.rag.chunkings.base import BaseChunker
+from core.runtime_config import get_runtime_config
 from modules.rag.chunkings.schema import DocumentChunk, DocumentMetadata
 from utils.tokenizer import get_tokenizer
 
@@ -41,9 +42,14 @@ class TXTChunker(BaseChunker):
         path: Path | str | None = None,
         source: str | None = None,
         content_hash: str | None = None,
-        chunk_size: int = 450,
-        chunk_overlap: int = 50,
+        chunk_size: int | None = None,
+        chunk_overlap: int | None = None,
     ) -> list[DocumentChunk]:
+        c_cfg = get_runtime_config().rag_chunking
+        chunk_size = chunk_size if chunk_size is not None else c_cfg.txt_chunk_size
+        chunk_overlap = (
+            chunk_overlap if chunk_overlap is not None else c_cfg.txt_chunk_overlap
+        )
         target_path = path if path is not None else self.path
         if target_path is None:
             raise ValueError("Provide a file path.")

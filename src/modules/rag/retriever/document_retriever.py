@@ -15,6 +15,7 @@ from modules.rag.embeddings.document_embedder import DocumentEmbedder
 from modules.rag.retriever.schema import RetrievedChunk
 from modules.rag.embeddings.document_vector_store import _build_bm25_encoders
 from clients.qdrant_client import qdrant_client
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from uuid import UUID
 import asyncio
@@ -53,8 +54,8 @@ class DocumentRetriever:
     async def retrieve(
         self,
         query: str,
-        top_k: int = 20,
-        prefetch_limit: int = 60,
+        top_k: int | None = None,
+        prefetch_limit: int | None = None,
         document_ids: list[UUID] | None = None,
         chunk_types: list[str] | None = None,
         collection_name: str | None = None,
@@ -66,6 +67,13 @@ class DocumentRetriever:
         enabling per-user collection isolation without the pipeline generating
         user_id internally.
         """
+        retrieval_cfg = get_runtime_config().rag_retrieval
+        effective_top_k = top_k if top_k is not None else retrieval_cfg.doc_default_top_k
+        effective_prefetch = (
+            prefetch_limit
+            if prefetch_limit is not None
+            else retrieval_cfg.doc_default_prefetch_limit
+        )
         cleaned_query = query.strip()
         if not cleaned_query:
             logger.warning("No query found after stripping the whitespaces.")
@@ -110,7 +118,7 @@ class DocumentRetriever:
                     Prefetch( # dense/semantic search
                         query=dense_vector,
                         using=self.dense_vector_name,
-                        limit=prefetch_limit,
+                        limit=effective_prefetch,
                         filter=query_filter,
                     ),
                     Prefetch( # bm25 keyword search
@@ -119,18 +127,22 @@ class DocumentRetriever:
                             values=values
                         ),
                         using=self.sparse_vector_name,
-                        limit=prefetch_limit,
+                        limit=effective_prefetch,
                         filter=query_filter,
                     ),
                 ],
                 query=RrfQuery(
-                    # apply rrf formula for control
+                    # apply rrf formula for control (Tier 1 / Tier -1 runtime config)
                     rrf=Rrf(
-                        k=60, weights=[1.3, 0.7] # rely on semantic
+                        k=retrieval_cfg.doc_rrf_k,
+                        weights=[
+                            retrieval_cfg.doc_rrf_dense_weight,
+                            retrieval_cfg.doc_rrf_sparse_weight,
+                        ],
                     )
                 ),
                 collection_name=coll,
-                limit=top_k,
+                limit=effective_top_k,
                 with_payload=True,
                 with_vectors=False,
             )
@@ -142,7 +154,7 @@ class DocumentRetriever:
                 query=dense_vector,
                 using=self.dense_vector_name,
                 query_filter=query_filter,
-                limit=top_k,
+                limit=effective_top_k,
                 with_payload=True,
                 with_vectors=False,
             )

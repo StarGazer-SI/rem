@@ -1,25 +1,27 @@
-from unittest.mock import MagicMock
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, MagicMock
 
+import httpx
 import pytest
-from openai import AsyncOpenAI, OpenAIError
-from pydantic import SecretStr
+from openai import AsyncOpenAI, BadRequestError, LengthFinishReasonError, OpenAIError
+from pydantic import BaseModel, SecretStr
 
 import clients.openai_client as openai_module
 from clients.openai_client import (
     LOCAL_NO_AUTH_API_KEY,
+    VisionCapabilityError,
     close_model_connection,
     create_llm_client,
-    create_vlm_client,
     get_llm_client,
-    get_vlm_client,
     init_model_clients,
     is_known_cloud_endpoint,
+    probe_model_vision_support,
 )
 from core.settings import settings
 
 
 # =======================================================
-# Fixture-Backed OpenAI Client Tests
+# Fixture-Backed Unified Multimodal OpenAI Client Tests
 # =======================================================
 
 
@@ -28,13 +30,12 @@ class TestMockedOpenAIClient:
     async def test_happy_fixture_replaces_module_client(self, mock_model_client: MagicMock) -> None:
         assert openai_module.model_client is mock_model_client
         assert get_llm_client() is mock_model_client
-        assert get_vlm_client() is mock_model_client
 
     async def test_happy_default_text_completion(self, mock_model_client: MagicMock) -> None:
         messages = [{"role": "user", "content": "Hello"}]
 
         response = await get_llm_client().chat.completions.create(
-            model=settings.VLM_MODEL_NAME,
+            model=settings.MAIN_LLM_MODEL_NAME,
             messages=messages,
         )
 
@@ -42,7 +43,7 @@ class TestMockedOpenAIClient:
         assert message.content == "Send a greeting."
         assert message.tool_calls is None
         mock_model_client.chat.completions.create.assert_awaited_once_with(
-            model=settings.VLM_MODEL_NAME,
+            model=settings.MAIN_LLM_MODEL_NAME,
             messages=messages,
         )
 
@@ -51,13 +52,13 @@ class TestMockedOpenAIClient:
 
         with pytest.raises(OpenAIError, match="Provider unavailable"):
             await get_llm_client().chat.completions.create(
-                model=settings.VLM_MODEL_NAME,
+                model=settings.MAIN_LLM_MODEL_NAME,
                 messages=[{"role": "user", "content": "Trigger failure"}],
             )
 
 
 # =======================================================
-# Client Initialization, Auth & VLM Separation Tests
+# Client Initialization, Auth & Vision Probe Tests
 # =======================================================
 
 
@@ -85,16 +86,11 @@ class TestOpenAIClientConfig:
         monkeypatch.setattr(settings, "LLM_PROVIDER_URL", "https://openrouter.ai/api/v1")
         monkeypatch.setattr(settings, "LLM_API_KEY", SecretStr("test-secret-key"))
         monkeypatch.setattr(settings, "LLM_AUTH_REQUIRED", None)
-        monkeypatch.setattr(settings, "VLM_PROVIDER_URL", None)
-        monkeypatch.setattr(settings, "VLM_API_KEY", None)
-        monkeypatch.setattr(settings, "VLM_AUTH_REQUIRED", None)
 
         try:
             await init_model_clients()
             llm = get_llm_client()
-            vlm = get_vlm_client()
             assert isinstance(llm, AsyncOpenAI)
-            assert vlm is llm
             assert str(llm.base_url).rstrip("/") == "https://openrouter.ai/api/v1"
             assert llm.api_key == "test-secret-key"
         finally:
@@ -107,9 +103,6 @@ class TestOpenAIClientConfig:
         monkeypatch.setattr(settings, "LLM_PROVIDER_URL", "http://localhost:11434/v1")
         monkeypatch.setattr(settings, "LLM_API_KEY", None)
         monkeypatch.setattr(settings, "LLM_AUTH_REQUIRED", None)
-        monkeypatch.setattr(settings, "VLM_PROVIDER_URL", None)
-        monkeypatch.setattr(settings, "VLM_API_KEY", None)
-        monkeypatch.setattr(settings, "VLM_AUTH_REQUIRED", None)
 
         try:
             await init_model_clients()
@@ -128,13 +121,11 @@ class TestOpenAIClientConfig:
         monkeypatch.setattr(settings, "LLM_API_KEY", None)
         monkeypatch.setattr(settings, "LLM_AUTH_REQUIRED", None)
         monkeypatch.setattr(openai_module, "model_client", None)
-        monkeypatch.setattr(openai_module, "vlm_client", None)
 
         with pytest.raises(ValueError, match="LLM_API_KEY is required"):
             await init_model_clients()
 
         assert openai_module.model_client is None
-        assert openai_module.vlm_client is None
 
     async def test_explicit_auth_required_overrides_url_detection(
         self, monkeypatch: pytest.MonkeyPatch
@@ -154,61 +145,25 @@ class TestOpenAIClientConfig:
         finally:
             await client.close()
 
-    async def test_mixed_cloud_llm_and_local_vlm_creates_separate_clients_without_leaking_key(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(settings, "LLM_PROVIDER_URL", "https://openrouter.ai/api/v1")
-        monkeypatch.setattr(settings, "LLM_API_KEY", SecretStr("cloud-llm-key"))
-        monkeypatch.setattr(settings, "LLM_AUTH_REQUIRED", None)
-        monkeypatch.setattr(settings, "VLM_PROVIDER_URL", "http://host.docker.internal:11434/v1")
-        monkeypatch.setattr(settings, "VLM_API_KEY", None)
-        monkeypatch.setattr(settings, "VLM_AUTH_REQUIRED", None)
+    async def test_vision_probe_passes_and_rejects_text_only_model(self) -> None:
+        ok_client = MagicMock()
+        ok_client.chat.completions.create = AsyncMock(return_value=SimpleNamespace(choices=[]))
+        await probe_model_vision_support("qwen2.5vl:7b", client=ok_client)
+        ok_client.chat.completions.create.assert_awaited_once()
+        sent_messages = ok_client.chat.completions.create.await_args.kwargs["messages"]
+        assert sent_messages[0]["content"][1]["type"] == "image_url"
 
-        try:
-            await init_model_clients()
-            llm = get_llm_client()
-            vlm = get_vlm_client()
-            assert vlm is not llm
-            assert str(llm.base_url).rstrip("/") == "https://openrouter.ai/api/v1"
-            assert llm.api_key == "cloud-llm-key"
-            assert str(vlm.base_url).rstrip("/") == "http://host.docker.internal:11434/v1"
-            assert vlm.api_key == LOCAL_NO_AUTH_API_KEY
-        finally:
-            await close_model_connection()
-            assert openai_module.model_client is None
-            assert openai_module.vlm_client is None
-
-    async def test_sad_distinct_cloud_vlm_missing_key_closes_llm_and_fails_fast(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(settings, "LLM_PROVIDER_URL", "http://localhost:11434/v1")
-        monkeypatch.setattr(settings, "LLM_API_KEY", None)
-        monkeypatch.setattr(settings, "LLM_AUTH_REQUIRED", None)
-        monkeypatch.setattr(settings, "VLM_PROVIDER_URL", "https://api.openai.com/v1")
-        monkeypatch.setattr(settings, "VLM_API_KEY", None)
-        monkeypatch.setattr(settings, "VLM_AUTH_REQUIRED", None)
-
-        with pytest.raises(ValueError, match="VLM_API_KEY is required"):
-            await init_model_clients()
-
-        assert openai_module.model_client is None
-        assert openai_module.vlm_client is None
-
-    async def test_create_vlm_client_uses_dedicated_vlm_key_when_configured(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        monkeypatch.setattr(settings, "LLM_PROVIDER_URL", "https://openrouter.ai/api/v1")
-        monkeypatch.setattr(settings, "LLM_API_KEY", SecretStr("llm-key"))
-        monkeypatch.setattr(settings, "VLM_PROVIDER_URL", "https://api.openai.com/v1")
-        monkeypatch.setattr(settings, "VLM_API_KEY", SecretStr("vlm-key"))
-        monkeypatch.setattr(settings, "VLM_AUTH_REQUIRED", None)
-
-        client = create_vlm_client()
-        try:
-            assert str(client.base_url).rstrip("/") == "https://api.openai.com/v1"
-            assert client.api_key == "vlm-key"
-        finally:
-            await client.close()
+        bad_client = MagicMock()
+        req = httpx.Request("POST", "https://example.test/v1/chat/completions")
+        bad_client.chat.completions.create = AsyncMock(
+            side_effect=BadRequestError(
+                "model does not support image input",
+                response=httpx.Response(400, request=req),
+                body={"error": "no vision"},
+            )
+        )
+        with pytest.raises(VisionCapabilityError, match="does not support vision"):
+            await probe_model_vision_support("llama3.1:8b", client=bad_client)
 
 
 class TestStructuredCompletionRecovery:
@@ -235,11 +190,6 @@ class TestStructuredCompletionRecovery:
     async def test_parse_structured_recovers_from_length_finish_reason_error(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock, MagicMock
-        from openai import LengthFinishReasonError
-        from pydantic import BaseModel
-
         class _SampleWire(BaseModel):
             answer: str
 
@@ -280,12 +230,6 @@ class TestStructuredCompletionRecovery:
     async def test_parse_structured_strips_rejected_reasoning_effort_and_falls_back_to_json_object(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        from types import SimpleNamespace
-        from unittest.mock import AsyncMock, MagicMock
-        import httpx
-        from openai import BadRequestError
-        from pydantic import BaseModel
-
         class _SampleWire(BaseModel):
             answer: str
 
@@ -320,7 +264,6 @@ class TestStructuredCompletionRecovery:
         )
         assert parsed is None
         assert raw == '{"answer":"fallback-ok"}'
-        # First tried with reasoning_effort, retried parse without it, then fell back to json_object
         assert mock_client.chat.completions.parse.await_args_list[0].kwargs["reasoning_effort"] == "none"
         assert "reasoning_effort" not in mock_client.chat.completions.parse.await_args_list[1].kwargs
         assert mock_client.chat.completions.create.await_count == 1

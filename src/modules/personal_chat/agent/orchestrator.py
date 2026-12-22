@@ -11,6 +11,7 @@ from loguru import logger
 
 from clients.langgraph_checkpointer import get_langgraph_checkpointer
 from clients.postgres_client import postgres_session
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from exceptions.app_exception import ConflictException, NotFoundException
 from modules.coworkspace.latex import normalize_latex_markdown
@@ -1487,9 +1488,14 @@ class ChatOrchestratorService:
 
             final_model = str(done_payload.get("model_name") or model_name)
             completion_tokens_est = count_tokens(final_answer)
+            prompt_rate, completion_rate = get_runtime_config().pricing_models.rate_for(
+                final_model
+            )
             cost_usd = estimate_cost_usd(
                 prompt_tokens=prompt_tokens_est,
                 completion_tokens=completion_tokens_est,
+                prompt_rate_per_1m=prompt_rate,
+                completion_rate_per_1m=completion_rate,
             )
             total_latency_ms = int((time.perf_counter() - start_ts) * 1000)
 

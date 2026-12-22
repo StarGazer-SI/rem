@@ -12,6 +12,7 @@ from clients.reranker_client import (
     is_reranker_active,
     reranker_client,
 )
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from modules.rag.retriever.calibration import calibrate_reranker, normalize_score
 from modules.rag.retriever.schema import RetrievedChunk
@@ -24,22 +25,35 @@ class DocumentReranker:
         min_score: float | None = None,
         relative_ratio: float | None = None,
     ):
-        self.min_score = (
-            min_score if min_score is not None else settings.RERANKER_MIN_SCORE
-        )
-        self.relative_ratio = (
-            relative_ratio
-            if relative_ratio is not None
-            else settings.RERANKER_RELATIVE_RATIO
-        )
+        self._explicit_min_score = min_score
+        self._explicit_relative_ratio = relative_ratio
+
+    @property
+    def min_score(self) -> float:
+        if self._explicit_min_score is not None:
+            return self._explicit_min_score
+        return get_runtime_config().rag_reranker.min_score
+
+    @property
+    def relative_ratio(self) -> float:
+        if self._explicit_relative_ratio is not None:
+            return self._explicit_relative_ratio
+        return get_runtime_config().rag_reranker.relative_ratio
 
     async def rerank(
         self,
         query: str,
         documents: list[RetrievedChunk],
-        max_k: int = 8,
-        token_budget: int = 3000,
+        max_k: int | None = None,
+        token_budget: int | None = None,
     ) -> list[RetrievedChunk]:
+        reranker_cfg = get_runtime_config().rag_reranker
+        effective_max_k = max_k if max_k is not None else reranker_cfg.default_max_k
+        effective_budget = (
+            token_budget
+            if token_budget is not None
+            else reranker_cfg.default_token_budget
+        )
         cleaned_query = query.strip()
         if not cleaned_query or not documents:
             return []
@@ -62,8 +76,8 @@ class DocumentReranker:
             logger.info("Reranker disabled by configuration; preserving RRF order.")
             return self.return_top_k(
                 documents=valid_chunks,
-                max_k=max_k,
-                token_budget=token_budget,
+                max_k=effective_max_k,
+                token_budget=effective_budget,
                 apply_score_threshold=False,
             )
 
@@ -76,8 +90,8 @@ class DocumentReranker:
             )
             return self.return_top_k(
                 documents=reranked,
-                max_k=max_k,
-                token_budget=token_budget,
+                max_k=effective_max_k,
+                token_budget=effective_budget,
                 apply_score_threshold=True,
             )
         except Exception as exc:
@@ -88,8 +102,8 @@ class DocumentReranker:
             )
             return self.return_top_k(
                 documents=valid_chunks,
-                max_k=max_k,
-                token_budget=token_budget,
+                max_k=effective_max_k,
+                token_budget=effective_budget,
                 apply_score_threshold=False,
             )
 

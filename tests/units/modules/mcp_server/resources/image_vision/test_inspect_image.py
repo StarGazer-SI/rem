@@ -61,13 +61,12 @@ class TestVLMImageDeliveryResolution:
     async def test_auto_mode_handles_mixed_local_cloud_and_vpc_topologies(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.setattr(repo_mod.settings, "VLM_IMAGE_DELIVERY", "auto")
+        monkeypatch.setattr(repo_mod.settings, "LLM_IMAGE_DELIVERY", "auto")
         monkeypatch.setattr(
             repo_mod.settings, "LLM_PROVIDER_URL", "https://openrouter.ai/api/v1"
         )
-        monkeypatch.setattr(repo_mod.settings, "VLM_PROVIDER_URL", None)
 
-        # LAN/Docker MinIO + Cloud VLM -> inline base64
+        # LAN/Docker MinIO + Cloud LLM -> inline base64
         for private_s3 in (
             "http://host.docker.internal:9000",
             "http://192.168.1.50:9000",
@@ -75,52 +74,50 @@ class TestVLMImageDeliveryResolution:
         ):
             monkeypatch.setattr(repo_mod.settings, "S3_ENDPOINT_URL", private_s3)
             monkeypatch.setattr(repo_mod.settings, "S3_PUBLIC_ENDPOINT_URL", None)
-            assert repo_mod.should_inline_vlm_image() is True
+            assert repo_mod.should_inline_image() is True
 
-        # Internal MinIO + public S3_PUBLIC_ENDPOINT_URL + Cloud VLM -> presigned URL
+        # Internal MinIO + public S3_PUBLIC_ENDPOINT_URL + Cloud LLM -> presigned URL
         monkeypatch.setattr(repo_mod.settings, "S3_ENDPOINT_URL", "http://minio:9000")
         monkeypatch.setattr(
             repo_mod.settings,
             "S3_PUBLIC_ENDPOINT_URL",
             "https://storage.mycompany.com",
         )
-        assert repo_mod.should_inline_vlm_image() is False
+        assert repo_mod.should_inline_image() is False
 
-        # Native AWS S3 (None endpoint) + Cloud VLM -> presigned URL
+        # Native AWS S3 (None endpoint) + Cloud LLM -> presigned URL
         monkeypatch.setattr(repo_mod.settings, "S3_ENDPOINT_URL", None)
         monkeypatch.setattr(repo_mod.settings, "S3_PUBLIC_ENDPOINT_URL", None)
-        assert repo_mod.should_inline_vlm_image() is False
+        assert repo_mod.should_inline_image() is False
 
         # Local/self-hosted inference servers (Ollama, llama.cpp, VPC vLLM) ALWAYS inline base64 in auto mode
-        # regardless of whether S3 is local MinIO or public cloud S3 (works air-gapped & avoids URL fetch errors)
-        for local_vlm in (
+        for local_llm in (
             "http://localhost:11434/v1",
             "http://127.0.0.1:8080/v1",
             "http://host.docker.internal:11434/v1",
             "http://vllm.corp.internal:8000/v1",
         ):
-            monkeypatch.setattr(repo_mod.settings, "VLM_PROVIDER_URL", local_vlm)
+            monkeypatch.setattr(repo_mod.settings, "LLM_PROVIDER_URL", local_llm)
             monkeypatch.setattr(
                 repo_mod.settings, "S3_ENDPOINT_URL", "http://minio.corp.internal:9000"
             )
-            assert repo_mod.should_inline_vlm_image() is True
+            assert repo_mod.should_inline_image() is True
 
             monkeypatch.setattr(
                 repo_mod.settings,
                 "S3_ENDPOINT_URL",
                 "https://example.storage.supabase.co/storage/v1/s3",
             )
-            assert repo_mod.should_inline_vlm_image() is True
+            assert repo_mod.should_inline_image() is True
 
         # Explicit overrides always win regardless of URLs
-        monkeypatch.setattr(repo_mod.settings, "VLM_IMAGE_DELIVERY", "base64")
+        monkeypatch.setattr(repo_mod.settings, "LLM_IMAGE_DELIVERY", "base64")
         monkeypatch.setattr(repo_mod.settings, "S3_ENDPOINT_URL", None)
-        assert repo_mod.should_inline_vlm_image() is True
+        assert repo_mod.should_inline_image() is True
 
-        monkeypatch.setattr(repo_mod.settings, "VLM_IMAGE_DELIVERY", "presigned_url")
+        monkeypatch.setattr(repo_mod.settings, "LLM_IMAGE_DELIVERY", "presigned_url")
         monkeypatch.setattr(repo_mod.settings, "S3_ENDPOINT_URL", "http://127.0.0.1:9000")
-        monkeypatch.setattr(repo_mod.settings, "VLM_PROVIDER_URL", None)
-        assert repo_mod.should_inline_vlm_image() is False
+        assert repo_mod.should_inline_image() is False
 
 
 @pytest.mark.anyio
@@ -131,7 +128,7 @@ class TestInspectImageService:
         mock_model_client: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        monkeypatch.setattr(repo_mod.settings, "VLM_IMAGE_DELIVERY", "auto")
+        monkeypatch.setattr(repo_mod.settings, "LLM_IMAGE_DELIVERY", "auto")
         monkeypatch.setattr(
             repo_mod.settings,
             "S3_ENDPOINT_URL",
@@ -141,7 +138,6 @@ class TestInspectImageService:
         monkeypatch.setattr(
             repo_mod.settings, "LLM_PROVIDER_URL", "https://openrouter.ai/api/v1"
         )
-        monkeypatch.setattr(repo_mod.settings, "VLM_PROVIDER_URL", None)
         mock_model_client.chat.completions.create = AsyncMock(
             return_value=_make_vlm_completion("Bar Q3 is 42.5M and Q4 is 51.0M.")
         )
@@ -154,7 +150,7 @@ class TestInspectImageService:
         service = ImageVisionService(
             repo=ImageVisionRepository(
                 s3_service=S3StorageService(),
-                vlm_client=mock_model_client,
+                llm_client=mock_model_client,
             ),
             vision_guardrail=VisionGuardrail(),
             scope=scope,
@@ -182,7 +178,7 @@ class TestInspectImageService:
         mock_model_client: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        monkeypatch.setattr(repo_mod.settings, "VLM_IMAGE_DELIVERY", "base64")
+        monkeypatch.setattr(repo_mod.settings, "LLM_IMAGE_DELIVERY", "base64")
         png_bytes = b"\x89PNG\r\n\x1a\nfake-image-payload"
         mock_body = MagicMock()
         mock_body.read = AsyncMock(return_value=png_bytes)
@@ -197,7 +193,7 @@ class TestInspectImageService:
         service = ImageVisionService(
             repo=ImageVisionRepository(
                 s3_service=S3StorageService(),
-                vlm_client=mock_model_client,
+                llm_client=mock_model_client,
             ),
             vision_guardrail=VisionGuardrail(),
         )
@@ -219,7 +215,7 @@ class TestInspectImageService:
         mock_model_client: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        monkeypatch.setattr(repo_mod.settings, "VLM_IMAGE_DELIVERY", "base64")
+        monkeypatch.setattr(repo_mod.settings, "LLM_IMAGE_DELIVERY", "base64")
         monkeypatch.setattr(repo_mod, "_MAX_IMAGE_BYTES", 10)
         mock_body = MagicMock()
         mock_body.read = AsyncMock(return_value=b"0123456789ABCDEF")
@@ -230,7 +226,7 @@ class TestInspectImageService:
         service = ImageVisionService(
             repo=ImageVisionRepository(
                 s3_service=S3StorageService(),
-                vlm_client=mock_model_client,
+                llm_client=mock_model_client,
             ),
             vision_guardrail=VisionGuardrail(),
         )
@@ -254,7 +250,7 @@ class TestInspectImageService:
         service = ImageVisionService(
             repo=ImageVisionRepository(
                 s3_service=S3StorageService(),
-                vlm_client=mock_model_client,
+                llm_client=mock_model_client,
             ),
             vision_guardrail=VisionGuardrail(),
             scope=scope,
@@ -272,7 +268,7 @@ class TestInspectImageService:
         mock_model_client: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        monkeypatch.setattr(repo_mod.settings, "VLM_IMAGE_DELIVERY", "presigned_url")
+        monkeypatch.setattr(repo_mod.settings, "LLM_IMAGE_DELIVERY", "presigned_url")
         monkeypatch.setattr(
             repo_mod.settings,
             "S3_ENDPOINT_URL",
@@ -288,7 +284,7 @@ class TestInspectImageService:
         service = ImageVisionService(
             repo=ImageVisionRepository(
                 s3_service=S3StorageService(),
-                vlm_client=mock_model_client,
+                llm_client=mock_model_client,
             ),
             vision_guardrail=VisionGuardrail(),
         )
@@ -307,7 +303,7 @@ class TestInspectImageMCPTool:
         mock_model_client: MagicMock,
         monkeypatch: pytest.MonkeyPatch,
     ) -> None:
-        monkeypatch.setattr(repo_mod.settings, "VLM_IMAGE_DELIVERY", "auto")
+        monkeypatch.setattr(repo_mod.settings, "LLM_IMAGE_DELIVERY", "auto")
         monkeypatch.setattr(
             repo_mod.settings,
             "S3_ENDPOINT_URL",
@@ -317,7 +313,6 @@ class TestInspectImageMCPTool:
         monkeypatch.setattr(
             repo_mod.settings, "LLM_PROVIDER_URL", "https://openrouter.ai/api/v1"
         )
-        monkeypatch.setattr(repo_mod.settings, "VLM_PROVIDER_URL", None)
         mock_model_client.chat.completions.create = AsyncMock(
             return_value=_make_vlm_completion("Architecture diagram shows 3 layers.")
         )

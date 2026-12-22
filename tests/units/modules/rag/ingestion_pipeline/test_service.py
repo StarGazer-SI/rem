@@ -833,7 +833,7 @@ class TestRunIngestionPipelineImageAssets:
             "page": 7,
             "bbox": [320, 738, 571, 541],
             "vlm_description": "Fig. 8 heatmap description",
-            "vlm_model": settings.VLM_MODEL_NAME,
+            "vlm_model": settings.MAIN_LLM_MODEL_NAME,
         }
 
         # TabularTable row persisted in Postgres with document_id attached

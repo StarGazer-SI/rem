@@ -5,6 +5,7 @@ from uuid import UUID
 import pymupdf
 from llama_index.core.base.embeddings.base import BaseEmbedding
 
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from modules.rag.chunkings.base import BaseChunker
 from modules.rag.chunkings.code_chunker import CodeChunker, EXT_TO_LANG
@@ -33,12 +34,14 @@ SUPPORTED_EXTENSIONS: frozenset[str] = (
 class FactoryChunker:
     def __init__(
         self,
-        max_tokens: int = 512,
-        merge_peers: bool = True,
+        max_tokens: int | None = None,
+        merge_peers: bool | None = None,
         semantic_embedding: BaseEmbedding | None = None,
     ):
-        self.max_tokens = max_tokens
-        self.merge_peers = merge_peers
+        c_cfg = get_runtime_config().rag_chunking
+        self.max_tokens = max_tokens if max_tokens is not None else c_cfg.pdf_max_tokens
+        self.merge_peers = merge_peers if merge_peers is not None else c_cfg.pdf_merge_peers
+        self.image_scale = c_cfg.pdf_image_scale
         self._semantic_embedding_override = semantic_embedding
 
         # Heavy Docling PDFChunker variants and semantic TXTChunker are lazily
@@ -60,7 +63,7 @@ class FactoryChunker:
                 do_ocr=True,
                 do_tbl_structure=True,
                 generate_picture_images=True,
-                image_scale=2.0,
+                image_scale=self.image_scale,
                 max_tokens=self.max_tokens,
                 merge_peers=self.merge_peers,
             )
@@ -76,7 +79,7 @@ class FactoryChunker:
             self._docling_image_only = PDFChunker(
                 do_ocr=True,
                 generate_picture_images=True,
-                image_scale=2.0,
+                image_scale=self.image_scale,
                 do_tbl_structure=False,
                 max_tokens=self.max_tokens,
                 merge_peers=self.merge_peers,

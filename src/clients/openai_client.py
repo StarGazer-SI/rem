@@ -5,9 +5,40 @@ from loguru import logger
 from openai import AsyncOpenAI, BadRequestError, LengthFinishReasonError
 from pydantic import BaseModel
 
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 
 LOCAL_NO_AUTH_API_KEY = "local-no-auth"
+
+# 1x1 transparent PNG used for lightweight multimodal vision capability verification.
+_VISION_PROBE_PNG_DATA_URI = (
+    "data:image/png;base64,"
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII="
+)
+
+_VISION_UNSUPPORTED_MARKERS: tuple[str, ...] = (
+    "does not support image",
+    "doesn't support image",
+    "image input",
+    "image_url",
+    "vision",
+    "multimodal",
+    "not a multimodal",
+    "unsupported content type",
+    "invalid content type",
+)
+
+
+class VisionCapabilityError(ValueError):
+    """Raised when a configured primary model rejects multimodal image_url inputs."""
+
+
+def is_vision_unsupported_error(exc: BaseException) -> bool:
+    """Return True when a provider BadRequestError indicates lack of vision/image support."""
+    if not isinstance(exc, BadRequestError):
+        return False
+    msg = str(exc).lower()
+    return any(marker in msg for marker in _VISION_UNSUPPORTED_MARKERS)
 
 _KNOWN_CLOUD_OPENAI_HOSTS: frozenset[str] = frozenset(
     {
@@ -66,22 +97,6 @@ def resolve_openai_api_key(
     return LOCAL_NO_AUTH_API_KEY
 
 
-def _has_distinct_vlm_config() -> bool:
-    """Return True when VLM is configured with a separate URL, API key, or auth mode."""
-    custom_url = (settings.VLM_PROVIDER_URL or "").strip()
-    if custom_url and custom_url.rstrip("/") != settings.LLM_PROVIDER_URL.rstrip("/"):
-        return True
-    vlm_key = settings.get_secret(settings.VLM_API_KEY)
-    if vlm_key is not None and vlm_key != settings.get_secret(settings.LLM_API_KEY):
-        return True
-    if (
-        settings.VLM_AUTH_REQUIRED is not None
-        and settings.VLM_AUTH_REQUIRED != settings.LLM_AUTH_REQUIRED
-    ):
-        return True
-    return False
-
-
 def create_llm_client() -> AsyncOpenAI:
     """Construct a fresh AsyncOpenAI client from current LLM settings."""
     base_url = settings.LLM_PROVIDER_URL
@@ -94,84 +109,79 @@ def create_llm_client() -> AsyncOpenAI:
     return AsyncOpenAI(base_url=base_url, api_key=api_key)
 
 
-def create_vlm_client() -> AsyncOpenAI:
-    """Construct a fresh AsyncOpenAI client from current VLM (or fallback LLM) settings."""
-    base_url = settings.resolved_vlm_provider_url
-    distinct = _has_distinct_vlm_config()
-    api_key = resolve_openai_api_key(
-        base_url=base_url,
-        api_key=settings.resolved_vlm_api_key,
-        auth_required=settings.resolved_vlm_auth_required,
-        env_var_name="VLM_API_KEY" if distinct else "LLM_API_KEY",
-    )
-    return AsyncOpenAI(base_url=base_url, api_key=api_key)
-
-
 model_client: AsyncOpenAI | None = None
-vlm_client: AsyncOpenAI | None = None
 
 
 async def init_model_clients() -> None:
-    """Initialize and validate the shared LLM and VLM AsyncOpenAI singletons."""
-    global model_client, vlm_client
+    """Initialize and validate the shared unified multimodal LLM AsyncOpenAI singleton."""
+    global model_client
 
     await close_model_connection()
-
-    llm = create_llm_client()
-    if _has_distinct_vlm_config():
-        try:
-            vlm = create_vlm_client()
-        except Exception:
-            await llm.close()
-            raise
-    else:
-        vlm = llm
-
-    model_client = llm
-    vlm_client = vlm
+    model_client = create_llm_client()
 
 
 def get_llm_client() -> AsyncOpenAI:
-    """Return the shared LLM AsyncOpenAI client, initializing lazily if needed."""
+    """Return the shared unified multimodal LLM AsyncOpenAI client, initializing lazily if needed."""
     global model_client
     if model_client is None:
         model_client = create_llm_client()
     return model_client
 
 
-def get_vlm_client() -> AsyncOpenAI:
-    """Return the shared VLM AsyncOpenAI client (or LLM client when sharing config)."""
-    global vlm_client
-    if vlm_client is not None:
-        return vlm_client
-    if _has_distinct_vlm_config():
-        vlm_client = create_vlm_client()
-        return vlm_client
-    return get_llm_client()
-
-
 async def close_model_connection() -> None:
-    """Close shared LLM and VLM clients and clear their singletons."""
-    global model_client, vlm_client
+    """Close shared LLM client and clear its singleton reference."""
+    global model_client
     llm = model_client
-    vlm = vlm_client
     model_client = None
-    vlm_client = None
 
-    first_err: Exception | None = None
-    if vlm is not None and vlm is not llm:
-        try:
-            await vlm.close()
-        except Exception as exc:
-            first_err = exc
     if llm is not None:
-        try:
-            await llm.close()
-        except Exception as exc:
-            if first_err is None:
-                first_err = exc
-    if first_err is not None:
-        raise first_err
+        await llm.close()
+
+
+async def probe_model_vision_support(
+    model_name: str,
+    *,
+    client: AsyncOpenAI | None = None,
+    timeout: float = 10.0,
+) -> None:
+    """Verify that ``model_name`` accepts multimodal ``image_url`` blocks using a 1x1 PNG probe.
+
+    Raises ``VisionCapabilityError`` if the provider rejects the image input or fails validation.
+    """
+    cleaned_model = (model_name or "").strip()
+    if not cleaned_model:
+        raise VisionCapabilityError("Model name must not be empty for vision verification.")
+
+    active_client = client if client is not None else get_llm_client()
+    try:
+        await active_client.chat.completions.create(
+            model=cleaned_model,
+            temperature=0.0,
+            max_tokens=1,
+            timeout=timeout,
+            messages=[
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "ok"},
+                        {
+                            "type": "image_url",
+                            "image_url": {"url": _VISION_PROBE_PNG_DATA_URI},
+                        },
+                    ],
+                }
+            ],
+        )
+    except BadRequestError as exc:
+        raise VisionCapabilityError(
+            f"Model '{cleaned_model}' does not support vision/image inputs ({exc}). "
+            "Project Rem requires a vision-capable multimodal model as the primary LLM."
+        ) from exc
+    except Exception as exc:
+        raise VisionCapabilityError(
+            f"Vision verification failed for model '{cleaned_model}' "
+            f"({type(exc).__name__}: {exc})."
+        ) from exc
 
 
 def optional_reasoning_kwargs(reasoning_effort: str | None = None) -> dict[str, Any]:
@@ -180,7 +190,11 @@ def optional_reasoning_kwargs(reasoning_effort: str | None = None) -> dict[str, 
     Omitting the parameter when unset keeps calls 100% compatible with non-reasoning
     models and strict OpenAI-compatible servers (Ollama, llama.cpp, vLLM).
     """
-    effort = reasoning_effort if reasoning_effort is not None else settings.LLM_REASONING_EFFORT
+    effort = (
+        reasoning_effort
+        if reasoning_effort is not None
+        else get_runtime_config().models_active.llm_reasoning_effort
+    )
     if not effort:
         return {}
     cleaned = str(effort).strip().lower()
@@ -188,7 +202,7 @@ def optional_reasoning_kwargs(reasoning_effort: str | None = None) -> dict[str, 
 
 
 def _expanded_token_ceiling(current_max_tokens: int) -> int:
-    cap = max(1024, int(settings.LLM_STRUCTURED_MAX_TOKENS_CAP))
+    cap = max(1024, int(get_runtime_config().models_active.llm_structured_max_tokens_cap))
     return min(max(current_max_tokens * 3, 2048), cap)
 
 

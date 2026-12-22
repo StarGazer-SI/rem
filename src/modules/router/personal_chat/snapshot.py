@@ -19,13 +19,13 @@ from tenacity import (
 )
 
 from clients.openai_client import get_llm_client, optional_reasoning_kwargs
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from modules.model_memory.personal_chat.schema import MemoryTurnSummary
 from modules.router.personal_chat.multimodal import (
     DEFAULT_ATTACHMENT_PROMPT,
     build_multimodal_user_content,
     format_inline_documents_section,
-    select_multimodal_client_and_model,
 )
 from modules.router.personal_chat.schema import (
     RouterStreamEvent,
@@ -53,18 +53,20 @@ class SnapshotRouter:
     def __init__(
         self,
         model_name: str | None = None,
-        temperature: float = 0.3,
-        max_tokens: int = 1024,
-        timeout: float = 20.0,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
         client: AsyncOpenAI | None = None,
     ):
+        cfg = get_runtime_config()
+        snap_cfg = cfg.router_execution.snapshot
         self.client = client if client is not None else get_llm_client()
         self.model_name = (
-            model_name if model_name is not None else settings.MAIN_LLM_MODEL_NAME
+            model_name if model_name is not None else cfg.models_active.main_llm_model
         )
-        self.temperature = temperature
-        self.max_tokens = max_tokens
-        self.timeout = timeout
+        self.temperature = temperature if temperature is not None else snap_cfg.temperature
+        self.max_tokens = max_tokens if max_tokens is not None else snap_cfg.max_tokens
+        self.timeout = timeout if timeout is not None else snap_cfg.timeout_sec
 
     @retry(
         retry=retry_if_exception_type(
@@ -86,13 +88,8 @@ class SnapshotRouter:
         temperature: float = 0.3,
         has_images: bool = False,
     ) -> ChatCompletion:
-        active_client, active_model = select_multimodal_client_and_model(
-            self.client,
-            self.model_name,
-            has_images=has_images,
-        )
-        return await active_client.chat.completions.create(
-            model=active_model,
+        return await self.client.chat.completions.create(
+            model=self.model_name,
             temperature=temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,
@@ -123,13 +120,8 @@ class SnapshotRouter:
         temperature: float = 0.3,
         has_images: bool = False,
     ) -> Any:
-        active_client, active_model = select_multimodal_client_and_model(
-            self.client,
-            self.model_name,
-            has_images=has_images,
-        )
-        return await active_client.chat.completions.create(
-            model=active_model,
+        return await self.client.chat.completions.create(
+            model=self.model_name,
             temperature=temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,
@@ -181,11 +173,7 @@ class SnapshotRouter:
             request.query or DEFAULT_ATTACHMENT_PROMPT,
             request.inline_images,
         )
-        _, active_model = select_multimodal_client_and_model(
-            self.client,
-            self.model_name,
-            has_images=has_images,
-        )
+        active_model = self.model_name
 
         try:
             response = await self._chat(
@@ -246,11 +234,7 @@ class SnapshotRouter:
             request.query or DEFAULT_ATTACHMENT_PROMPT,
             request.inline_images,
         )
-        _, active_model = select_multimodal_client_and_model(
-            self.client,
-            self.model_name,
-            has_images=has_images,
-        )
+        active_model = self.model_name
         parts: list[str] = []
 
         try:

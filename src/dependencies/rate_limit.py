@@ -1,3 +1,4 @@
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from database.cache_session import get_async_cache
 from fastapi import Depends, Request
@@ -8,8 +9,8 @@ from exceptions.app_exception import TooManyRequestsException, UnauthorizedExcep
 
 
 def rate_limit_by_ip(
-    max_requests: int = 10,
-    window_sec: int = 60,
+    max_requests: int | None = None,
+    window_sec: int | None = None,
     verify_secret_header: bool = True,
 ):
     """Rate limit dependency that restricts client requests by IP address using Redis."""
@@ -17,7 +18,13 @@ def rate_limit_by_ip(
     async def dependency(
         request: Request,
         redis: aioredis.Redis = Depends(get_async_cache)
-    ):  
+    ):
+        rl_cfg = get_runtime_config().rate_limits
+        base_max = max_requests if max_requests is not None else rl_cfg.default_ip_max_requests
+        effective_max = max(1, int(round(base_max * rl_cfg.global_multiplier)))
+        effective_window = (
+            window_sec if window_sec is not None else rl_cfg.default_ip_window_sec
+        )
         if verify_secret_header:
             # check client's secret header value against server secret header for security
             secret_header = request.headers.get(settings.SECRET_HEADER_NAME, "xxx")
@@ -48,12 +55,12 @@ def rate_limit_by_ip(
 
             # Set TTL on the first request in the window
             if current_requests == 1:
-                await redis.expire(key, window_sec)
+                await redis.expire(key, effective_window)
 
             # If request limit is exceeded, raise TooManyRequestsException
-            if current_requests > max_requests:
+            if current_requests > effective_max:
                 ttl = await redis.ttl(key)
-                retry_after = ttl if ttl > 0 else window_sec
+                retry_after = ttl if ttl > 0 else effective_window
                 raise TooManyRequestsException(
                     message="Too many requests. Please try again later.",
                     error_code="RATE_LIMIT_EXCEEDED",
@@ -69,8 +76,8 @@ def rate_limit_by_ip(
 
 
 def rate_limit_by_user(
-    max_requests: int = 30,
-    window_sec: int = 60,
+    max_requests: int | None = None,
+    window_sec: int | None = None,
 ):
     """Rate limit dependency that restricts authenticated requests by user_id using Redis."""
 
@@ -78,6 +85,12 @@ def rate_limit_by_user(
         request: Request,
         redis: aioredis.Redis = Depends(get_async_cache)
     ):
+        rl_cfg = get_runtime_config().rate_limits
+        base_max = max_requests if max_requests is not None else rl_cfg.default_user_max_requests
+        effective_max = max(1, int(round(base_max * rl_cfg.global_multiplier)))
+        effective_window = (
+            window_sec if window_sec is not None else rl_cfg.default_user_window_sec
+        )
         user_id = getattr(request.state, "user_id", None)
         if not user_id:
             x_forwarded_for = request.headers.get("X-Forwarded-For")
@@ -97,11 +110,11 @@ def rate_limit_by_user(
             current_requests = await redis.incr(key)
 
             if current_requests == 1:
-                await redis.expire(key, window_sec)
+                await redis.expire(key, effective_window)
 
-            if current_requests > max_requests:
+            if current_requests > effective_max:
                 ttl = await redis.ttl(key)
-                retry_after = ttl if ttl > 0 else window_sec
+                retry_after = ttl if ttl > 0 else effective_window
                 raise TooManyRequestsException(
                     message="Too many requests. Please try again later.",
                     error_code="RATE_LIMIT_EXCEEDED",

@@ -32,6 +32,7 @@ from tenacity import (
 )
 
 from clients.qdrant_client import qdrant_client
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from modules.model_memory.personal_chat.schema import (
     MemoryRecordType,
@@ -478,7 +479,15 @@ class PersonalMemoryVectorStore:
                         filter=query_filter,
                     ),
                 ],
-                query=RrfQuery(rrf=Rrf(k=_RRF_K, weights=_RRF_WEIGHTS)),
+                query=RrfQuery(
+                    rrf=Rrf(
+                        k=get_runtime_config().rag_retrieval.memory_rrf_k,
+                        weights=[
+                            get_runtime_config().rag_retrieval.memory_rrf_dense_weight,
+                            get_runtime_config().rag_retrieval.memory_rrf_sparse_weight,
+                        ],
+                    )
+                ),
                 limit=limit,
                 with_payload=True,
                 with_vectors=False,

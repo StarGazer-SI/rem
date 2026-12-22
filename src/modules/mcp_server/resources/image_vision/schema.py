@@ -1,6 +1,6 @@
 from pydantic import BaseModel, Field
 
-from core.settings import settings
+from core.runtime_config import get_runtime_config
 
 
 class ValidatedVisionParams(BaseModel):
@@ -24,6 +24,6 @@ class InspectImageResponse(BaseModel):
         description="Grounded visual findings observed directly in the image.",
     )
     model_name: str = Field(
-        default_factory=lambda: settings.VLM_MODEL_NAME,
-        description="Vision-language model used to inspect the image.",
+        default_factory=lambda: get_runtime_config().models_active.main_llm_model,
+        description="Unified multimodal model used to inspect the image.",
     )

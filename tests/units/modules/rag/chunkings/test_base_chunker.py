@@ -217,7 +217,7 @@ async def test_describe_image_chunks_uses_create_vlm_client_and_closes_owned_cli
         created.append(client)
         return client
 
-    monkeypatch.setattr(base_mod, "create_vlm_client", _fake_create_vlm_client)
+    monkeypatch.setattr(base_mod, "create_llm_client", _fake_create_vlm_client)
 
     chunk = DocumentChunk(
         id=uuid4(),

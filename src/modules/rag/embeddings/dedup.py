@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from qdrant_client.http.models import FieldCondition, Filter, MatchValue
 
 from clients.qdrant_client import qdrant_client
+from core.runtime_config import get_runtime_config
 from modules.rag.embeddings.schema import EmbeddedChunk
 
 
@@ -38,13 +39,25 @@ class Deduplication:
         self,
         collection_name: str | None = None,
         vector_name: str | None = "dense",
-        similarity_threshold: float = 80.0,
-        sample_size: int = 8,
+        similarity_threshold: float | None = None,
+        sample_size: int | None = None,
     ):
         self.collection_name = collection_name
         self.vector_name = vector_name
-        self.similarity_threshold = similarity_threshold
-        self.sample_size = sample_size
+        self._explicit_similarity_threshold = similarity_threshold
+        self._explicit_sample_size = sample_size
+
+    @property
+    def similarity_threshold(self) -> float:
+        if self._explicit_similarity_threshold is not None:
+            return self._explicit_similarity_threshold
+        return get_runtime_config().rag_chunking.dedup_similarity_threshold
+
+    @property
+    def sample_size(self) -> int:
+        if self._explicit_sample_size is not None:
+            return self._explicit_sample_size
+        return get_runtime_config().rag_chunking.dedup_sample_size
 
 
     def _resolve_collection_name(self, collection_name: str | None = None) -> str:
@@ -183,10 +196,11 @@ class Deduplication:
 
         num_sampled = len(sampled)
         candidates: dict[str, dict[str, Any]] = {}
+        vec_weight = get_runtime_config().rag_chunking.dedup_vector_weight
         for doc_id_str, total_sim in score_sums.items():
             avg_sim = total_sim / num_sampled
             candidates[doc_id_str] = {
-                "content_score": avg_sim * 80.0,
+                "content_score": avg_sim * vec_weight,
                 "source": candidate_meta[doc_id_str]["source"],
                 "uploader": candidate_meta[doc_id_str]["uploader"],
             }
@@ -218,7 +232,10 @@ class Deduplication:
         if not incoming_stem or not stored_stem:
             return 0.0
 
-        return SequenceMatcher(None, incoming_stem, stored_stem).ratio() * 15.0
+        return (
+            SequenceMatcher(None, incoming_stem, stored_stem).ratio()
+            * get_runtime_config().rag_chunking.dedup_filename_weight
+        )
 
 
     def check_uploader_match(
@@ -230,7 +247,7 @@ class Deduplication:
         if not incoming_uploader or not stored_uploader:
             return 0.0
         if incoming_uploader.strip().lower() == stored_uploader.strip().lower():
-            return 5.0
+            return get_runtime_config().rag_chunking.dedup_uploader_weight
         return 0.0
 
 

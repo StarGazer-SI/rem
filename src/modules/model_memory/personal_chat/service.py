@@ -9,6 +9,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from clients.postgres_client import postgres_session
 from modules.model_memory.personal_chat.model import ConversationTopic, MemoryTurn
+from core.runtime_config import get_runtime_config
 from modules.model_memory.personal_chat.pruner import MemoryPrunerEngine
 from modules.model_memory.personal_chat.read_graph import build_memory_read_graph
 from modules.model_memory.personal_chat.repository import (
@@ -93,10 +94,12 @@ class PersonalMemoryService:
         cache_utils: MaintainCacheKeyUtils | None = None,
         read_graph: Any | None = None,
         write_graph: Any | None = None,
-        lock_ttl_sec: int = MEMORY_WRITE_LOCK_TTL_SEC,
-        lock_retry_attempts: int = 3,
-        lock_retry_delay_sec: float = 0.25,
+        lock_ttl_sec: int | None = None,
+        lock_retry_attempts: int | None = None,
+        lock_retry_delay_sec: float | None = None,
     ) -> None:
+        cfg = get_runtime_config()
+        m_cfg = cfg.memory_config
         self._session_factory = session_factory
         self._vector_store = vector_store
         self._drift_engine = drift_engine
@@ -105,9 +108,23 @@ class PersonalMemoryService:
         self._cache_utils = cache_utils
         self._read_graph = read_graph
         self._write_graph = write_graph
-        self.lock_ttl_sec = lock_ttl_sec
-        self.lock_retry_attempts = max(1, lock_retry_attempts)
-        self.lock_retry_delay_sec = max(0.0, lock_retry_delay_sec)
+        self.lock_ttl_sec = (
+            lock_ttl_sec
+            if lock_ttl_sec is not None
+            else cfg.cache_ttls.memory_write_lock_ttl_sec
+        )
+        resolved_attempts = (
+            lock_retry_attempts
+            if lock_retry_attempts is not None
+            else m_cfg.lock_retry_attempts
+        )
+        resolved_delay = (
+            lock_retry_delay_sec
+            if lock_retry_delay_sec is not None
+            else m_cfg.lock_retry_delay_sec
+        )
+        self.lock_retry_attempts = max(1, resolved_attempts)
+        self.lock_retry_delay_sec = max(0.0, resolved_delay)
 
     # ------------------------------------------------------------------
     # Lazy Infrastructure Accessors

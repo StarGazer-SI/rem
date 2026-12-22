@@ -29,6 +29,7 @@ from tenacity import (
 
 from clients.openai_client import get_llm_client, parse_structured_completion
 from clients.web_search_client import is_web_search_available
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from modules.model_memory.personal_chat.schema import (
     ConversationMemoryPort,
@@ -151,10 +152,10 @@ class QueryRouter:
     def __init__(
         self,
         model_name: str | None = None,
-        temperature: float = 0.0,
-        max_tokens: int = 1024,
-        timeout: float = 20.0,
-        min_snapshot_confidence: float = 0.70,
+        temperature: float | None = None,
+        max_tokens: int | None = None,
+        timeout: float | None = None,
+        min_snapshot_confidence: float | None = None,
         client: AsyncOpenAI | None = None,
         snapshot_router: SnapshotRouter | None = None,
         single_step_router: SingleStepRouter | None = None,
@@ -163,11 +164,18 @@ class QueryRouter:
         memory_service: ConversationMemoryPort | None = None,
         checkpointer: BaseCheckpointSaver | None = None,
     ):
-        self.model_name = model_name or settings.resolved_router_model_name
-        self.temperature = temperature
-        self.max_tokens = max_tokens
-        self.timeout = timeout
-        self.min_snapshot_confidence = max(0.0, min(1.0, float(min_snapshot_confidence)))
+        cfg = get_runtime_config()
+        qr_cfg = cfg.router_execution.query_router
+        self.model_name = model_name or cfg.models_active.resolved_router_model
+        self.temperature = temperature if temperature is not None else qr_cfg.temperature
+        self.max_tokens = max_tokens if max_tokens is not None else qr_cfg.max_tokens
+        self.timeout = timeout if timeout is not None else qr_cfg.timeout_sec
+        resolved_conf = (
+            min_snapshot_confidence
+            if min_snapshot_confidence is not None
+            else qr_cfg.min_snapshot_confidence
+        )
+        self.min_snapshot_confidence = max(0.0, min(1.0, float(resolved_conf)))
         self.client = client if client is not None else get_llm_client()
         self._snapshot_router = snapshot_router
         self._single_step_router = single_step_router

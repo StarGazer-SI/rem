@@ -6,6 +6,7 @@ from fastapi.params import Depends as DependsParam
 import redis.asyncio as aioredis
 
 from clients.redis_client import redis_client
+from core.runtime_config import get_runtime_config
 from database.cache_session import get_async_cache
 from core.settings import settings
 
@@ -65,12 +66,25 @@ class MaintainCacheKeyUtils:
 
 
     async def record_failed_login(
-        self, ip: str, username: str, window_sec: int = 900, max_attempts: int = 5
+        self,
+        ip: str,
+        username: str,
+        window_sec: int | None = None,
+        max_attempts: int | None = None,
     ) -> bool:
         """
         Record a failed login attempt for (IP, Username) pair in Redis.
         Returns True if threshold reached and lockout key was created.
         """
+        ttl_cfg = get_runtime_config().cache_ttls
+        window_sec = (
+            window_sec if window_sec is not None else ttl_cfg.failed_login_window_sec
+        )
+        max_attempts = (
+            max_attempts
+            if max_attempts is not None
+            else ttl_cfg.failed_login_max_attempts
+        )
         count_key = self.get_failed_login_count_key(ip, username)
         block_key = self.get_failed_login_block_key(ip, username)
         try:
@@ -202,9 +216,14 @@ class MaintainCacheKeyUtils:
         self,
         conversation_id: str | UUID,
         lock_token: str,
-        ttl_sec: int = MEMORY_WRITE_LOCK_TTL_SEC,
+        ttl_sec: int | None = None,
     ) -> bool:
         """Acquire a short-lived NX EX lock for background summarization."""
+        ttl_sec = (
+            ttl_sec
+            if ttl_sec is not None
+            else get_runtime_config().cache_ttls.memory_write_lock_ttl_sec
+        )
         key = self.get_memory_write_lock_key(conversation_id)
         try:
             acquired = await self.async_cache.set(
@@ -240,9 +259,14 @@ class MaintainCacheKeyUtils:
         focus_topic_payload: dict | None,
         recent_turns_payload: list[dict],
         turn_payload: dict | None = None,
-        ttl_sec: int = MEMORY_HOT_CACHE_TTL_SEC,
+        ttl_sec: int | None = None,
     ) -> None:
         """Atomically refresh focus topic, recent turns, and latest turn detail with mandatory TTL."""
+        ttl_sec = (
+            ttl_sec
+            if ttl_sec is not None
+            else get_runtime_config().cache_ttls.memory_hot_cache_ttl_sec
+        )
         focus_key = self.get_memory_focus_topic_key(conversation_id)
         recent_key = self.get_memory_recent_turns_key(conversation_id)
         try:
@@ -309,9 +333,14 @@ class MaintainCacheKeyUtils:
         self,
         conversation_id: str | UUID,
         turns: list[dict],
-        ttl_sec: int = MEMORY_HOT_CACHE_TTL_SEC,
+        ttl_sec: int | None = None,
     ) -> None:
         """Batch-cache individual TurnDetail payloads in Redis with mandatory TTL."""
+        ttl_sec = (
+            ttl_sec
+            if ttl_sec is not None
+            else get_runtime_config().cache_ttls.memory_hot_cache_ttl_sec
+        )
         valid_turns = [t for t in turns if isinstance(t, dict) and t.get("turn_id")]
         if not valid_turns:
             return
@@ -379,9 +408,14 @@ class MaintainCacheKeyUtils:
         self,
         document_id: str | UUID,
         payload: dict,
-        ttl_sec: int = ATTACHMENT_PREVIEW_CACHE_TTL_SEC,
+        ttl_sec: int | None = None,
     ) -> None:
         """Store fast-extracted preview payload in Redis with mandatory TTL."""
+        ttl_sec = (
+            ttl_sec
+            if ttl_sec is not None
+            else get_runtime_config().cache_ttls.attachment_preview_cache_ttl_sec
+        )
         cache = self.async_cache
         if cache is None:
             return
@@ -440,9 +474,14 @@ class MaintainCacheKeyUtils:
         self,
         document_id: str | UUID,
         payload: dict,
-        ttl_sec: int = DOC_MANIFEST_CACHE_TTL_SEC,
+        ttl_sec: int | None = None,
     ) -> None:
         """Cache compact document manifest with mandatory TTL."""
+        ttl_sec = (
+            ttl_sec
+            if ttl_sec is not None
+            else get_runtime_config().cache_ttls.doc_manifest_cache_ttl_sec
+        )
         cache = self.async_cache
         if cache is None:
             return

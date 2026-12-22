@@ -1,4 +1,5 @@
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -42,11 +43,40 @@ class TestAppLifespan:
                 events.append("seed_internal_mcp")
                 return SimpleNamespace(slug="internal-mcp")
 
+        class FakeSystemConfigRepository:
+            def __init__(self, db):
+                self.db = db
+
+            async def load_effective_entries_map(self):
+                events.append("hydrate_runtime_config")
+                return 0, {}
+
+            async def get_max_version(self) -> int:
+                return 0
+
         monkeypatch.setattr(main_module.settings, "ENABLE_LANGGRAPH_CHECKPOINTER", True)
         monkeypatch.setattr(main_module.settings, "ENABLE_QDRANT", True)
         monkeypatch.setattr(main_module.settings, "ENABLE_S3", True)
+        monkeypatch.setattr(
+            main_module.runtime_config_store,
+            "stop_background_sync",
+            record("stop_runtime_config_sync"),
+        )
         monkeypatch.setattr(main_module.settings, "ENABLE_REDIS", True)
         monkeypatch.setattr(main_module.settings, "ENABLE_DUCKDB", True)
+        monkeypatch.setattr(main_module.settings, "SYSTEM_CONFIG_SEED_PATH", None)
+        monkeypatch.setattr(main_module.settings, "LLM_VALIDATE_VISION_ON_STARTUP", False)
+        monkeypatch.setattr(main_module, "SystemConfigRepository", FakeSystemConfigRepository)
+        monkeypatch.setattr(
+            main_module.runtime_config_store,
+            "start_background_sync",
+            AsyncMock(),
+        )
+        monkeypatch.setattr(
+            main_module.runtime_config_store,
+            "stop_background_sync",
+            record("stop_runtime_config_sync"),
+        )
         monkeypatch.setattr(
             main_module, "init_postgres_client", record("init_postgres")
         )
@@ -129,6 +159,7 @@ class TestAppLifespan:
                 "init_redis",
                 "init_duckdb",
                 "init_models",
+                "hydrate_runtime_config",
                 "init_embedder",
                 "seed_internal_mcp",
                 "mcp_lifespan_enter",
@@ -143,10 +174,12 @@ class TestAppLifespan:
             "init_redis",
             "init_duckdb",
             "init_models",
+            "hydrate_runtime_config",
             "init_embedder",
             "seed_internal_mcp",
             "mcp_lifespan_enter",
             "mcp_lifespan_exit",
+            "stop_runtime_config_sync",
             "shutdown_agent_runs",
             "close_s3",
             "close_qdrant",
@@ -201,10 +234,33 @@ class TestAppLifespan:
             async def __aexit__(self, exc_type, exc, tb) -> None:
                 return None
 
+        class FakeSystemConfigRepository:
+            def __init__(self, db):
+                self.db = db
+
+            async def load_effective_entries_map(self):
+                return 0, {}
+
+            async def get_max_version(self) -> int:
+                return 0
+
         monkeypatch.setattr(main_module.settings, "ENABLE_LANGGRAPH_CHECKPOINTER", True)
         monkeypatch.setattr(main_module.settings, "RERANKER_ENABLED", True)
         monkeypatch.setattr(main_module.settings, "RERANKER_BACKEND", "litellm_rerank")
         monkeypatch.setattr(main_module.settings, "RERANKER_CALIBRATE_ON_STARTUP", True)
+        monkeypatch.setattr(main_module.settings, "SYSTEM_CONFIG_SEED_PATH", None)
+        monkeypatch.setattr(main_module.settings, "LLM_VALIDATE_VISION_ON_STARTUP", False)
+        monkeypatch.setattr(main_module, "SystemConfigRepository", FakeSystemConfigRepository)
+        monkeypatch.setattr(
+            main_module.runtime_config_store,
+            "start_background_sync",
+            AsyncMock(),
+        )
+        monkeypatch.setattr(
+            main_module.runtime_config_store,
+            "stop_background_sync",
+            AsyncMock(),
+        )
         monkeypatch.setattr(main_module, "init_postgres_client", record("init_postgres"))
         monkeypatch.setattr(
             main_module,
@@ -293,6 +349,11 @@ class TestAppLifespan:
         monkeypatch.setattr(main_module.settings, "ENABLE_QDRANT", True)
         monkeypatch.setattr(main_module.settings, "ENABLE_S3", True)
         monkeypatch.setattr(
+            main_module.runtime_config_store,
+            "stop_background_sync",
+            record("stop_runtime_config_sync"),
+        )
+        monkeypatch.setattr(
             main_module, "init_postgres_client", record("init_postgres")
         )
         monkeypatch.setattr(
@@ -344,6 +405,7 @@ class TestAppLifespan:
             "sync_rbac_enums",
             "init_qdrant",
             "init_s3_fail",
+            "stop_runtime_config_sync",
             "shutdown_agent_runs",
             "close_s3",
             "close_qdrant",
@@ -394,11 +456,40 @@ class TestAppLifespan:
                 events.append("seed_internal_mcp")
                 return SimpleNamespace(slug="internal-mcp")
 
+        class FakeSystemConfigRepository:
+            def __init__(self, db):
+                self.db = db
+
+            async def load_effective_entries_map(self):
+                events.append("hydrate_runtime_config")
+                return 0, {}
+
+            async def get_max_version(self) -> int:
+                return 0
+
         monkeypatch.setattr(main_module.settings, "ENABLE_LANGGRAPH_CHECKPOINTER", True)
         monkeypatch.setattr(main_module.settings, "ENABLE_QDRANT", True)
         monkeypatch.setattr(main_module.settings, "ENABLE_S3", True)
+        monkeypatch.setattr(
+            main_module.runtime_config_store,
+            "stop_background_sync",
+            record("stop_runtime_config_sync"),
+        )
         monkeypatch.setattr(main_module.settings, "ENABLE_REDIS", True)
         monkeypatch.setattr(main_module.settings, "ENABLE_DUCKDB", True)
+        monkeypatch.setattr(main_module.settings, "SYSTEM_CONFIG_SEED_PATH", None)
+        monkeypatch.setattr(main_module.settings, "LLM_VALIDATE_VISION_ON_STARTUP", False)
+        monkeypatch.setattr(main_module, "SystemConfigRepository", FakeSystemConfigRepository)
+        monkeypatch.setattr(
+            main_module.runtime_config_store,
+            "start_background_sync",
+            AsyncMock(),
+        )
+        monkeypatch.setattr(
+            main_module.runtime_config_store,
+            "stop_background_sync",
+            record("stop_runtime_config_sync"),
+        )
         monkeypatch.setattr(
             main_module, "init_postgres_client", record("init_postgres")
         )
@@ -483,10 +574,12 @@ class TestAppLifespan:
             "init_redis",
             "init_duckdb",
             "init_models",
+            "hydrate_runtime_config",
             "init_embedder",
             "seed_internal_mcp",
             "mcp_lifespan_enter",
             "mcp_lifespan_exit",
+            "stop_runtime_config_sync",
             "shutdown_agent_runs",
             "close_s3",
             "close_qdrant_fail",
@@ -568,12 +661,36 @@ class TestCapabilityTogglesAndReadiness:
                 events.append("seed_internal_mcp")
                 return SimpleNamespace(slug="internal-mcp")
 
+        class FakeSystemConfigRepository:
+            def __init__(self, db):
+                self.db = db
+
+            async def load_effective_entries_map(self):
+                events.append("hydrate_runtime_config")
+                return 0, {}
+
+            async def get_max_version(self) -> int:
+                return 0
+
         monkeypatch.setattr(main_module.settings, "ENABLE_LANGGRAPH_CHECKPOINTER", False)
         monkeypatch.setattr(main_module.settings, "ENABLE_QDRANT", False)
         monkeypatch.setattr(main_module.settings, "ENABLE_S3", False)
         monkeypatch.setattr(main_module.settings, "ENABLE_REDIS", False)
         monkeypatch.setattr(main_module.settings, "ENABLE_DUCKDB", False)
         monkeypatch.setattr(main_module.settings, "RERANKER_CALIBRATE_ON_STARTUP", False)
+        monkeypatch.setattr(main_module.settings, "SYSTEM_CONFIG_SEED_PATH", None)
+        monkeypatch.setattr(main_module.settings, "LLM_VALIDATE_VISION_ON_STARTUP", False)
+        monkeypatch.setattr(main_module, "SystemConfigRepository", FakeSystemConfigRepository)
+        monkeypatch.setattr(
+            main_module.runtime_config_store,
+            "start_background_sync",
+            AsyncMock(),
+        )
+        monkeypatch.setattr(
+            main_module.runtime_config_store,
+            "stop_background_sync",
+            AsyncMock(),
+        )
 
         monkeypatch.setattr(main_module, "init_postgres_client", record("init_postgres"))
         monkeypatch.setattr(
@@ -618,6 +735,7 @@ class TestCapabilityTogglesAndReadiness:
                 "init_postgres",
                 "sync_rbac_enums",
                 "init_models",
+                "hydrate_runtime_config",
                 "init_embedder",
                 "seed_internal_mcp",
                 "mcp_enter",
@@ -638,25 +756,45 @@ class TestCapabilityTogglesAndReadiness:
         monkeypatch.setattr(main_module.settings, "ENABLE_QDRANT", True)
         monkeypatch.setattr(main_module.settings, "ENABLE_S3", True)
         monkeypatch.setattr(main_module.settings, "ENABLE_DUCKDB", True)
+        main_module.runtime_config_store.apply_overrides(
+            version=1,
+            overrides={},
+            hydrated=True,
+        )
 
         transport = ASGITransport(app=main_module.app)
-        async with AsyncClient(transport=transport, base_url="http://test") as client:
-            res_ok = await client.get("/ready")
-            assert res_ok.status_code == 200
-            body_ok = res_ok.json()
-            assert body_ok["status"] == "ready"
-            assert all(v["status"] == "ok" for v in body_ok["checks"].values())
+        try:
+            async with AsyncClient(transport=transport, base_url="http://test") as client:
+                res_ok = await client.get("/ready")
+                assert res_ok.status_code == 200
+                body_ok = res_ok.json()
+                assert body_ok["status"] == "ready"
+                assert body_ok["checks"]["runtime_config"] == {"status": "ok", "version": 1}
+                assert all(v["status"] == "ok" for v in body_ok["checks"].values())
 
-            # Disabled optional backend reports "disabled" and keeps 200 ready
-            monkeypatch.setattr(main_module.settings, "ENABLE_DUCKDB", False)
-            res_partial = await client.get("/ready")
-            assert res_partial.status_code == 200
-            assert res_partial.json()["checks"]["duckdb"]["status"] == "disabled"
+                # Disabled optional backend reports "disabled" and keeps 200 ready
+                monkeypatch.setattr(main_module.settings, "ENABLE_DUCKDB", False)
+                res_partial = await client.get("/ready")
+                assert res_partial.status_code == 200
+                assert res_partial.json()["checks"]["duckdb"]["status"] == "disabled"
 
-            # Enabled backend failure produces 503 not_ready
-            mock_qdrant_client.get_collections.side_effect = RuntimeError("Qdrant down")
-            res_fail = await client.get("/ready")
-            assert res_fail.status_code == 503
-            body_fail = res_fail.json()
-            assert body_fail["status"] == "not_ready"
-            assert body_fail["checks"]["qdrant"]["status"] == "error"
+                # Unhydrated runtime_config store produces 503 not_ready (D17 Orchestrator gate)
+                main_module.runtime_config_store.reset_to_defaults()
+                res_unhydrated = await client.get("/ready")
+                assert res_unhydrated.status_code == 503
+                assert res_unhydrated.json()["checks"]["runtime_config"]["status"] == "error"
+
+                # Restore hydration and verify backend failure produces 503 not_ready
+                main_module.runtime_config_store.apply_overrides(
+                    version=1,
+                    overrides={},
+                    hydrated=True,
+                )
+                mock_qdrant_client.get_collections.side_effect = RuntimeError("Qdrant down")
+                res_fail = await client.get("/ready")
+                assert res_fail.status_code == 503
+                body_fail = res_fail.json()
+                assert body_fail["status"] == "not_ready"
+                assert body_fail["checks"]["qdrant"]["status"] == "error"
+        finally:
+            main_module.runtime_config_store.reset_to_defaults()

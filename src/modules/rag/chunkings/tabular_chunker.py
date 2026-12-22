@@ -21,6 +21,7 @@ from openpyxl.worksheet.worksheet import Worksheet
 from PIL import Image, UnidentifiedImageError
 
 from clients.duckdb_client import duckdb_client, duckdb_write_cursor
+from core.runtime_config import get_runtime_config
 from core.settings import settings
 from database.s3_service import S3StorageService
 from modules.rag.chunkings.base import BaseChunker, ImageTask
@@ -62,8 +63,8 @@ class TabularChunker(BaseChunker):
         self,
         path: Path | str | None = None,
         source: str | None = None,
-        max_tokens: int = 512,
-        small_table_row_limit: int = 25,
+        max_tokens: int | None = None,
+        small_table_row_limit: int | None = None,
         table_format: Literal["markdown", "html"] = "markdown",
         recalc_formulas: bool = True,
         resolve_foreign_keys: bool = True,
@@ -72,8 +73,13 @@ class TabularChunker(BaseChunker):
         tokenizer_encoding: str | None = None,
     ):
         super().__init__(path=path, source=source)
-        self.max_tokens = max_tokens
-        self.small_table_row_limit = small_table_row_limit
+        c_cfg = get_runtime_config().rag_chunking
+        self.max_tokens = max_tokens if max_tokens is not None else c_cfg.tabular_max_tokens
+        self.small_table_row_limit = (
+            small_table_row_limit
+            if small_table_row_limit is not None
+            else c_cfg.tabular_small_table_row_limit
+        )
         self.table_format = table_format
         self.recalc_formulas = recalc_formulas
         self.resolve_foreign_keys = resolve_foreign_keys
