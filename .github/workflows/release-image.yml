@@ -45,25 +45,98 @@ jobs:
           name: tier0-manifest
           path: tier0-manifest.json
 
-  build-and-push:
+  # Build natively on amd64 and arm64 runners in parallel (ZERO slow QEMU emulation)
+  build-by-arch:
     needs: manifest-and-checks
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - flavor: slim
             preload_models: "false"
-            tag_suffix: ""
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - flavor: slim
+            preload_models: "false"
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
           - flavor: offline
             preload_models: "true"
-            tag_suffix: "-offline"
+            platform: linux/amd64
+            arch: amd64
+            runner: ubuntu-latest
+          - flavor: offline
+            preload_models: "true"
+            platform: linux/arm64
+            arch: arm64
+            runner: ubuntu-24.04-arm
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
+      - name: Free disk space on runner for ML images
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc || true
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push native ${{ matrix.platform }} image (${{ matrix.flavor }})
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: ${{ matrix.platform }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=true
+          build-args: |
+            PRELOAD_MODELS=${{ matrix.preload_models }}
+            PRELOAD_DUCKDB_HTTPFS=true
+          cache-from: type=gha,scope=rem-${{ matrix.flavor }}-${{ matrix.arch }}
+          cache-to: type=gha,mode=min,scope=rem-${{ matrix.flavor }}-${{ matrix.arch }}
+
+      - name: Export image digest artifact
+        run: |
+          mkdir -p /tmp/digests
+          digest="${{ steps.build.outputs.digest }}"
+          touch "/tmp/digests/${digest#sha256:}"
+
+      - name: Upload digest
+        uses: actions/upload-artifact@v4
+        with:
+          name: digests-${{ matrix.flavor }}-${{ matrix.arch }}
+          path: /tmp/digests/*
+          if-no-files-found: error
+          retention-days: 1
+
+  merge-manifests:
+    needs: build-by-arch
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavor: slim
+            tag_suffix: ""
+          - flavor: offline
+            tag_suffix: "-offline"
+    steps:
+      - name: Download arch digests (${{ matrix.flavor }})
+        uses: actions/download-artifact@v4
+        with:
+          path: /tmp/digests
+          pattern: digests-${{ matrix.flavor }}-*
+          merge-multiple: true
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v3
@@ -88,28 +161,26 @@ jobs:
             type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event.inputs.tag != '' }}
 
-      - name: Build and push multi-arch server image (${{ matrix.flavor }})
-        id: build
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: ./Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          build-args: |
-            PRELOAD_MODELS=${{ matrix.preload_models }}
-            PRELOAD_DUCKDB_HTTPFS=true
-          cache-from: type=gha,scope=rem-${{ matrix.flavor }}
-          cache-to: type=gha,mode=max,scope=rem-${{ matrix.flavor }}
-          provenance: true
-          sbom: true
+      - name: Create and push multi-arch manifest list (${{ matrix.flavor }})
+        id: merge
+        working-directory: /tmp/digests
+        run: |
+          set -euo pipefail
+          TAGS=$(echo "${{ steps.meta.outputs.tags }}" | tr '\n' ' ')
+          TAG_ARGS=""
+          for t in $TAGS; do
+            TAG_ARGS="$TAG_ARGS -t $t"
+          done
+          SOURCES=$(printf "${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}@sha256:%s " *)
+          docker buildx imagetools create $TAG_ARGS $SOURCES
+          FIRST_TAG=$(echo "$TAGS" | awk '{print $1}')
+          DIGEST=$(docker buildx imagetools inspect "$FIRST_TAG" --format '{{json .Manifest.Digest}}' | tr -d '"')
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
 
       - name: Attest build provenance
         if: github.event.repository.private == false
         uses: actions/attest-build-provenance@v2
         with:
           subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          subject-digest: ${{ steps.build.outputs.digest }}
+          subject-digest: ${{ steps.merge.outputs.digest }}
           push-to-registry: true
