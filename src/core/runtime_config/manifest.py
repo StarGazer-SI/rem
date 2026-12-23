@@ -8,6 +8,12 @@ from typing import Any
 
 from pydantic import SecretStr
 
+from core.runtime_config.labels import (
+    enrich_json_schema_labels,
+    get_section_display_meta,
+    get_tier0_env_label,
+    get_tier0_group_label,
+)
 from core.runtime_config.sections import SECTION_REGISTRY
 from core.settings import Settings, settings as default_settings
 
@@ -336,7 +342,9 @@ def build_config_manifest() -> dict[str, Any]:
         tier0_entries.append(
             {
                 "env_var": spec.env_var,
+                "label": get_tier0_env_label(spec.env_var),
                 "group": spec.group,
+                "group_label": get_tier0_group_label(spec.group),
                 "type": annotation,
                 "default": _serialize_default(raw_default, is_secret=spec.is_secret),
                 "is_secret": spec.is_secret,
@@ -350,13 +358,21 @@ def build_config_manifest() -> dict[str, Any]:
 
     tier1_sections: dict[str, Any] = {}
     for key, descriptor in SECTION_REGISTRY.items():
+        sec_meta = get_section_display_meta(key)
         tier1_sections[key] = {
             "section": key,
+            "label": sec_meta.label,
+            "category": sec_meta.category,
+            "tags": list(sec_meta.tags),
             "risk_tier": descriptor.risk_tier.value,
             "description": descriptor.description,
             "tier0_bridged_fields": dict(descriptor.tier0_bridged_fields),
             "tier_minus_1_defaults": descriptor.model_cls().model_dump(mode="json"),
-            "json_schema": descriptor.model_cls.model_json_schema(),
+            "json_schema": enrich_json_schema_labels(
+                descriptor.model_cls.model_json_schema(),
+                section_label=sec_meta.label,
+                section_description=descriptor.description,
+            ),
         }
 
     return {
@@ -391,7 +407,9 @@ def build_tier0_locked_status(
         items.append(
             {
                 "env_var": spec.env_var,
+                "label": get_tier0_env_label(spec.env_var),
                 "group": spec.group,
+                "group_label": get_tier0_group_label(spec.group),
                 "value": display_value,
                 "configured": configured,
                 "is_secret": spec.is_secret,
@@ -403,6 +421,36 @@ def build_tier0_locked_status(
             }
         )
     return items
+
+
+def build_tier0_env_export(
+    *,
+    env_settings: Settings | None = None,
+) -> tuple[dict[str, Any], list[str]]:
+    """Build a portable, secret-safe snapshot of Tier 0 environment configuration.
+
+    Returns ``(environment_map, redacted_secret_env_vars)`` where non-secret env vars
+    contain their active values and configured secrets are never leaked in plaintext.
+    """
+    active = env_settings if env_settings is not None else default_settings
+    env_map: dict[str, Any] = {}
+    redacted_secrets: list[str] = []
+
+    for spec in TIER_0_SPECS:
+        if spec.env_var in TIER_MINUS_1_EXCLUDED_SETTINGS:
+            continue
+        raw_val = getattr(active, spec.env_var, None)
+        if spec.is_secret:
+            if isinstance(raw_val, SecretStr):
+                is_set = Settings.get_secret(raw_val) is not None
+            else:
+                is_set = bool(str(raw_val).strip()) if raw_val is not None else False
+            if is_set:
+                redacted_secrets.append(spec.env_var)
+            continue
+        env_map[spec.env_var] = raw_val
+
+    return env_map, redacted_secrets
 
 
 def main(argv: list[str] | None = None) -> int:

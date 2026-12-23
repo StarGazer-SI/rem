@@ -1,8 +1,19 @@
+from core.runtime_config.labels import (
+    CONFIG_SOURCE_LABELS,
+    RISK_TIER_LABELS,
+    enrich_json_schema_labels,
+    get_field_display_meta,
+    get_section_display_meta,
+    get_tier0_env_label,
+    get_tier0_group_label,
+    humanize_config_key,
+)
 from core.runtime_config.manifest import (
     MANIFEST_SCHEMA_VERSION,
     TIER_0_SPECS,
     TIER_MINUS_1_EXCLUDED_SETTINGS,
     build_config_manifest,
+    build_tier0_env_export,
     build_tier0_locked_status,
 )
 from core.runtime_config.sections import (
@@ -48,6 +59,7 @@ from core.runtime_config.store import (
 __all__ = [
     "AgentGuardrailsConfig",
     "CONFIG_INVALIDATION_CHANNEL",
+    "CONFIG_SOURCE_LABELS",
     "CacheTtlsConfig",
     "ChildLabourerExecConfig",
     "CoAuthorExecConfig",
@@ -62,6 +74,7 @@ __all__ = [
     "MultiStepExecConfig",
     "PricingModelsConfig",
     "QueryRouterExecConfig",
+    "RISK_TIER_LABELS",
     "RagChunkingConfig",
     "RagRerankerConfig",
     "RagRetrievalConfig",
@@ -79,10 +92,17 @@ __all__ = [
     "TIER_MINUS_1_EXCLUDED_SETTINGS",
     "build_config_manifest",
     "build_runtime_bundle",
+    "build_tier0_env_export",
     "build_tier0_locked_status",
     "deep_merge_dict",
+    "enrich_json_schema_labels",
+    "get_field_display_meta",
     "get_runtime_config",
     "get_runtime_config_snapshot",
+    "get_section_display_meta",
+    "get_tier0_env_label",
+    "get_tier0_group_label",
+    "humanize_config_key",
     "pin_runtime_config",
     "resolve_section_with_provenance",
     "runtime_config_store",
