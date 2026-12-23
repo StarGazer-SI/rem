@@ -30,6 +30,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 FROM python:3.13-slim AS runtime
 
 ARG PRELOAD_MODELS=false
+ARG PRELOAD_DUCKDB_HTTPFS=true
 
 WORKDIR /app
 
@@ -76,12 +77,18 @@ ENV PATH="/app/.venv/bin:$PATH" \
 
 USER appuser
 
-# Optional air-gapped build hook: bake tiktoken + FastEmbed BM25 caches into the image
+# Preload DuckDB httpfs extension so DUCKDB_BACKEND=s3_parquet works without runtime downloads
+RUN if [ "$PRELOAD_DUCKDB_HTTPFS" = "true" ]; then \
+        python -c "import duckdb; c = duckdb.connect(':memory:'); c.execute('INSTALL httpfs'); c.close()"; \
+    fi
+
+# Optional air-gapped build hook: bake tiktoken + FastEmbed BM25 + Docling artifacts into the image
 RUN if [ "$PRELOAD_MODELS" = "true" ]; then \
-        python -c "import tiktoken; tiktoken.get_encoding('cl100k_base'); from fastembed.sparse.sparse_text_embedding import SparseTextEmbedding; SparseTextEmbedding(model_name='Qdrant/bm25', cache_dir='/app/.cache/fastembed')"; \
+        python -c "from pathlib import Path; import tiktoken; tiktoken.get_encoding('cl100k_base'); from fastembed.sparse.sparse_text_embedding import SparseTextEmbedding; SparseTextEmbedding(model_name='Qdrant/bm25', cache_dir='/app/.cache/fastembed'); from docling.utils.model_downloader import download_models; download_models(output_dir=Path('/app/.cache/docling'))"; \
     fi
 
 EXPOSE 8000
+STOPSIGNAL SIGTERM
 
 HEALTHCHECK --interval=15s --timeout=5s --start-period=20s --retries=5 \
     CMD python -c "import os, urllib.request; port = os.getenv('PORT', '8000'); urllib.request.urlopen(f'http://127.0.0.1:{port}/health', timeout=3)"

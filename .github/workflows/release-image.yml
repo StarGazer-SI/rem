@@ -1,0 +1,114 @@
+name: Release Server Image & Config Manifest
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional image tag override (defaults to git ref name)"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+  attestations: write
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  manifest-and-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Sync dependencies
+        run: uv sync --locked
+
+      - name: Export Tier 0/1 JSON Schema manifest
+        run: |
+          uv run python -m core.runtime_config.manifest --format json --output tier0-manifest.json
+          python3 -c "import json; m=json.load(open('tier0-manifest.json')); assert m['schema_version']=='1.0.0'; assert len(m['tier0_env_vars'])>0; assert len(m['tier_minus_1_excluded_env_vars'])>0"
+
+      - name: Upload tier0-manifest.json artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: tier0-manifest
+          path: tier0-manifest.json
+
+  build-and-push:
+    needs: manifest-and-checks
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - flavor: slim
+            preload_models: "false"
+            tag_suffix: ""
+          - flavor: offline
+            preload_models: "true"
+            tag_suffix: "-offline"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          flavor: |
+            suffix=${{ matrix.tag_suffix }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=raw,value=latest,enable={{is_default_branch}}
+            type=raw,value=${{ github.event.inputs.tag }},enable=${{ github.event.inputs.tag != '' }}
+
+      - name: Build and push multi-arch server image (${{ matrix.flavor }})
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          build-args: |
+            PRELOAD_MODELS=${{ matrix.preload_models }}
+            PRELOAD_DUCKDB_HTTPFS=true
+          cache-from: type=gha,scope=rem-${{ matrix.flavor }}
+          cache-to: type=gha,mode=max,scope=rem-${{ matrix.flavor }}
+          provenance: true
+          sbom: true
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
