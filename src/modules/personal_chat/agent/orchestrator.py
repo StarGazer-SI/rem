@@ -16,7 +16,7 @@ from core.settings import settings
 from exceptions.app_exception import ConflictException, NotFoundException
 from modules.coworkspace.latex import normalize_latex_markdown
 from modules.mcp_server.registry.repository import MCPRegistryRepository
-from modules.mcp_server.registry.service import MCPRegistryService
+from modules.mcp_server.registry.service import MCPRegistryService, humanize_tool_name
 from modules.model_memory.personal_chat.schema import MemoryWriteRequest
 from modules.model_memory.personal_chat.service import PersonalMemoryService
 from modules.personal_chat.agent.attachment_loader import (
@@ -191,7 +191,7 @@ def _step_to_response(step: AgentStep) -> AgentStepResponse:
         step_index=step.step_index,
         step_type=step.step_type,
         mcp_tool_id=step.mcp_tool_id,
-        tool_name=step.tool_name,
+        tool_display_name=humanize_tool_name(step.tool_name) if step.tool_name else None,
         status=step.status,
         input_payload=dict(step.input_payload or {}),
         output_payload=dict(step.output_payload) if step.output_payload else None,
@@ -1550,6 +1550,7 @@ class ChatOrchestratorService:
                         tool_name=hil_tool_name,
                         input_payload=hil_args if isinstance(hil_args, dict) else {},
                     )
+                    friendly_hil_label = humanize_tool_name(hil_tool_name)
                     hil_row = await agent_repo.create_hil_approval(
                         run_id=run_id,
                         step_id=hil_step.id,
@@ -1558,7 +1559,7 @@ class ChatOrchestratorService:
                         action_type=str(raw_hil_cp.get("action_type") or "mcp_tool_call"),
                         action_summary=str(
                             raw_hil_cp.get("action_summary")
-                            or f"Approve execution of `{hil_tool_name or 'action'}`"
+                            or f"Approve execution of {friendly_hil_label}"
                         ),
                         proposed_payload={
                             "tool_name": hil_tool_name,

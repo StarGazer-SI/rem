@@ -33,6 +33,8 @@ EXPECTED_PHASE_1_TABLES = {
     "agent.hil_approvals",
     "mcp.mcp_servers",
     "mcp.mcp_tools",
+    "mcp.mcp_server_assignments",
+    "mcp.mcp_tool_assignments",
     "mcp.user_mcp_connections",
     "mcp.user_tool_policies",
 }

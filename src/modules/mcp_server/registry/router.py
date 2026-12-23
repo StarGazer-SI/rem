@@ -10,13 +10,16 @@ from modules.mcp_server.registry.schema import (
     CreateMCPConnectionRequest,
     CreateMCPServerRequest,
     DeleteMCPResourceResponse,
+    MCPServerAssignmentsResponse,
     MCPServerDetailResponse,
     MCPServerListResponse,
+    MCPToolAssignmentsResponse,
     MCPToolDetailResponse,
     SyncToolsResponse,
     UpdateMCPConnectionRequest,
     UpdateMCPServerRequest,
     UpdateMCPToolRequest,
+    UpsertMCPAssignmentsRequest,
     UpsertUserToolPolicyRequest,
     UserCatalogResponse,
     UserMCPConnectionDetailResponse,
@@ -68,6 +71,24 @@ async def list_admin_mcp_servers(
     service: MCPRegistryService = Depends(),
 ) -> MCPServerListResponse:
     return await service.list_servers()
+
+
+@router.get(
+    "/api/private/admin/mcp/servers/{server_id}",
+    summary="Admin: Get one registered MCP server with its tools and assignment counts",
+    status_code=status.HTTP_200_OK,
+    response_model=MCPServerDetailResponse,
+    dependencies=[
+        Depends(require_user_profile_and_get_id),
+        Depends(require_permission(SystemPermission.MCP_SERVER_READ)),
+        Depends(rate_limit_by_user(max_requests=60, window_sec=60)),
+    ],
+)
+async def get_admin_mcp_server(
+    server_id: UUID,
+    service: MCPRegistryService = Depends(),
+) -> MCPServerDetailResponse:
+    return await service.get_server_detail(server_id=server_id)
 
 
 @router.patch(
@@ -127,7 +148,7 @@ async def sync_mcp_server_tools(
 
 @router.patch(
     "/api/private/admin/mcp/tools/{tool_id}",
-    summary="Admin: Configure tool risk tier, HIL default, permission gate, or global toggle",
+    summary="Admin: Configure tool risk tier, HIL default, access scope, permission gate, or global toggle",
     status_code=status.HTTP_200_OK,
     response_model=MCPToolDetailResponse,
     dependencies=[
@@ -142,6 +163,137 @@ async def update_mcp_tool(
     service: MCPRegistryService = Depends(),
 ) -> MCPToolDetailResponse:
     return await service.update_tool(tool_id=tool_id, payload=payload)
+
+
+# =====================================================================
+# Admin Distribution Assignments — Users & Roles (Server & Tool Level)
+# =====================================================================
+
+
+@router.get(
+    "/api/private/admin/mcp/servers/{server_id}/assignments",
+    summary="Admin: List individual users and roles assigned to an MCP server",
+    status_code=status.HTTP_200_OK,
+    response_model=MCPServerAssignmentsResponse,
+    dependencies=[
+        Depends(require_user_profile_and_get_id),
+        Depends(require_permission(SystemPermission.MCP_SERVER_READ)),
+        Depends(rate_limit_by_user(max_requests=60, window_sec=60)),
+    ],
+)
+async def list_mcp_server_assignments(
+    server_id: UUID,
+    service: MCPRegistryService = Depends(),
+) -> MCPServerAssignmentsResponse:
+    return await service.list_server_assignments(server_id=server_id)
+
+
+@router.put(
+    "/api/private/admin/mcp/servers/{server_id}/assignments",
+    summary="Admin: Assign an MCP server to specific users and/or roles",
+    status_code=status.HTTP_200_OK,
+    response_model=MCPServerAssignmentsResponse,
+    dependencies=[
+        Depends(require_permission(SystemPermission.MCP_SERVER_UPDATE)),
+        Depends(rate_limit_by_user(max_requests=30, window_sec=60)),
+    ],
+)
+async def upsert_mcp_server_assignments(
+    server_id: UUID,
+    payload: UpsertMCPAssignmentsRequest,
+    admin_user_id: UUID = Depends(require_user_profile_and_get_id),
+    service: MCPRegistryService = Depends(),
+) -> MCPServerAssignmentsResponse:
+    return await service.upsert_server_assignments(
+        server_id=server_id,
+        admin_user_id=admin_user_id,
+        payload=payload,
+    )
+
+
+@router.delete(
+    "/api/private/admin/mcp/servers/{server_id}/assignments/{assignment_id}",
+    summary="Admin: Revoke one user or role assignment from an MCP server",
+    status_code=status.HTTP_200_OK,
+    response_model=DeleteMCPResourceResponse,
+    dependencies=[
+        Depends(require_user_profile_and_get_id),
+        Depends(require_permission(SystemPermission.MCP_SERVER_UPDATE)),
+        Depends(rate_limit_by_user(max_requests=30, window_sec=60)),
+    ],
+)
+async def delete_mcp_server_assignment(
+    server_id: UUID,
+    assignment_id: UUID,
+    service: MCPRegistryService = Depends(),
+) -> DeleteMCPResourceResponse:
+    return await service.delete_server_assignment(
+        server_id=server_id,
+        assignment_id=assignment_id,
+    )
+
+
+@router.get(
+    "/api/private/admin/mcp/tools/{tool_id}/assignments",
+    summary="Admin: List individual users and roles assigned to an individual MCP tool",
+    status_code=status.HTTP_200_OK,
+    response_model=MCPToolAssignmentsResponse,
+    dependencies=[
+        Depends(require_user_profile_and_get_id),
+        Depends(require_permission(SystemPermission.MCP_TOOL_READ)),
+        Depends(rate_limit_by_user(max_requests=60, window_sec=60)),
+    ],
+)
+async def list_mcp_tool_assignments(
+    tool_id: UUID,
+    service: MCPRegistryService = Depends(),
+) -> MCPToolAssignmentsResponse:
+    return await service.list_tool_assignments(tool_id=tool_id)
+
+
+@router.put(
+    "/api/private/admin/mcp/tools/{tool_id}/assignments",
+    summary="Admin: Assign an individual MCP tool to specific users and/or roles",
+    status_code=status.HTTP_200_OK,
+    response_model=MCPToolAssignmentsResponse,
+    dependencies=[
+        Depends(require_permission(SystemPermission.MCP_TOOL_UPDATE)),
+        Depends(rate_limit_by_user(max_requests=30, window_sec=60)),
+    ],
+)
+async def upsert_mcp_tool_assignments(
+    tool_id: UUID,
+    payload: UpsertMCPAssignmentsRequest,
+    admin_user_id: UUID = Depends(require_user_profile_and_get_id),
+    service: MCPRegistryService = Depends(),
+) -> MCPToolAssignmentsResponse:
+    return await service.upsert_tool_assignments(
+        tool_id=tool_id,
+        admin_user_id=admin_user_id,
+        payload=payload,
+    )
+
+
+@router.delete(
+    "/api/private/admin/mcp/tools/{tool_id}/assignments/{assignment_id}",
+    summary="Admin: Revoke one user or role assignment from an individual MCP tool",
+    status_code=status.HTTP_200_OK,
+    response_model=DeleteMCPResourceResponse,
+    dependencies=[
+        Depends(require_user_profile_and_get_id),
+        Depends(require_permission(SystemPermission.MCP_TOOL_UPDATE)),
+        Depends(rate_limit_by_user(max_requests=30, window_sec=60)),
+    ],
+)
+async def delete_mcp_tool_assignment(
+    tool_id: UUID,
+    assignment_id: UUID,
+    service: MCPRegistryService = Depends(),
+) -> DeleteMCPResourceResponse:
+    return await service.delete_tool_assignment(
+        tool_id=tool_id,
+        assignment_id=assignment_id,
+    )
 
 
 # =====================================================================

@@ -47,6 +47,7 @@ Authorization: Bearer {{accessToken}}
   "transport": "streamable_http",
   "endpointUrl": "https://mcp.jira.example.com/mcp",
   "authType": "bearer_token",
+  "accessScope": "assigned_only",
   "isActive": true
 }
 
@@ -93,10 +94,11 @@ Authorization: Bearer {{accessToken}}
 
 
 ###
-# 5. Admin: Configure Tool Risk Tier, HIL Default & RBAC Gate (Private - MCP_TOOL_UPDATE)
+# 5. Admin: Configure Tool Risk Tier, HIL Default, Access Scope & RBAC Gate (Private - MCP_TOOL_UPDATE)
 # `riskLevel`: read_only | write | destructive
 # `defaultApprovalMode`: auto_approve | require_hil (destructive tools forbid auto_approve -> 400).
-# Expected: HTTP 200 OK.
+# `accessScope`: shared_default | assigned_only
+# Expected: HTTP 200 OK (response exposes human-friendly `displayName`, never internal `toolName`).
 PATCH {{host}}/api/private/admin/mcp/tools/{{sampleToolId}}
 Content-Type: application/json
 X-Header: {{secret_header_value}}
@@ -105,8 +107,66 @@ Authorization: Bearer {{accessToken}}
 {
   "riskLevel": "read_only",
   "defaultApprovalMode": "auto_approve",
+  "accessScope": "shared_default",
   "isEnabledGlobally": true
 }
+
+
+###
+# 5a. Admin: Get Single MCP Server With Tools & Assignment Counts (Private - MCP_SERVER_READ)
+# Expected: HTTP 200 OK.
+GET {{host}}/api/private/admin/mcp/servers/{{serverId}}
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+
+###
+# 5b. Admin: Assign MCP Server to Specific Users and/or Roles (Private - MCP_SERVER_UPDATE)
+# `mode`: "replace" (exact set) | "add" (append idempotently)
+# Expected: HTTP 200 OK.
+# @name assignServer
+PUT {{host}}/api/private/admin/mcp/servers/{{serverId}}/assignments
+Content-Type: application/json
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+{
+  "mode": "replace",
+  "userIds": [],
+  "roleIds": []
+}
+
+
+###
+# 5c. Admin: List MCP Server Assignments (Private - MCP_SERVER_READ)
+# Expected: HTTP 200 OK.
+GET {{host}}/api/private/admin/mcp/servers/{{serverId}}/assignments
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+
+###
+# 5d. Admin: Assign Individual MCP Tool to Specific Users and/or Roles (Private - MCP_TOOL_UPDATE)
+# Allows cherry-picking specific tools inside a shared or assigned_only server.
+# Expected: HTTP 200 OK.
+PUT {{host}}/api/private/admin/mcp/tools/{{sampleToolId}}/assignments
+Content-Type: application/json
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
+
+{
+  "mode": "replace",
+  "userIds": [],
+  "roleIds": []
+}
+
+
+###
+# 5e. Admin: List Individual MCP Tool Assignments (Private - MCP_TOOL_READ)
+# Expected: HTTP 200 OK.
+GET {{host}}/api/private/admin/mcp/tools/{{sampleToolId}}/assignments
+X-Header: {{secret_header_value}}
+Authorization: Bearer {{accessToken}}
 
 
 # ==============================================================================

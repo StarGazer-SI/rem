@@ -84,14 +84,14 @@ class ResumeRunRequest(BaseSchema):
 
 
 class AgentStepResponse(BaseSchema):
-    """Serialized audit trace for one discrete RAG, tool, subagent, or doc step."""
+    """Serialized audit trace for one discrete RAG, tool, subagent, or doc step (no internal tool_name)."""
 
     id: UUID
     run_id: UUID
     step_index: int
     step_type: StepType
     mcp_tool_id: UUID | None = None
-    tool_name: str | None = None
+    tool_display_name: str | None = None
     status: StepStatus
     input_payload: dict[str, Any] = Field(default_factory=dict)
     output_payload: dict[str, Any] | None = None
@@ -180,7 +180,7 @@ class CancelRunResponse(BaseSchema):
 
 
 class HILApprovalResponse(BaseSchema):
-    """Durable Human-in-the-Loop approval checkpoint waiting for user decision."""
+    """Durable Human-in-the-Loop approval checkpoint waiting for user decision (no internal tool_name)."""
 
     id: UUID
     run_id: UUID
@@ -189,7 +189,7 @@ class HILApprovalResponse(BaseSchema):
     owner_user_id: UUID
     action_type: str
     action_summary: str
-    tool_name: str | None = None
+    tool_display_name: str | None = None
     proposed_payload: dict[str, Any] = Field(default_factory=dict)
     status: HILStatus
     user_feedback: str | None = None

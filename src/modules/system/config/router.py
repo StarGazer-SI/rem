@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from typing import Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
@@ -111,7 +112,7 @@ async def list_system_config_history(
 
 @router.get(
     "/api/private/admin/system/config/export",
-    summary="Export active Tier 1 overrides as portable JSON for GitOps or backup",
+    summary="Export effective runtime configuration, DB overrides, and secret-safe environment snapshot as JSON",
     status_code=status.HTTP_200_OK,
     response_model=ConfigExportResponse,
     dependencies=[
@@ -120,9 +121,13 @@ async def list_system_config_history(
     ],
 )
 async def export_system_config(
+    scope: Literal["effective", "overrides"] = Query(
+        default="effective",
+        description="'effective' exports all active sections (DB > .env > defaults); 'overrides' exports DB overrides only.",
+    ),
     service: SystemConfigService = Depends(),
 ) -> ConfigExportResponse:
-    return await service.export_config()
+    return await service.export_config(scope=scope)
 
 
 @router.post(

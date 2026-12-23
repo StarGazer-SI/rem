@@ -11,6 +11,7 @@ from exceptions.app_exception import (
     ForbiddenException,
     NotFoundException,
 )
+from modules.mcp_server.registry.service import humanize_tool_name
 from modules.personal_chat.agent.model import (
     HILApproval,
     HILStatus,
@@ -129,9 +130,12 @@ def parse_natural_language_hil_decision(
 
 def _approval_to_response(row: HILApproval) -> HILApprovalResponse:
     payload = dict(row.proposed_payload or {})
-    tool_name = payload.get("tool_name")
-    if not isinstance(tool_name, str) or not tool_name.strip():
-        tool_name = None
+    raw_tool_name = payload.pop("tool_name", None)
+    tool_display_name = (
+        humanize_tool_name(raw_tool_name)
+        if isinstance(raw_tool_name, str) and raw_tool_name.strip()
+        else None
+    )
     return HILApprovalResponse(
         id=row.id,
         run_id=row.run_id,
@@ -140,7 +144,7 @@ def _approval_to_response(row: HILApproval) -> HILApprovalResponse:
         owner_user_id=row.owner_user_id,
         action_type=row.action_type,
         action_summary=row.action_summary,
-        tool_name=tool_name,
+        tool_display_name=tool_display_name,
         proposed_payload=payload,
         status=row.status,
         user_feedback=row.user_feedback,
@@ -396,12 +400,13 @@ class HILApprovalService:
                     owner_user_id,
                     gated_tool_name,
                 )
+                friendly_tool_label = humanize_tool_name(gated_tool_name)
                 await agent_repo.update_run(
                     run_id=run.id,
                     updates={
                         "status": RunStatus.FAILED,
                         "error_message": (
-                            f"Permission for tool '{gated_tool_name}' was revoked "
+                            f"Permission for tool '{friendly_tool_label}' was revoked "
                             "or its MCP server was deactivated before HIL resume."
                         ),
                         "completed_at": datetime.now(timezone.utc),
@@ -412,7 +417,7 @@ class HILApprovalService:
                     updates={
                         "status": MessageStatus.FAILED,
                         "content": (
-                            f"Approval blocked: your permission to run `{gated_tool_name}` "
+                            f"Approval blocked: your access to {friendly_tool_label} "
                             "was revoked or its MCP server is no longer active."
                         ),
                     },
@@ -425,7 +430,7 @@ class HILApprovalService:
                 await db.commit()
                 raise ForbiddenException(
                     message=(
-                        f"Permission for tool '{gated_tool_name}' was revoked "
+                        f"Access to tool '{friendly_tool_label}' was revoked "
                         "or its MCP server is inactive."
                     ),
                     error_code="MCP_TOOL_PERMISSION_REVOKED",

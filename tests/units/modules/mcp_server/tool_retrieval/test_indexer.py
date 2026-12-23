@@ -45,7 +45,7 @@ def _make_catalog_item(
         tool_id=tool_id or str(uuid4()),
         server_id=server_id or str(uuid4()),
         server_slug="builtin-mcp",
-        server_name="Built-in RAG & Memory Tools",
+        server_name="Built-in MCP Tools",
         tool_name=tool_name,
         display_name=display_name,
         description=description,
@@ -79,7 +79,7 @@ def test_retrieval_card_includes_description_and_param_names_without_field_descr
     item = _make_catalog_item()
     card = build_tool_retrieval_card(item)
 
-    assert "Tool: inspect_image (Inspect Image Asset) | Server: Built-in RAG & Memory Tools" in card
+    assert "Tool: inspect_image (Inspect Image Asset) | Server: Built-in MCP Tools" in card
     assert "Description: Visually inspect an S3 image, chart, or architecture diagram." in card
     assert "Inputs: asset_key, question" in card
     assert "BOILERPLATE_FIELD_DESCRIPTION_SHOULD_NOT_BE_INDEXED" not in card
@@ -336,7 +336,7 @@ async def test_registry_service_triggers_indexer_on_seed_update_and_delete() -> 
     server = SimpleNamespace(
         id=srv_id,
         slug=BUILTIN_MCP_SLUG,
-        name="Built-in RAG & Memory Tools",
+        name="Built-in MCP Tools",
         server_type=MCPServerType.INTERNAL,
         transport=MCPTransport.IN_PROCESS,
         endpoint_url=None,

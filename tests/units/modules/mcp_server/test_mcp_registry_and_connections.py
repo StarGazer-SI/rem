@@ -15,9 +15,11 @@ from exceptions.app_exception import (
     ConflictException,
     ForbiddenException,
     InternalServerException,
+    NotFoundException,
 )
 from modules.mcp_server.crypto import MCPCredentialCipher, validate_mcp_endpoint_url
 from modules.mcp_server.model import (
+    MCPAccessScope,
     MCPApprovalMode,
     MCPAuthType,
     MCPConnectionStatus,
@@ -30,13 +32,16 @@ from modules.mcp_server.registry.schema import (
     CreateMCPConnectionRequest,
     CreateMCPServerRequest,
     UpdateMCPToolRequest,
+    UpsertMCPAssignmentsRequest,
     UpsertUserToolPolicyRequest,
     UserMCPConnectionResponse,
 )
 from modules.mcp_server.registry.service import (
     BUILTIN_MCP_SLUG,
     MCPRegistryService,
+    humanize_tool_name,
 )
+from modules.personal_chat.agent.schema import AgentStepResponse, HILApprovalResponse
 from shares.rbac_enums import RoleName, SystemPermission
 
 
@@ -52,23 +57,28 @@ def _make_tool(
     *,
     server_id: UUID,
     tool_name: str,
+    display_name: str | None = None,
     risk_level: MCPToolRisk = MCPToolRisk.READ_ONLY,
     default_approval_mode: MCPApprovalMode = MCPApprovalMode.AUTO_APPROVE,
     required_permission: SimpleNamespace | None = None,
+    access_scope: MCPAccessScope = MCPAccessScope.SHARED_DEFAULT,
     is_enabled_globally: bool = True,
+    assignments: list[SimpleNamespace] | None = None,
 ) -> SimpleNamespace:
     ts = _now()
     return SimpleNamespace(
         id=uuid4(),
         server_id=server_id,
         tool_name=tool_name,
-        display_name=tool_name.replace("_", " ").title(),
-        description=f"Tool {tool_name}",
+        display_name=display_name or humanize_tool_name(tool_name),
+        description=f"Tool {humanize_tool_name(tool_name)}",
         input_schema={"type": "object", "properties": {}},
         risk_level=risk_level,
         default_approval_mode=default_approval_mode,
         required_permission_id=required_permission.id if required_permission else None,
         required_permission=required_permission,
+        access_scope=access_scope,
+        assignments=assignments if assignments is not None else [],
         is_enabled_globally=is_enabled_globally,
         created_at=ts,
         updated_at=ts,
@@ -84,8 +94,10 @@ def _make_server(
     endpoint_url: str | None = "https://mcp.example.com/sse",
     auth_type: MCPAuthType = MCPAuthType.API_KEY,
     required_permission: SimpleNamespace | None = None,
+    access_scope: MCPAccessScope = MCPAccessScope.SHARED_DEFAULT,
     is_active: bool = True,
     tools: list[SimpleNamespace] | None = None,
+    assignments: list[SimpleNamespace] | None = None,
 ) -> SimpleNamespace:
     ts = _now()
     return SimpleNamespace(
@@ -101,6 +113,8 @@ def _make_server(
         required_permission_id=required_permission.id if required_permission else None,
         required_permission=required_permission,
         registered_by_user_id=uuid4(),
+        access_scope=access_scope,
+        assignments=assignments if assignments is not None else [],
         is_active=is_active,
         last_synced_at=ts,
         tools=tools if tools is not None else [],
@@ -178,6 +192,18 @@ def _make_mock_repo() -> MagicMock:
     repo.create_user_connection = AsyncMock()
     repo.upsert_user_tool_policy = AsyncMock()
     repo.get_user_tool_policy = AsyncMock(return_value=None)
+    repo.get_existing_user_ids = AsyncMock(return_value=set())
+    repo.get_existing_role_ids = AsyncMock(return_value=set())
+    repo.list_user_role_ids = AsyncMock(return_value=set())
+    repo.list_effective_assignments_for_user = AsyncMock(return_value=(set(), set()))
+    repo.list_server_assignments = AsyncMock(return_value=[])
+    repo.upsert_server_assignments = AsyncMock(return_value=[])
+    repo.get_server_assignment_by_id = AsyncMock(return_value=None)
+    repo.delete_server_assignment = AsyncMock()
+    repo.list_tool_assignments = AsyncMock(return_value=[])
+    repo.upsert_tool_assignments = AsyncMock(return_value=[])
+    repo.get_tool_assignment_by_id = AsyncMock(return_value=None)
+    repo.delete_tool_assignment = AsyncMock()
     return repo
 
 
@@ -212,7 +238,11 @@ def test_openapi_routes_and_zero_secret_fields_in_responses() -> None:
         "/api/private/admin/mcp/servers",
         "/api/private/admin/mcp/servers/{server_id}",
         "/api/private/admin/mcp/servers/{server_id}/sync-tools",
+        "/api/private/admin/mcp/servers/{server_id}/assignments",
+        "/api/private/admin/mcp/servers/{server_id}/assignments/{assignment_id}",
         "/api/private/admin/mcp/tools/{tool_id}",
+        "/api/private/admin/mcp/tools/{tool_id}/assignments",
+        "/api/private/admin/mcp/tools/{tool_id}/assignments/{assignment_id}",
         "/api/private/mcp/catalog",
         "/api/private/mcp/connections",
         "/api/private/mcp/connections/{connection_id}",
@@ -237,6 +267,30 @@ def test_openapi_routes_and_zero_secret_fields_in_responses() -> None:
         "oauth_tokens",
     }
     assert props.isdisjoint(forbidden_secret_fields)
+
+    # Verify client-facing MCP & Agent DTOs NEVER expose raw internal tool_name / toolName
+    tool_props = set(schema["components"]["schemas"]["MCPToolResponse"]["properties"].keys())
+    assert "displayName" in tool_props
+    assert "accessScope" in tool_props
+    assert "toolName" not in tool_props
+    assert "tool_name" not in tool_props
+
+    policy_props = set(
+        schema["components"]["schemas"]["UserToolPolicyResponse"]["properties"].keys()
+    )
+    assert "displayName" in policy_props
+    assert "toolName" not in policy_props
+    assert "tool_name" not in policy_props
+
+    step_props = set(AgentStepResponse.model_json_schema(by_alias=True)["properties"].keys())
+    assert "toolDisplayName" in step_props
+    assert "toolName" not in step_props
+    assert "tool_name" not in step_props
+
+    hil_props = set(HILApprovalResponse.model_json_schema(by_alias=True)["properties"].keys())
+    assert "toolDisplayName" in hil_props
+    assert "toolName" not in hil_props
+    assert "tool_name" not in hil_props
 
 
 # =====================================================================
@@ -375,7 +429,7 @@ async def test_seed_internal_mcp_syncs_builtin_tools() -> None:
     repo = _make_mock_repo()
     builtin_server = _make_server(
         slug=BUILTIN_MCP_SLUG,
-        name="Built-in RAG & Memory Tools",
+        name="Built-in MCP Tools",
         server_type=MCPServerType.INTERNAL,
         transport=MCPTransport.IN_PROCESS,
         endpoint_url=None,
@@ -482,7 +536,10 @@ async def test_user_catalog_hides_unauthorized_servers_and_tools() -> None:
     catalog = await service.get_user_catalog(user_id=uuid4())
     assert len(catalog.servers) == 1
     assert catalog.servers[0].server.slug == "jira-cloud"
-    assert [t.tool_name for t in catalog.servers[0].tools] == ["jira_search"]
+    assert [t.display_name for t in catalog.servers[0].tools] == ["Jira Search"]
+    dumped_catalog = catalog.model_dump(by_alias=True)
+    assert "jira_search" not in str(dumped_catalog)
+    assert "toolName" not in str(dumped_catalog)
 
 
 @pytest.mark.asyncio
@@ -832,3 +889,297 @@ async def test_sync_server_tools_uses_concrete_external_transport_and_indexes() 
     assert len(captured_targets) == 1
     assert isinstance(captured_targets[0], StreamableHttpTransport)
     indexer.upsert_tools.assert_awaited_once()
+
+
+# =====================================================================
+# 7. Distributed Tools: Server + Tool Level (Users & Roles) & Privacy
+# =====================================================================
+
+
+@pytest.mark.asyncio
+async def test_register_server_defaults_external_to_assigned_only_and_internal_to_shared() -> None:
+    repo = _make_mock_repo()
+    created_scopes: list[MCPAccessScope] = []
+
+    async def _capture_create(**kwargs):
+        created_scopes.append(kwargs["access_scope"])
+        return _make_server(
+            slug=kwargs["slug"],
+            name=kwargs["name"],
+            server_type=kwargs["server_type"],
+            transport=kwargs["transport"],
+            endpoint_url=kwargs["endpoint_url"],
+            auth_type=kwargs["auth_type"],
+            access_scope=kwargs["access_scope"],
+        )
+
+    repo.create_server.side_effect = _capture_create
+    service = MCPRegistryService(
+        repo=repo,
+        rbac_service=_make_rbac_service(),
+        cipher=MCPCredentialCipher(encryption_key=Fernet.generate_key().decode("utf-8")),
+    )
+
+    ext_resp = await service.register_server(
+        admin_user_id=uuid4(),
+        payload=CreateMCPServerRequest(
+            slug="hubspot-crm",
+            name="HubSpot CRM",
+            server_type=MCPServerType.PROVIDER,
+            transport=MCPTransport.STREAMABLE_HTTP,
+            endpoint_url="https://mcp.hubspot.example.com/mcp",
+            auth_type=MCPAuthType.BEARER_TOKEN,
+        ),
+    )
+    assert ext_resp.server.access_scope == MCPAccessScope.ASSIGNED_ONLY
+
+    int_resp = await service.register_server(
+        admin_user_id=uuid4(),
+        payload=CreateMCPServerRequest(
+            slug="internal-extra",
+            name="Internal Extra",
+            server_type=MCPServerType.INTERNAL,
+            transport=MCPTransport.IN_PROCESS,
+            auth_type=MCPAuthType.NONE,
+        ),
+    )
+    assert int_resp.server.access_scope == MCPAccessScope.SHARED_DEFAULT
+    assert created_scopes == [
+        MCPAccessScope.ASSIGNED_ONLY,
+        MCPAccessScope.SHARED_DEFAULT,
+    ]
+
+
+@pytest.mark.asyncio
+async def test_distributed_server_and_tool_assignments_for_users_and_roles() -> None:
+    alice_id = uuid4()
+    bob_id = uuid4()
+    carol_id = uuid4()
+    eng_role_id = uuid4()
+    key = Fernet.generate_key().decode("utf-8")
+    cipher = MCPCredentialCipher(encryption_key=key, key_version="v1")
+    enc_creds, _ = cipher.encrypt_credentials({"api_key": "shared-test-key"})
+
+    # 1. Built-in shared server with 1 shared tool + 1 restricted tool (`assigned_only`)
+    builtin_srv = _make_server(
+        slug=BUILTIN_MCP_SLUG,
+        name="Built-in MCP Tools",
+        server_type=MCPServerType.INTERNAL,
+        transport=MCPTransport.IN_PROCESS,
+        endpoint_url=None,
+        auth_type=MCPAuthType.NONE,
+        access_scope=MCPAccessScope.SHARED_DEFAULT,
+    )
+    t_shared = _make_tool(
+        server_id=builtin_srv.id,
+        tool_name="expand_chunk_context",
+        display_name="Expand Chunk Context",
+        access_scope=MCPAccessScope.SHARED_DEFAULT,
+    )
+    t_restricted_builtin = _make_tool(
+        server_id=builtin_srv.id,
+        tool_name="web_search",
+        display_name="Native Web Search",
+        access_scope=MCPAccessScope.ASSIGNED_ONLY,
+    )
+    builtin_srv.tools = [t_shared, t_restricted_builtin]
+
+    # 2. External Jira server (`assigned_only`) with 1 shared-with-server tool + 1 tool-restricted tool
+    jira_srv = _make_server(
+        slug="jira-cloud",
+        name="Jira Cloud",
+        auth_type=MCPAuthType.API_KEY,
+        access_scope=MCPAccessScope.ASSIGNED_ONLY,
+    )
+    t_jira_search = _make_tool(
+        server_id=jira_srv.id,
+        tool_name="jira_search",
+        display_name="Jira Search",
+        access_scope=MCPAccessScope.SHARED_DEFAULT,
+    )
+    t_jira_delete = _make_tool(
+        server_id=jira_srv.id,
+        tool_name="jira_delete_issue",
+        display_name="Jira Delete Issue",
+        risk_level=MCPToolRisk.DESTRUCTIVE,
+        default_approval_mode=MCPApprovalMode.REQUIRE_HIL,
+        access_scope=MCPAccessScope.ASSIGNED_ONLY,
+    )
+    jira_srv.tools = [t_jira_search, t_jira_delete]
+
+    repo = _make_mock_repo()
+    repo.list_servers.return_value = [builtin_srv, jira_srv]
+    repo.get_server_by_id.return_value = jira_srv
+
+    rbac = _make_rbac_service(
+        roles=[RoleName.STAFF_USER.value],
+        permissions=[SystemPermission.MCP_TOOL_EXECUTE.value],
+    )
+    service = MCPRegistryService(repo=repo, rbac_service=rbac, cipher=cipher)
+
+    # --- Case A: Bob (no server or tool assignments) ---
+    # Gets ONLY the shared built-in tool; Jira is completely hidden and cannot connect!
+    repo.list_user_role_ids.return_value = set()
+    repo.list_effective_assignments_for_user.return_value = (set(), set())
+    repo.list_user_connections.return_value = []
+
+    bob_catalog = await service.get_user_catalog(user_id=bob_id)
+    assert [item.server.slug for item in bob_catalog.servers] == [BUILTIN_MCP_SLUG]
+    assert [t.display_name for t in bob_catalog.servers[0].tools] == ["Expand Chunk Context"]
+    assert "expand_chunk_context" not in str(bob_catalog.model_dump(by_alias=True))
+
+    with pytest.raises(ForbiddenException) as bob_conn_exc:
+        await service.create_connection(
+            user_id=bob_id,
+            payload=CreateMCPConnectionRequest(
+                server_id=jira_srv.id,
+                api_key=SecretStr("bob-key"),
+            ),
+        )
+    assert bob_conn_exc.value.error_code == "MCP_SERVER_NOT_ASSIGNED"
+
+    # --- Case B: Alice (assigned Jira server via custom Engineering role, plus web_search tool) ---
+    # Gets Jira Search (inherited from server grant), NOT Jira Delete Issue (tool is assigned_only)
+    alice_jira_conn = _make_connection(
+        user_id=alice_id,
+        server=jira_srv,
+        encrypted_credentials=enc_creds,
+    )
+    repo.list_user_role_ids.return_value = {eng_role_id}
+    repo.list_effective_assignments_for_user.return_value = (
+        {jira_srv.id},
+        {t_restricted_builtin.id},
+    )
+    repo.list_user_connections.return_value = [alice_jira_conn]
+
+    alice_resolved = await service.resolve_user_tools(user_id=alice_id)
+    assert alice_resolved.allowed_tool_names == {
+        "expand_chunk_context",
+        "web_search",
+        "jira_search",
+    }
+
+    # --- Case C: Instant revocation — Alice loses Jira server assignment while connection stays CONNECTED ---
+    repo.list_effective_assignments_for_user.return_value = (set(), set())
+    alice_revoked = await service.resolve_user_tools(user_id=alice_id)
+    assert alice_revoked.allowed_tool_names == {"expand_chunk_context"}
+    assert jira_srv.id not in alice_revoked.server_credentials
+
+    # --- Case D: Carol (NO Jira server assignment, ONLY cherry-picked `jira_delete_issue` tool) ---
+    # Carol sees Jira in catalog with ONLY Jira Delete Issue and executes ONLY that tool (with HIL)
+    carol_jira_conn = _make_connection(
+        user_id=carol_id,
+        server=jira_srv,
+        encrypted_credentials=enc_creds,
+    )
+    repo.list_effective_assignments_for_user.return_value = (
+        set(),
+        {t_jira_delete.id},
+    )
+    repo.list_user_connections.return_value = [carol_jira_conn]
+
+    carol_catalog = await service.get_user_catalog(user_id=carol_id)
+    jira_cat = next(i for i in carol_catalog.servers if i.server.slug == "jira-cloud")
+    assert [t.display_name for t in jira_cat.tools] == ["Jira Delete Issue"]
+
+    carol_resolved = await service.resolve_user_tools(user_id=carol_id)
+    assert carol_resolved.allowed_tool_names == {
+        "expand_chunk_context",
+        "jira_delete_issue",
+    }
+    assert carol_resolved.approval_required_tools == {"jira_delete_issue"}
+
+    # --- Case E: Built-in connection explicitly toggled OFF (`is_enabled=False`) is honored ---
+    disabled_builtin_conn = _make_connection(
+        user_id=carol_id,
+        server=builtin_srv,
+        is_enabled=False,
+    )
+    repo.list_user_connections.return_value = [disabled_builtin_conn, carol_jira_conn]
+    carol_toggled = await service.resolve_user_tools(user_id=carol_id)
+    assert carol_toggled.allowed_tool_names == {"jira_delete_issue"}
+
+
+@pytest.mark.asyncio
+async def test_admin_upsert_assignments_validates_users_and_roles() -> None:
+    repo = _make_mock_repo()
+    srv = _make_server(
+        slug="slack-mcp",
+        name="Slack",
+        access_scope=MCPAccessScope.ASSIGNED_ONLY,
+    )
+    tool = _make_tool(
+        server_id=srv.id,
+        tool_name="slack_post_message",
+        display_name="Slack Post Message",
+        access_scope=MCPAccessScope.ASSIGNED_ONLY,
+    )
+    repo.get_server_by_id.return_value = srv
+    repo.get_tool_by_id.return_value = tool
+
+    valid_user_id = uuid4()
+    missing_user_id = uuid4()
+    valid_role_id = uuid4()
+
+    service = MCPRegistryService(
+        repo=repo,
+        rbac_service=_make_rbac_service(),
+        cipher=MCPCredentialCipher(encryption_key=Fernet.generate_key().decode("utf-8")),
+    )
+
+    # Missing user -> 404 USER_NOT_FOUND
+    repo.get_existing_user_ids.return_value = {valid_user_id}
+    with pytest.raises(NotFoundException) as user_exc:
+        await service.upsert_server_assignments(
+            server_id=srv.id,
+            admin_user_id=uuid4(),
+            payload=UpsertMCPAssignmentsRequest(
+                mode="replace",
+                user_ids=[valid_user_id, missing_user_id],
+                role_ids=[],
+            ),
+        )
+    assert user_exc.value.error_code == "USER_NOT_FOUND"
+    repo.upsert_server_assignments.assert_not_awaited()
+
+    # Valid user + role on tool -> commits & returns hydrated assignments without tool_name
+    repo.get_existing_user_ids.return_value = {valid_user_id}
+    repo.get_existing_role_ids.return_value = {valid_role_id}
+    ts = _now()
+    repo.upsert_tool_assignments.return_value = [
+        SimpleNamespace(
+            id=uuid4(),
+            tool_id=tool.id,
+            user_id=valid_user_id,
+            role_id=None,
+            user=SimpleNamespace(username="alice", email="alice@corp.local"),
+            role=None,
+            assigned_by_user_id=uuid4(),
+            created_at=ts,
+        ),
+        SimpleNamespace(
+            id=uuid4(),
+            tool_id=tool.id,
+            user_id=None,
+            role_id=valid_role_id,
+            user=None,
+            role=SimpleNamespace(name="Engineering"),
+            assigned_by_user_id=uuid4(),
+            created_at=ts,
+        ),
+    ]
+
+    resp = await service.upsert_tool_assignments(
+        tool_id=tool.id,
+        admin_user_id=uuid4(),
+        payload=UpsertMCPAssignmentsRequest(
+            mode="replace",
+            user_ids=[valid_user_id],
+            role_ids=[valid_role_id],
+        ),
+    )
+    assert resp.display_name == "Slack Post Message"
+    assert len(resp.assignments) == 2
+    assert {a.target_type for a in resp.assignments} == {"user", "role"}
+    assert "slack_post_message" not in str(resp.model_dump(by_alias=True))
+    repo.db.commit.assert_awaited_once()

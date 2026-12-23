@@ -23,7 +23,7 @@ from base.postgres_base import Base, TimestampMixin, uuid_pk
 
 if TYPE_CHECKING:
     from modules.system.authentication.auth_model import User
-    from modules.system.rbac.rbac_model import Permission
+    from modules.system.rbac.rbac_model import Permission, Role
 
 MCP_SCHEMA = "mcp"
 
@@ -78,6 +78,13 @@ class MCPConnectionStatus(str, PyEnum):
     ERROR = "error"
 
 
+class MCPAccessScope(str, PyEnum):
+    """Distribution visibility policy for an MCP server or individual tool."""
+
+    SHARED_DEFAULT = "shared_default"
+    ASSIGNED_ONLY = "assigned_only"
+
+
 SERVER_TYPE_ENUM = SAEnum(
     MCPServerType,
     name="server_type_enum",
@@ -116,6 +123,13 @@ APPROVAL_MODE_ENUM = SAEnum(
 CONNECTION_STATUS_ENUM = SAEnum(
     MCPConnectionStatus,
     name="connection_status_enum",
+    schema=MCP_SCHEMA,
+    native_enum=True,
+    values_callable=lambda e: [m.value for m in e],
+)
+ACCESS_SCOPE_ENUM = SAEnum(
+    MCPAccessScope,
+    name="access_scope_enum",
     schema=MCP_SCHEMA,
     native_enum=True,
     values_callable=lambda e: [m.value for m in e],
@@ -168,6 +182,12 @@ class MCPServer(Base, TimestampMixin):
         server_default=text("true"),
         nullable=False,
     )
+    access_scope: Mapped[MCPAccessScope] = mapped_column(
+        ACCESS_SCOPE_ENUM,
+        default=MCPAccessScope.SHARED_DEFAULT,
+        server_default=text("'shared_default'"),
+        nullable=False,
+    )
     last_synced_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True),
         nullable=True,
@@ -192,6 +212,12 @@ class MCPServer(Base, TimestampMixin):
     )
     user_connections: Mapped[list["UserMCPConnection"]] = relationship(
         "UserMCPConnection",
+        back_populates="server",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    assignments: Mapped[list["MCPServerAssignment"]] = relationship(
+        "MCPServerAssignment",
         back_populates="server",
         cascade="all, delete-orphan",
         passive_deletes=True,
@@ -248,6 +274,12 @@ class MCPTool(Base, TimestampMixin):
         server_default=text("true"),
         nullable=False,
     )
+    access_scope: Mapped[MCPAccessScope] = mapped_column(
+        ACCESS_SCOPE_ENUM,
+        default=MCPAccessScope.SHARED_DEFAULT,
+        server_default=text("'shared_default'"),
+        nullable=False,
+    )
 
     # Relationships
     server: Mapped["MCPServer"] = relationship("MCPServer", back_populates="tools")
@@ -258,6 +290,12 @@ class MCPTool(Base, TimestampMixin):
     )
     user_policies: Mapped[list["UserToolPolicy"]] = relationship(
         "UserToolPolicy",
+        back_populates="tool",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+    )
+    assignments: Mapped[list["MCPToolAssignment"]] = relationship(
+        "MCPToolAssignment",
         back_populates="tool",
         cascade="all, delete-orphan",
         passive_deletes=True,
@@ -371,6 +409,128 @@ class UserToolPolicy(Base, TimestampMixin):
     tool: Mapped["MCPTool"] = relationship("MCPTool", back_populates="user_policies")
 
 
+class MCPServerAssignment(Base, TimestampMixin):
+    """Explicit individual-user or role assignment granting access to an MCP server."""
+
+    __tablename__ = "mcp_server_assignments"
+    __table_args__ = (
+        CheckConstraint(
+            "(user_id IS NOT NULL AND role_id IS NULL) OR (user_id IS NULL AND role_id IS NOT NULL)",
+            name="mcp_srv_assign_single_target",
+        ),
+        Index(
+            "uq_mcp_srv_assign_server_user",
+            "server_id",
+            "user_id",
+            unique=True,
+            postgresql_where=text("user_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_mcp_srv_assign_server_role",
+            "server_id",
+            "role_id",
+            unique=True,
+            postgresql_where=text("role_id IS NOT NULL"),
+        ),
+        Index("ix_mcp_srv_assign_server", "server_id"),
+        Index("ix_mcp_srv_assign_user", "user_id"),
+        Index("ix_mcp_srv_assign_role", "role_id"),
+        Index("ix_mcp_srv_assign_assigned_by", "assigned_by_user_id"),
+        {"schema": MCP_SCHEMA},
+    )
+
+    id: Mapped[uuid_pk]
+    server_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{MCP_SCHEMA}.mcp_servers.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("auth.users.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    role_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("rbac.roles.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    assigned_by_user_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("auth.users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    # Relationships
+    server: Mapped["MCPServer"] = relationship("MCPServer", back_populates="assignments")
+    user: Mapped["User | None"] = relationship("User", foreign_keys=[user_id], viewonly=True)
+    role: Mapped["Role | None"] = relationship("Role", foreign_keys=[role_id], viewonly=True)
+    assigned_by: Mapped["User | None"] = relationship(
+        "User", foreign_keys=[assigned_by_user_id], viewonly=True
+    )
+
+
+class MCPToolAssignment(Base, TimestampMixin):
+    """Explicit individual-user or role assignment granting access to an individual MCP tool."""
+
+    __tablename__ = "mcp_tool_assignments"
+    __table_args__ = (
+        CheckConstraint(
+            "(user_id IS NOT NULL AND role_id IS NULL) OR (user_id IS NULL AND role_id IS NOT NULL)",
+            name="mcp_tool_assign_single_target",
+        ),
+        Index(
+            "uq_mcp_tool_assign_tool_user",
+            "tool_id",
+            "user_id",
+            unique=True,
+            postgresql_where=text("user_id IS NOT NULL"),
+        ),
+        Index(
+            "uq_mcp_tool_assign_tool_role",
+            "tool_id",
+            "role_id",
+            unique=True,
+            postgresql_where=text("role_id IS NOT NULL"),
+        ),
+        Index("ix_mcp_tool_assign_tool", "tool_id"),
+        Index("ix_mcp_tool_assign_user", "user_id"),
+        Index("ix_mcp_tool_assign_role", "role_id"),
+        Index("ix_mcp_tool_assign_assigned_by", "assigned_by_user_id"),
+        {"schema": MCP_SCHEMA},
+    )
+
+    id: Mapped[uuid_pk]
+    tool_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{MCP_SCHEMA}.mcp_tools.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("auth.users.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    role_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("rbac.roles.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    assigned_by_user_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("auth.users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    # Relationships
+    tool: Mapped["MCPTool"] = relationship("MCPTool", back_populates="assignments")
+    user: Mapped["User | None"] = relationship("User", foreign_keys=[user_id], viewonly=True)
+    role: Mapped["Role | None"] = relationship("Role", foreign_keys=[role_id], viewonly=True)
+    assigned_by: Mapped["User | None"] = relationship(
+        "User", foreign_keys=[assigned_by_user_id], viewonly=True
+    )
+
+
 __all__ = [
     "MCP_SCHEMA",
     "MCPServerType",
@@ -379,8 +539,11 @@ __all__ = [
     "MCPToolRisk",
     "MCPApprovalMode",
     "MCPConnectionStatus",
+    "MCPAccessScope",
     "MCPServer",
     "MCPTool",
     "UserMCPConnection",
     "UserToolPolicy",
+    "MCPServerAssignment",
+    "MCPToolAssignment",
 ]

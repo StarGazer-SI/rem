@@ -14,12 +14,18 @@ from pydantic import ValidationError
 from clients.openai_client import VisionCapabilityError, probe_model_vision_support
 from clients.redis_client import redis_client
 from core.runtime_config import (
+    CONFIG_SOURCE_LABELS,
     MANIFEST_SCHEMA_VERSION,
+    RISK_TIER_LABELS,
     SECTION_REGISTRY,
     RiskTier,
     RuntimeConfigStore,
+    build_tier0_env_export,
     build_tier0_locked_status,
     deep_merge_dict,
+    enrich_json_schema_labels,
+    get_field_display_meta,
+    get_section_display_meta,
     resolve_section_with_provenance,
     runtime_config_store,
 )
@@ -46,6 +52,7 @@ from modules.system.config.schema import (
     CapabilitiesLimitsResponse,
     CapabilitiesModelsResponse,
     ConfigExportResponse,
+    ConfigFieldMetaResponse,
     ConfigHistoryListResponse,
     ConfigImportDiffItem,
     ConfigImportRequest,
@@ -127,6 +134,65 @@ class SystemConfigService:
             auth_service=self.auth_service,
         )
 
+    @staticmethod
+    def _section_label(section_key: str) -> str:
+        if section_key == "*":
+            return "All Configuration Sections"
+        return get_section_display_meta(section_key).label
+
+    @classmethod
+    def _build_field_metadata(
+        cls,
+        *,
+        model_cls: type[Any],
+        effective_values: dict[str, Any],
+        default_values: dict[str, Any],
+        provenance: dict[str, str],
+        tier0_bridged_fields: dict[str, str],
+    ) -> list[ConfigFieldMetaResponse]:
+        items: list[ConfigFieldMetaResponse] = []
+        model_fields = getattr(model_cls, "model_fields", {})
+        for field_key, field_info in model_fields.items():
+            meta = get_field_display_meta(field_key)
+            val = effective_values.get(field_key)
+            default_val = default_values.get(field_key)
+            source_code = provenance.get(field_key, "TIER_MINUS_1_DEFAULT")
+            source_label = CONFIG_SOURCE_LABELS.get(source_code, source_code)
+            desc = meta.description or (getattr(field_info, "description", None) or "")
+
+            children: list[ConfigFieldMetaResponse] | None = None
+            ann = getattr(field_info, "annotation", None)
+            if (
+                isinstance(val, dict)
+                and isinstance(default_val, dict)
+                and hasattr(ann, "model_fields")
+            ):
+                nested_prov = {k: source_code for k in getattr(ann, "model_fields", {})}
+                children = cls._build_field_metadata(
+                    model_cls=ann,
+                    effective_values=val,
+                    default_values=default_val,
+                    provenance=nested_prov,
+                    tier0_bridged_fields={},
+                )
+
+            items.append(
+                ConfigFieldMetaResponse(
+                    key=field_key,
+                    label=meta.label,
+                    description=desc,
+                    tag=meta.tag,
+                    unit=meta.unit,
+                    value=val,
+                    default_value=default_val,
+                    source=source_code,
+                    source_label=source_label,
+                    bridged_env_var=tier0_bridged_fields.get(field_key),
+                    children=children,
+                )
+            )
+        return items
+
     def _build_section_detail(
         self,
         section_key: str,
@@ -136,16 +202,43 @@ class SystemConfigService:
         descriptor = self._require_descriptor(section_key)
         snap = snapshot if snapshot is not None else self.store.get_global_snapshot()
         section_model = getattr(snap.bundle, descriptor.attr_name)
-        prov = snap.provenance.get(section_key, {})
+        sec_meta = get_section_display_meta(descriptor.key)
+        prov_raw = snap.provenance.get(section_key, {})
+        prov_map = {k: v.value for k, v in prov_raw.items()}
+        prov_labels = {
+            k: CONFIG_SOURCE_LABELS.get(v, v) for k, v in prov_map.items()
+        }
+        effective_values = section_model.model_dump(mode="json")
+        default_values = descriptor.model_cls().model_dump(mode="json")
+        enriched_schema = enrich_json_schema_labels(
+            descriptor.model_cls.model_json_schema(),
+            section_label=sec_meta.label,
+            section_description=descriptor.description,
+        )
+        fields_meta = self._build_field_metadata(
+            model_cls=descriptor.model_cls,
+            effective_values=effective_values,
+            default_values=default_values,
+            provenance=prov_map,
+            tier0_bridged_fields=dict(descriptor.tier0_bridged_fields),
+        )
         return ConfigSectionDetailResponse(
             section=descriptor.key,
+            label=sec_meta.label,
+            category=sec_meta.category,
+            tags=list(sec_meta.tags),
             risk_tier=descriptor.risk_tier.value,
+            risk_tier_label=RISK_TIER_LABELS.get(
+                descriptor.risk_tier.value, descriptor.risk_tier.value
+            ),
             description=descriptor.description,
-            effective_values=section_model.model_dump(mode="json"),
+            effective_values=effective_values,
             db_override=snap.raw_overrides.get(section_key),
-            provenance={k: v.value for k, v in prov.items()},
+            provenance=prov_map,
+            provenance_labels=prov_labels,
             tier0_bridged_fields=dict(descriptor.tier0_bridged_fields),
-            json_schema=descriptor.model_cls.model_json_schema(),
+            fields=fields_meta,
+            json_schema=enriched_schema,
         )
 
     async def get_overview(
@@ -425,6 +518,7 @@ class SystemConfigService:
                     scope_type=item.scope_type.value,
                     scope_id=item.scope_id,
                     section=item.section,
+                    section_label=self._section_label(item.section),
                     action=item.action.value,
                     previous_payload=item.previous_payload,
                     new_payload=item.new_payload,
@@ -586,13 +680,31 @@ class SystemConfigService:
             ),
         )
 
-    async def export_config(self) -> ConfigExportResponse:
+    async def export_config(
+        self,
+        *,
+        scope: str = "effective",
+        env_settings: Settings | None = None,
+    ) -> ConfigExportResponse:
         snap = self.store.get_global_snapshot()
+        overrides = {k: dict(v) for k, v in sorted(snap.raw_overrides.items())}
+        if scope == "overrides":
+            exported_sections = overrides
+        else:
+            exported_sections = {
+                key: getattr(snap.bundle, desc.attr_name).model_dump(mode="json")
+                for key, desc in sorted(SECTION_REGISTRY.items())
+            }
+        env_map, redacted_secrets = build_tier0_env_export(env_settings=env_settings)
         return ConfigExportResponse(
             schema_version=MANIFEST_SCHEMA_VERSION,
+            scope="overrides" if scope == "overrides" else "effective",
             version=snap.version,
             exported_at=datetime.now(timezone.utc),
-            sections={k: dict(v) for k, v in sorted(snap.raw_overrides.items())},
+            sections=exported_sections,
+            overrides=overrides,
+            environment=env_map,
+            redacted_secret_env_vars=redacted_secrets,
         )
 
     async def import_config(
@@ -639,6 +751,7 @@ class SystemConfigService:
             changes.append(
                 ConfigImportDiffItem(
                     section=sec_key,
+                    section_label=self._section_label(sec_key),
                     operation=op,
                     previous_override=prev,
                     next_override=canonical,
@@ -651,6 +764,7 @@ class SystemConfigService:
                     changes.append(
                         ConfigImportDiffItem(
                             section=existing_sec,
+                            section_label=self._section_label(existing_sec),
                             operation="RESET",
                             previous_override=prev_val,
                             next_override=None,

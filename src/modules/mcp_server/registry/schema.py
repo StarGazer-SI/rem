@@ -1,12 +1,13 @@
 from datetime import datetime
 import re
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 from base.schema import BaseSchema
 from modules.mcp_server.model import (
+    MCPAccessScope,
     MCPApprovalMode,
     MCPAuthType,
     MCPConnectionStatus,
@@ -42,6 +43,13 @@ class CreateMCPServerRequest(BaseSchema):
     required_permission_id: UUID | None = Field(
         default=None,
         description="Optional `rbac.permissions.id` required to connect/use this server.",
+    )
+    access_scope: MCPAccessScope | None = Field(
+        default=None,
+        description=(
+            "Distribution policy ('shared_default' | 'assigned_only'). "
+            "Defaults to 'shared_default' for internal servers and 'assigned_only' for external servers."
+        ),
     )
     is_active: bool = Field(default=True)
 
@@ -83,6 +91,7 @@ class UpdateMCPServerRequest(BaseSchema):
     auth_type: MCPAuthType | None = Field(default=None)
     oauth_config_json: dict[str, Any] | None = Field(default=None)
     required_permission_id: UUID | None = Field(default=None)
+    access_scope: MCPAccessScope | None = Field(default=None)
     is_active: bool | None = Field(default=None)
 
     @field_validator("name")
@@ -103,22 +112,25 @@ class UpdateMCPToolRequest(BaseSchema):
     risk_level: MCPToolRisk | None = Field(default=None)
     default_approval_mode: MCPApprovalMode | None = Field(default=None)
     required_permission_id: UUID | None = Field(default=None)
+    access_scope: MCPAccessScope | None = Field(default=None)
     is_enabled_globally: bool | None = Field(default=None)
 
 
 class MCPToolResponse(BaseSchema):
-    """Public/admin metadata representation of a synced MCP tool (zero secrets)."""
+    """Client/admin metadata representation of a synced MCP tool (zero secrets, no internal tool_name)."""
 
     id: UUID
     server_id: UUID
-    tool_name: str
-    display_name: str | None = None
+    display_name: str
     description: str
     input_schema: dict[str, Any] = Field(default_factory=dict)
     risk_level: MCPToolRisk
     default_approval_mode: MCPApprovalMode
     required_permission_id: UUID | None = None
     required_permission_code: str | None = None
+    access_scope: MCPAccessScope = MCPAccessScope.SHARED_DEFAULT
+    assigned_user_count: int = 0
+    assigned_role_count: int = 0
     is_enabled_globally: bool
     created_at: datetime
     updated_at: datetime
@@ -138,6 +150,9 @@ class MCPServerResponse(BaseSchema):
     required_permission_id: UUID | None = None
     required_permission_code: str | None = None
     registered_by_user_id: UUID | None = None
+    access_scope: MCPAccessScope = MCPAccessScope.SHARED_DEFAULT
+    assigned_user_count: int = 0
+    assigned_role_count: int = 0
     is_active: bool
     last_synced_at: datetime | None = None
     tool_count: int = 0
@@ -171,6 +186,47 @@ class SyncToolsResponse(BaseSchema):
 class DeleteMCPResourceResponse(BaseSchema):
     deleted: bool = True
     resource_id: UUID
+    response_details: SchemaResponseDetails
+
+
+class UpsertMCPAssignmentsRequest(BaseSchema):
+    """Admin payload to assign an MCP server or individual tool to specific users and/or roles."""
+
+    mode: Literal["replace", "add"] = Field(
+        default="replace",
+        description="'replace' sets the exact assigned targets; 'add' appends targets idempotently.",
+    )
+    user_ids: list[UUID] = Field(default_factory=list)
+    role_ids: list[UUID] = Field(default_factory=list)
+
+
+class MCPAssignmentItemResponse(BaseSchema):
+    """Serialized individual-user or role assignment on an MCP server or tool."""
+
+    id: UUID
+    target_type: Literal["user", "role"]
+    user_id: UUID | None = None
+    username: str | None = None
+    email: str | None = None
+    role_id: UUID | None = None
+    role_name: str | None = None
+    assigned_by_user_id: UUID | None = None
+    created_at: datetime
+
+
+class MCPServerAssignmentsResponse(BaseSchema):
+    server_id: UUID
+    access_scope: MCPAccessScope
+    assignments: list[MCPAssignmentItemResponse] = Field(default_factory=list)
+    response_details: SchemaResponseDetails
+
+
+class MCPToolAssignmentsResponse(BaseSchema):
+    tool_id: UUID
+    server_id: UUID
+    display_name: str
+    access_scope: MCPAccessScope
+    assignments: list[MCPAssignmentItemResponse] = Field(default_factory=list)
     response_details: SchemaResponseDetails
 
 
@@ -223,11 +279,13 @@ class UpsertUserToolPolicyRequest(BaseSchema):
 
 
 class UserToolPolicyResponse(BaseSchema):
+    """Per-user tool enablement & HIL policy (never exposes internal tool_name)."""
+
     id: UUID
     user_id: UUID
     connection_id: UUID
     tool_id: UUID
-    tool_name: str | None = None
+    display_name: str | None = None
     risk_level: MCPToolRisk | None = None
     is_enabled: bool
     approval_mode: MCPApprovalMode

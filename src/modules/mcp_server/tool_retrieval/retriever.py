@@ -194,7 +194,7 @@ def build_authorized_catalog(
                 tool_id=tid,
                 server_id=None,
                 server_slug="builtin-mcp",
-                server_name="Built-in RAG & Memory Tools",
+                server_name="Built-in MCP Tools",
                 tool_name=tname,
                 display_name=getattr(raw, "title", None),
                 description=(getattr(raw, "description", None) or "").strip() or tname,

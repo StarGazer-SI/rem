@@ -14,7 +14,9 @@ class Tier0LockedItemResponse(BaseSchema):
     """Read-only, secret-masked observability item for an Orchestrator-owned Tier 0 env var."""
 
     env_var: str
+    label: str
     group: str
+    group_label: str
     value: Any = None
     configured: bool
     is_secret: bool
@@ -25,16 +27,38 @@ class Tier0LockedItemResponse(BaseSchema):
     description: str
 
 
+class ConfigFieldMetaResponse(BaseSchema):
+    """Human-readable metadata for a single configuration field or nested group."""
+
+    key: str
+    label: str
+    description: str = ""
+    tag: str | None = None
+    unit: str | None = None
+    value: Any = None
+    default_value: Any = None
+    source: str
+    source_label: str
+    bridged_env_var: str | None = None
+    children: list["ConfigFieldMetaResponse"] | None = None
+
+
 class ConfigSectionDetailResponse(BaseSchema):
-    """Typed Tier 1 section view including effective values, raw DB overrides, provenance, and schema."""
+    """Typed Tier 1 section view including human-readable labels, effective values, provenance, and schema."""
 
     section: str
+    label: str
+    category: str
+    tags: list[str] = Field(default_factory=list)
     risk_tier: str
+    risk_tier_label: str
     description: str
     effective_values: dict[str, Any]
     db_override: dict[str, Any] | None = None
     provenance: dict[str, str]
+    provenance_labels: dict[str, str] = Field(default_factory=dict)
     tier0_bridged_fields: dict[str, str]
+    fields: list[ConfigFieldMetaResponse] = Field(default_factory=list)
     json_schema: dict[str, Any]
 
 
@@ -151,6 +175,7 @@ class ConfigSnapshotItemResponse(BaseSchema):
     scope_type: str
     scope_id: UUID | None = None
     section: str
+    section_label: str
     action: str
     previous_payload: dict[str, Any] | None = None
     new_payload: dict[str, Any] | None = None
@@ -169,16 +194,21 @@ class ConfigHistoryListResponse(BaseSchema):
 
 
 class ConfigExportResponse(BaseSchema):
-    """Portable export of active Tier 1 overrides for GitOps / backup."""
+    """Portable export of effective runtime configuration, DB overrides, and secret-safe Tier 0 env."""
 
     schema_version: str
+    scope: Literal["effective", "overrides"] = "effective"
     version: int
     exported_at: datetime
     sections: dict[str, dict[str, Any]]
+    overrides: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    environment: dict[str, Any] = Field(default_factory=dict)
+    redacted_secret_env_vars: list[str] = Field(default_factory=list)
 
 
 class ConfigImportDiffItem(BaseSchema):
     section: str
+    section_label: str
     operation: Literal["UPDATE", "RESET", "UNCHANGED"]
     previous_override: dict[str, Any] | None = None
     next_override: dict[str, Any] | None = None

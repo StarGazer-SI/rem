@@ -476,3 +476,90 @@ class TestLocalModelAutoDetectionCutoffAndCapabilities:
             headers={"If-None-Match": etag},
         )
         assert resp2.status_code == 304
+
+
+class TestHumanLabelsAndExportFix:
+    @pytest.mark.asyncio
+    async def test_overview_exposes_human_english_labels_tags_and_enriched_schema(self):
+        env = Settings(
+            _env_file=None,
+            APP_NAME="rem_ai",
+            MAIN_LLM_MODEL_NAME="gpt-4o-mini",
+            LLM_API_KEY="sk-top-secret-value",
+        )
+        svc, _, _, _ = _make_service(roles=["ADMIN"], env_settings=env)
+
+        overview = await svc.get_overview(env_settings=env)
+        assert len(overview.sections) == 12
+
+        by_sec = {s.section: s for s in overview.sections}
+        models_sec = by_sec["models.active"]
+        assert models_sec.label == "AI Models & Vision"
+        assert models_sec.category == "AI & Models"
+        assert models_sec.risk_tier_label == "High Impact"
+        assert "Models" in models_sec.tags
+
+        # Structured field metadata carries plain-English labels (not raw snake_case)
+        fields_by_key = {f.key: f for f in models_sec.fields}
+        assert fields_by_key["main_llm_model"].label == "Primary AI Model (Vision-Capable)"
+        assert fields_by_key["main_llm_model"].tag == "Primary Model"
+        assert fields_by_key["main_llm_model"].source_label == "Environment (.env)"
+
+        # Enriched JSON schema also carries clean English titles
+        assert models_sec.json_schema["title"] == "AI Models & Vision"
+        assert (
+            models_sec.json_schema["properties"]["main_llm_model"]["title"]
+            == "Primary AI Model (Vision-Capable)"
+        )
+
+        # Nested router execution fields carry child metadata with human labels
+        router_sec = by_sec["router.execution"]
+        router_fields = {f.key: f for f in router_sec.fields}
+        assert router_fields["single_step"].label == "Single-Step Search & Answer"
+        assert router_fields["single_step"].children
+        child_by_key = {c.key: c for c in router_fields["single_step"].children}
+        assert child_by_key["temperature"].label == "Response Creativity (Temperature)"
+
+        # Tier 0 items expose human labels & group labels while masking secrets
+        t0_by_var = {item.env_var: item for item in overview.tier0_locked}
+        assert t0_by_var["LLM_PROVIDER_URL"].label == "AI Model Provider Endpoint URL"
+        assert t0_by_var["LLM_PROVIDER_URL"].group_label == "AI Model Provider"
+        assert t0_by_var["LLM_API_KEY"].value is None
+        assert t0_by_var["LLM_API_KEY"].configured is True
+
+    @pytest.mark.asyncio
+    async def test_export_config_never_empty_and_redacts_secrets(self):
+        env = Settings(
+            _env_file=None,
+            APP_NAME="rem_ai",
+            ENVIRONMENT="prod",
+            MAIN_LLM_MODEL_NAME="qwen2.5vl:7b",
+            LLM_API_KEY="sk-live-secret-never-export",
+            DATABASE_URL="postgresql://admin:supersecret@db.internal:5432/rem",
+        )
+        svc, _, _, _ = _make_service(roles=["ADMIN"], env_settings=env)
+
+        # Even with ZERO DB overrides, default export ("effective") has all 12 sections + env snapshot
+        exported = await svc.export_config(env_settings=env)
+        assert exported.scope == "effective"
+        assert len(exported.sections) == 12
+        assert exported.sections["models.active"]["main_llm_model"] == "qwen2.5vl:7b"
+        assert exported.sections["rag.retrieval"]["doc_rrf_dense_weight"] == 1.3
+        assert exported.overrides == {}
+        assert exported.environment["APP_NAME"] == "rem_ai"
+        assert exported.environment["ENVIRONMENT"] == "prod"
+        assert "LLM_API_KEY" not in exported.environment
+        assert "DATABASE_URL" not in exported.environment
+        assert "LLM_API_KEY" in exported.redacted_secret_env_vars
+        assert "DATABASE_URL" in exported.redacted_secret_env_vars
+
+        # Plaintext secrets NEVER appear anywhere in serialized JSON
+        serialized = json.dumps(exported.model_dump(mode="json", by_alias=True))
+        assert "sk-live-secret-never-export" not in serialized
+        assert "supersecret" not in serialized
+
+        # Explicit overrides-only scope still works when requested
+        overrides_only = await svc.export_config(scope="overrides", env_settings=env)
+        assert overrides_only.scope == "overrides"
+        assert overrides_only.sections == {}
+        assert overrides_only.environment["APP_NAME"] == "rem_ai"

@@ -17,12 +17,15 @@ from exceptions.app_exception import (
 from modules.mcp_server.crypto import MCPCredentialCipher, validate_mcp_endpoint_url
 from modules.mcp_server.dispatcher import build_external_transport
 from modules.mcp_server.model import (
+    MCPAccessScope,
     MCPApprovalMode,
     MCPAuthType,
     MCPConnectionStatus,
     MCPServer,
+    MCPServerAssignment,
     MCPServerType,
     MCPTool,
+    MCPToolAssignment,
     MCPToolRisk,
     MCPTransport,
     UserMCPConnection,
@@ -33,9 +36,12 @@ from modules.mcp_server.registry.schema import (
     CreateMCPConnectionRequest,
     CreateMCPServerRequest,
     DeleteMCPResourceResponse,
+    MCPAssignmentItemResponse,
+    MCPServerAssignmentsResponse,
     MCPServerDetailResponse,
     MCPServerListResponse,
     MCPServerResponse,
+    MCPToolAssignmentsResponse,
     MCPToolDetailResponse,
     MCPToolResponse,
     ResolvedToolEntry,
@@ -44,6 +50,7 @@ from modules.mcp_server.registry.schema import (
     UpdateMCPConnectionRequest,
     UpdateMCPServerRequest,
     UpdateMCPToolRequest,
+    UpsertMCPAssignmentsRequest,
     UpsertUserToolPolicyRequest,
     UserCatalogResponse,
     UserCatalogServerItem,
@@ -62,7 +69,86 @@ from shares.rbac_enums import RoleName, SystemPermission
 from utils.schema_response import SchemaResponseDetails
 
 BUILTIN_MCP_SLUG = "builtin-mcp"
-BUILTIN_MCP_NAME = "Built-in RAG & Memory Tools"
+BUILTIN_MCP_NAME = "Built-in MCP Tools"
+
+_UPPER_ACRONYMS: dict[str, str] = {
+    "sql": "SQL",
+    "pdf": "PDF",
+    "rag": "RAG",
+    "api": "API",
+    "url": "URL",
+    "id": "ID",
+    "ids": "IDs",
+    "csv": "CSV",
+    "json": "JSON",
+    "html": "HTML",
+    "mcp": "MCP",
+    "hil": "HIL",
+    "duckdb": "DuckDB",
+    "vlm": "VLM",
+    "llm": "LLM",
+    "s3": "S3",
+}
+
+
+def humanize_tool_name(raw_name: str | None) -> str:
+    """Convert an internal snake_case/namespaced tool identifier into a human-friendly title."""
+    cleaned = (raw_name or "").strip()
+    if not cleaned:
+        return "Action"
+    if "__" in cleaned:
+        cleaned = cleaned.split("__", 1)[1].strip() or cleaned
+    parts = [p for p in cleaned.replace("-", "_").split("_") if p]
+    if not parts:
+        return "Action"
+    words = [_UPPER_ACRONYMS.get(p.lower(), p.capitalize()) for p in parts]
+    return " ".join(words)
+
+
+def resolve_tool_display_name(tool: Any) -> str:
+    """Return a guaranteed human-friendly display name without exposing internal tool_name."""
+    explicit = (getattr(tool, "display_name", None) or "").strip()
+    if explicit:
+        return explicit
+    return humanize_tool_name(getattr(tool, "tool_name", None))
+
+
+def _get_access_scope(obj: Any) -> MCPAccessScope:
+    scope = getattr(obj, "access_scope", None)
+    if isinstance(scope, MCPAccessScope):
+        return scope
+    if isinstance(scope, str):
+        try:
+            return MCPAccessScope(scope)
+        except ValueError:
+            pass
+    return MCPAccessScope.SHARED_DEFAULT
+
+
+def _assignment_counts(obj: Any) -> tuple[int, int]:
+    rows = _safe_rel(obj, "assignments") or []
+    user_count = sum(1 for row in rows if getattr(row, "user_id", None) is not None)
+    role_count = sum(1 for row in rows if getattr(row, "role_id", None) is not None)
+    return user_count, role_count
+
+
+def _assignment_to_response(
+    assignment: MCPServerAssignment | MCPToolAssignment,
+) -> MCPAssignmentItemResponse:
+    is_user = assignment.user_id is not None
+    user_obj = _safe_rel(assignment, "user") if is_user else None
+    role_obj = _safe_rel(assignment, "role") if not is_user else None
+    return MCPAssignmentItemResponse(
+        id=assignment.id,
+        target_type="user" if is_user else "role",
+        user_id=assignment.user_id,
+        username=getattr(user_obj, "username", None) if user_obj is not None else None,
+        email=getattr(user_obj, "email", None) if user_obj is not None else None,
+        role_id=assignment.role_id,
+        role_name=getattr(role_obj, "name", None) if role_obj is not None else None,
+        assigned_by_user_id=assignment.assigned_by_user_id,
+        created_at=assignment.created_at,
+    )
 
 
 def get_mcp_credential_cipher() -> MCPCredentialCipher:
@@ -91,11 +177,11 @@ def _permission_code(perm_obj: Any) -> str | None:
 
 
 def _tool_to_response(tool: MCPTool) -> MCPToolResponse:
+    assigned_users, assigned_roles = _assignment_counts(tool)
     return MCPToolResponse(
         id=tool.id,
         server_id=tool.server_id,
-        tool_name=tool.tool_name,
-        display_name=tool.display_name,
+        display_name=resolve_tool_display_name(tool),
         description=tool.description,
         input_schema=dict(tool.input_schema or {}),
         risk_level=tool.risk_level,
@@ -104,6 +190,9 @@ def _tool_to_response(tool: MCPTool) -> MCPToolResponse:
         required_permission_code=_permission_code(
             _safe_rel(tool, "required_permission")
         ),
+        access_scope=_get_access_scope(tool),
+        assigned_user_count=assigned_users,
+        assigned_role_count=assigned_roles,
         is_enabled_globally=tool.is_enabled_globally,
         created_at=tool.created_at,
         updated_at=tool.updated_at,
@@ -120,6 +209,7 @@ def _server_to_response(
         if tool_count is not None
         else len(_safe_rel(server, "tools") or [])
     )
+    assigned_users, assigned_roles = _assignment_counts(server)
     return MCPServerResponse(
         id=server.id,
         slug=server.slug,
@@ -134,6 +224,9 @@ def _server_to_response(
             _safe_rel(server, "required_permission")
         ),
         registered_by_user_id=server.registered_by_user_id,
+        access_scope=_get_access_scope(server),
+        assigned_user_count=assigned_users,
+        assigned_role_count=assigned_roles,
         is_active=server.is_active,
         last_synced_at=server.last_synced_at,
         tool_count=count,
@@ -149,7 +242,7 @@ def _policy_to_response(policy: UserToolPolicy) -> UserToolPolicyResponse:
         user_id=policy.user_id,
         connection_id=policy.connection_id,
         tool_id=policy.tool_id,
-        tool_name=getattr(tool_obj, "tool_name", None),
+        display_name=resolve_tool_display_name(tool_obj) if tool_obj is not None else None,
         risk_level=getattr(tool_obj, "risk_level", None),
         is_enabled=policy.is_enabled,
         approval_mode=policy.approval_mode,
@@ -290,6 +383,16 @@ class MCPRegistryService:
                     error_code="PERMISSION_NOT_FOUND",
                 )
 
+        resolved_access_scope = (
+            payload.access_scope
+            if payload.access_scope is not None
+            else (
+                MCPAccessScope.SHARED_DEFAULT
+                if payload.server_type == MCPServerType.INTERNAL
+                else MCPAccessScope.ASSIGNED_ONLY
+            )
+        )
+
         try:
             server = await self.repo.create_server(
                 slug=payload.slug,
@@ -303,6 +406,7 @@ class MCPRegistryService:
                 required_permission_id=payload.required_permission_id,
                 registered_by_user_id=admin_user_id,
                 is_active=payload.is_active,
+                access_scope=resolved_access_scope,
             )
             await self.repo.db.commit()
             await self.repo.db.refresh(server)
@@ -338,6 +442,24 @@ class MCPRegistryService:
                 status=True,
                 description="MCP servers retrieved successfully.",
                 count=len(items),
+            ),
+        )
+
+    async def get_server_detail(self, *, server_id: UUID) -> MCPServerDetailResponse:
+        server = await self.repo.get_server_by_id(server_id, include_tools=True)
+        if server is None:
+            raise NotFoundException(
+                message="MCP server not found.",
+                error_code="MCP_SERVER_NOT_FOUND",
+            )
+        tools = [_tool_to_response(t) for t in (server.tools or [])]
+        return MCPServerDetailResponse(
+            server=_server_to_response(server, tool_count=len(tools)),
+            tools=tools,
+            response_details=SchemaResponseDetails(
+                status=True,
+                description="MCP server retrieved successfully.",
+                count=1,
             ),
         )
 
@@ -449,9 +571,10 @@ class MCPRegistryService:
             definitions.append(
                 {
                     "tool_name": tool.name,
-                    "display_name": getattr(tool, "title", None),
+                    "display_name": (getattr(tool, "title", None) or "").strip()
+                    or humanize_tool_name(tool.name),
                     "description": (getattr(tool, "description", None) or "").strip()
-                    or tool.name,
+                    or humanize_tool_name(tool.name),
                     "input_schema": schema,
                 }
             )
@@ -564,6 +687,233 @@ class MCPRegistryService:
         )
 
     # ------------------------------------------------------------------
+    # Admin Server & Tool Distribution Assignments (Users & Roles)
+    # ------------------------------------------------------------------
+
+    async def _validate_assignment_targets(
+        self,
+        *,
+        user_ids: list[UUID],
+        role_ids: list[UUID],
+    ) -> None:
+        if user_ids:
+            existing_users = await self.repo.get_existing_user_ids(user_ids)
+            missing_users = [str(uid) for uid in dict.fromkeys(user_ids) if uid not in existing_users]
+            if missing_users:
+                raise NotFoundException(
+                    message=f"Target user(s) not found: {', '.join(missing_users)}.",
+                    error_code="USER_NOT_FOUND",
+                )
+        if role_ids:
+            existing_roles = await self.repo.get_existing_role_ids(role_ids)
+            missing_roles = [str(rid) for rid in dict.fromkeys(role_ids) if rid not in existing_roles]
+            if missing_roles:
+                raise NotFoundException(
+                    message=f"Target role(s) not found: {', '.join(missing_roles)}.",
+                    error_code="ROLE_NOT_FOUND",
+                )
+
+    async def list_server_assignments(
+        self,
+        *,
+        server_id: UUID,
+    ) -> MCPServerAssignmentsResponse:
+        server = await self.repo.get_server_by_id(server_id)
+        if server is None:
+            raise NotFoundException(
+                message="MCP server not found.",
+                error_code="MCP_SERVER_NOT_FOUND",
+            )
+        rows = await self.repo.list_server_assignments(server_id=server_id)
+        items = [_assignment_to_response(row) for row in rows]
+        return MCPServerAssignmentsResponse(
+            server_id=server.id,
+            access_scope=_get_access_scope(server),
+            assignments=items,
+            response_details=SchemaResponseDetails(
+                status=True,
+                description="MCP server assignments retrieved successfully.",
+                count=len(items),
+            ),
+        )
+
+    async def upsert_server_assignments(
+        self,
+        *,
+        server_id: UUID,
+        admin_user_id: UUID,
+        payload: UpsertMCPAssignmentsRequest,
+    ) -> MCPServerAssignmentsResponse:
+        server = await self.repo.get_server_by_id(server_id)
+        if server is None:
+            raise NotFoundException(
+                message="MCP server not found.",
+                error_code="MCP_SERVER_NOT_FOUND",
+            )
+        await self._validate_assignment_targets(
+            user_ids=payload.user_ids,
+            role_ids=payload.role_ids,
+        )
+        try:
+            rows = await self.repo.upsert_server_assignments(
+                server_id=server.id,
+                user_ids=payload.user_ids,
+                role_ids=payload.role_ids,
+                assigned_by_user_id=admin_user_id,
+                replace=(payload.mode == "replace"),
+            )
+            await self.repo.db.commit()
+        except Exception:
+            await self.repo.db.rollback()
+            raise
+
+        items = [_assignment_to_response(row) for row in rows]
+        return MCPServerAssignmentsResponse(
+            server_id=server.id,
+            access_scope=_get_access_scope(server),
+            assignments=items,
+            response_details=SchemaResponseDetails(
+                status=True,
+                description="MCP server assignments updated successfully.",
+                count=len(items),
+            ),
+        )
+
+    async def delete_server_assignment(
+        self,
+        *,
+        server_id: UUID,
+        assignment_id: UUID,
+    ) -> DeleteMCPResourceResponse:
+        assignment = await self.repo.get_server_assignment_by_id(
+            server_id=server_id,
+            assignment_id=assignment_id,
+        )
+        if assignment is None:
+            raise NotFoundException(
+                message="MCP server assignment not found.",
+                error_code="MCP_ASSIGNMENT_NOT_FOUND",
+            )
+        try:
+            await self.repo.delete_server_assignment(assignment)
+            await self.repo.db.commit()
+        except Exception:
+            await self.repo.db.rollback()
+            raise
+
+        return DeleteMCPResourceResponse(
+            deleted=True,
+            resource_id=assignment_id,
+            response_details=SchemaResponseDetails(
+                status=True,
+                description="MCP server assignment revoked successfully.",
+                count=1,
+            ),
+        )
+
+    async def list_tool_assignments(
+        self,
+        *,
+        tool_id: UUID,
+    ) -> MCPToolAssignmentsResponse:
+        tool = await self.repo.get_tool_by_id(tool_id)
+        if tool is None:
+            raise NotFoundException(
+                message="MCP tool not found.",
+                error_code="MCP_TOOL_NOT_FOUND",
+            )
+        rows = await self.repo.list_tool_assignments(tool_id=tool_id)
+        items = [_assignment_to_response(row) for row in rows]
+        return MCPToolAssignmentsResponse(
+            tool_id=tool.id,
+            server_id=tool.server_id,
+            display_name=resolve_tool_display_name(tool),
+            access_scope=_get_access_scope(tool),
+            assignments=items,
+            response_details=SchemaResponseDetails(
+                status=True,
+                description="MCP tool assignments retrieved successfully.",
+                count=len(items),
+            ),
+        )
+
+    async def upsert_tool_assignments(
+        self,
+        *,
+        tool_id: UUID,
+        admin_user_id: UUID,
+        payload: UpsertMCPAssignmentsRequest,
+    ) -> MCPToolAssignmentsResponse:
+        tool = await self.repo.get_tool_by_id(tool_id)
+        if tool is None:
+            raise NotFoundException(
+                message="MCP tool not found.",
+                error_code="MCP_TOOL_NOT_FOUND",
+            )
+        await self._validate_assignment_targets(
+            user_ids=payload.user_ids,
+            role_ids=payload.role_ids,
+        )
+        try:
+            rows = await self.repo.upsert_tool_assignments(
+                tool_id=tool.id,
+                user_ids=payload.user_ids,
+                role_ids=payload.role_ids,
+                assigned_by_user_id=admin_user_id,
+                replace=(payload.mode == "replace"),
+            )
+            await self.repo.db.commit()
+        except Exception:
+            await self.repo.db.rollback()
+            raise
+
+        items = [_assignment_to_response(row) for row in rows]
+        return MCPToolAssignmentsResponse(
+            tool_id=tool.id,
+            server_id=tool.server_id,
+            display_name=resolve_tool_display_name(tool),
+            access_scope=_get_access_scope(tool),
+            assignments=items,
+            response_details=SchemaResponseDetails(
+                status=True,
+                description="MCP tool assignments updated successfully.",
+                count=len(items),
+            ),
+        )
+
+    async def delete_tool_assignment(
+        self,
+        *,
+        tool_id: UUID,
+        assignment_id: UUID,
+    ) -> DeleteMCPResourceResponse:
+        assignment = await self.repo.get_tool_assignment_by_id(
+            tool_id=tool_id,
+            assignment_id=assignment_id,
+        )
+        if assignment is None:
+            raise NotFoundException(
+                message="MCP tool assignment not found.",
+                error_code="MCP_ASSIGNMENT_NOT_FOUND",
+            )
+        try:
+            await self.repo.delete_tool_assignment(assignment)
+            await self.repo.db.commit()
+        except Exception:
+            await self.repo.db.rollback()
+            raise
+
+        return DeleteMCPResourceResponse(
+            deleted=True,
+            resource_id=assignment_id,
+            response_details=SchemaResponseDetails(
+                status=True,
+                description="MCP tool assignment revoked successfully.",
+                count=1,
+            ),
+        )
+
+    # ------------------------------------------------------------------
     # Idempotent Startup Seeding for Built-In FastMCP Server (`mcp`)
     # ------------------------------------------------------------------
 
@@ -592,6 +942,7 @@ class MCPRegistryService:
                     required_permission_id=None,
                     registered_by_user_id=None,
                     is_active=True,
+                    access_scope=MCPAccessScope.SHARED_DEFAULT,
                 )
 
             definitions = await self._fetch_live_tool_definitions(server)
@@ -624,17 +975,82 @@ class MCPRegistryService:
         perms_payload = await self.rbac_service.get_or_cache_user_permissions(user_id)
         return set(perms_payload.roles), set(perms_payload.permissions)
 
+    async def _load_user_distribution_grants(
+        self,
+        *,
+        user_id: UUID,
+        user_roles: set[str],
+        servers: list[MCPServer],
+    ) -> tuple[bool, set[UUID], set[UUID]]:
+        """Return `(is_super_admin, assigned_server_ids, assigned_tool_ids)`.
+
+        Avoids unnecessary DB lookups for SUPER_ADMIN or when all active servers/tools
+        are `shared_default`. Queries `rbac.user_roles` directly so custom admin-created
+        roles work seamlessly alongside system roles.
+        """
+        is_super_admin = RoleName.SUPER_ADMIN.value in user_roles
+        if is_super_admin:
+            return True, set(), set()
+
+        needs_assignment_lookup = any(
+            _get_access_scope(srv) == MCPAccessScope.ASSIGNED_ONLY
+            or any(
+                _get_access_scope(tool) == MCPAccessScope.ASSIGNED_ONLY
+                for tool in (srv.tools or [])
+            )
+            for srv in servers
+        )
+        if not needs_assignment_lookup:
+            return False, set(), set()
+
+        role_ids = await self.repo.list_user_role_ids(user_id)
+        assigned_server_ids, assigned_tool_ids = (
+            await self.repo.list_effective_assignments_for_user(
+                user_id=user_id,
+                role_ids=role_ids,
+            )
+        )
+        return False, assigned_server_ids, assigned_tool_ids
+
+    @staticmethod
+    def _is_tool_distributed_to_user(
+        *,
+        is_super_admin: bool,
+        has_server_grant: bool,
+        tool: MCPTool,
+        assigned_tool_ids: set[UUID],
+    ) -> bool:
+        if is_super_admin:
+            return True
+        has_tool_grant = tool.id in assigned_tool_ids
+        if _get_access_scope(tool) == MCPAccessScope.ASSIGNED_ONLY:
+            return has_tool_grant
+        return has_server_grant or has_tool_grant
+
     async def get_user_catalog(self, *, user_id: UUID) -> UserCatalogResponse:
         user_roles, user_perms = await self._load_user_rbac(user_id)
         servers = await self.repo.list_servers(active_only=True, include_tools=True)
         connections = await self.repo.list_user_connections(user_id=user_id)
         conn_by_server = {c.server_id: c for c in connections}
+        is_super_admin, assigned_server_ids, assigned_tool_ids = (
+            await self._load_user_distribution_grants(
+                user_id=user_id,
+                user_roles=user_roles,
+                servers=servers,
+            )
+        )
 
         catalog_items: list[UserCatalogServerItem] = []
         for srv in servers:
             srv_perm_code = _permission_code(getattr(srv, "required_permission", None))
             if not _user_has_permission(user_roles, user_perms, srv_perm_code):
                 continue
+
+            has_server_grant = (
+                is_super_admin
+                or _get_access_scope(srv) == MCPAccessScope.SHARED_DEFAULT
+                or srv.id in assigned_server_ids
+            )
 
             authorized_tools: list[MCPToolResponse] = []
             for tool in srv.tools or []:
@@ -645,17 +1061,31 @@ class MCPRegistryService:
                 )
                 if not _user_has_permission(user_roles, user_perms, tool_perm_code):
                     continue
+                if not self._is_tool_distributed_to_user(
+                    is_super_admin=is_super_admin,
+                    has_server_grant=has_server_grant,
+                    tool=tool,
+                    assigned_tool_ids=assigned_tool_ids,
+                ):
+                    continue
                 authorized_tools.append(_tool_to_response(tool))
 
+            if not has_server_grant and not authorized_tools:
+                continue
+
             existing_conn = conn_by_server.get(srv.id)
-            is_connected = (
+            is_builtin_open = (
                 srv.transport == MCPTransport.IN_PROCESS
                 and srv.auth_type == MCPAuthType.NONE
-            ) or (
-                existing_conn is not None
-                and existing_conn.status == MCPConnectionStatus.CONNECTED
-                and existing_conn.is_enabled
             )
+            if existing_conn is not None:
+                is_connected = (
+                    existing_conn.status == MCPConnectionStatus.CONNECTED
+                    and existing_conn.is_enabled
+                )
+            else:
+                is_connected = is_builtin_open
+
             catalog_items.append(
                 UserCatalogServerItem(
                     server=_server_to_response(srv, tool_count=len(authorized_tools)),
@@ -695,6 +1125,42 @@ class MCPRegistryService:
                 error_code="MCP_SERVER_PERMISSION_DENIED",
             )
 
+        is_super_admin, assigned_server_ids, assigned_tool_ids = (
+            await self._load_user_distribution_grants(
+                user_id=user_id,
+                user_roles=user_roles,
+                servers=[server],
+            )
+        )
+        has_server_grant = (
+            is_super_admin
+            or _get_access_scope(server) == MCPAccessScope.SHARED_DEFAULT
+            or server.id in assigned_server_ids
+        )
+        eligible_tools: list[MCPTool] = []
+        for tool in server.tools or []:
+            if not tool.is_enabled_globally:
+                continue
+            tool_perm_code = _permission_code(
+                getattr(tool, "required_permission", None)
+            )
+            if not _user_has_permission(user_roles, user_perms, tool_perm_code):
+                continue
+            if not self._is_tool_distributed_to_user(
+                is_super_admin=is_super_admin,
+                has_server_grant=has_server_grant,
+                tool=tool,
+                assigned_tool_ids=assigned_tool_ids,
+            ):
+                continue
+            eligible_tools.append(tool)
+
+        if not has_server_grant and not eligible_tools:
+            raise ForbiddenException(
+                message="This MCP server has not been assigned to your account or role.",
+                error_code="MCP_SERVER_NOT_ASSIGNED",
+            )
+
         existing = await self.repo.get_user_connection_by_server(
             user_id=user_id,
             server_id=server.id,
@@ -726,10 +1192,8 @@ class MCPRegistryService:
                 token_expires_at=payload.token_expires_at,
                 external_account_label=payload.external_account_label,
             )
-            # Initialize default per-tool policies for all currently enabled tools on this server
-            for tool in server.tools or []:
-                if not tool.is_enabled_globally:
-                    continue
+            # Initialize default per-tool policies for all currently authorized tools on this server
+            for tool in eligible_tools:
                 default_mode = (
                     MCPApprovalMode.REQUIRE_HIL
                     if tool.risk_level == MCPToolRisk.DESTRUCTIVE
@@ -942,16 +1406,19 @@ class MCPRegistryService:
         )
 
     # ------------------------------------------------------------------
-    # Runtime Resolver (`resolve_user_tools`) — 4 Mandatory Security Gates
+    # Runtime Resolver (`resolve_user_tools`) — 5 Mandatory Security Gates
     # ------------------------------------------------------------------
 
     async def resolve_user_tools(self, *, user_id: UUID) -> ResolvedUserTools:
         """Resolve all MCP tools authorized and enabled for `user_id` right now.
 
-        Enforces all 4 security gates live on every turn:
+        Enforces all 5 security gates live on every turn:
         1. Global Admin Switch (`server.is_active` and `tool.is_enabled_globally`).
         2. Live Redis-cached RBAC check (`MCP:MCP_TOOL:EXECUTE` + server/tool `required_permission_id`).
-        3. User Connection check (`in_process` + `auth_type=none` OR active `UserMCPConnection`).
+        2.5. Distribution Scope & User/Role Assignment (`shared_default` vs `assigned_only`
+             at both server and individual tool levels, matching individual `user_id` or `role_id`).
+        3. User Connection check (`in_process` + `auth_type=none` unless explicitly disabled,
+           OR active `UserMCPConnection`).
         4. User Policy & Destructive Risk Floor (policy `is_enabled` + `approval_mode != disabled`;
            `risk_level == destructive` ALWAYS forces HIL approval).
         """
@@ -968,6 +1435,13 @@ class MCPRegistryService:
         servers = await self.repo.list_servers(active_only=True, include_tools=True)
         connections = await self.repo.list_user_connections(user_id=user_id)
         conn_by_server = {c.server_id: c for c in connections}
+        is_super_admin, assigned_server_ids, assigned_tool_ids = (
+            await self._load_user_distribution_grants(
+                user_id=user_id,
+                user_roles=user_roles,
+                servers=servers,
+            )
+        )
 
         policy_by_tool: dict[UUID, UserToolPolicy] = {}
         for conn in connections:
@@ -989,13 +1463,26 @@ class MCPRegistryService:
             if not _user_has_permission(user_roles, user_perms, srv_perm_code):
                 continue
 
+            # Gate 2.5a: Server-level distribution scope check
+            has_server_grant = (
+                is_super_admin
+                or _get_access_scope(srv) == MCPAccessScope.SHARED_DEFAULT
+                or srv.id in assigned_server_ids
+            )
+
             # Gate 3: Connection check
             is_builtin_open = (
                 srv.transport == MCPTransport.IN_PROCESS
                 and srv.auth_type == MCPAuthType.NONE
             )
             conn = conn_by_server.get(srv.id)
-            if not is_builtin_open:
+            if is_builtin_open:
+                if conn is not None and (
+                    not conn.is_enabled
+                    or conn.status != MCPConnectionStatus.CONNECTED
+                ):
+                    continue
+            else:
                 if (
                     conn is None
                     or not conn.is_enabled
@@ -1014,6 +1501,15 @@ class MCPRegistryService:
                     getattr(tool, "required_permission", None)
                 )
                 if not _user_has_permission(user_roles, user_perms, tool_perm_code):
+                    continue
+
+                # Gate 2.5b: Tool-level distribution scope & user/role assignment gate
+                if not self._is_tool_distributed_to_user(
+                    is_super_admin=is_super_admin,
+                    has_server_grant=has_server_grant,
+                    tool=tool,
+                    assigned_tool_ids=assigned_tool_ids,
+                ):
                     continue
 
                 # Gate 4: User tool policy & destructive risk floor
@@ -1047,8 +1543,8 @@ class MCPRegistryService:
                         endpoint_url=srv.endpoint_url,
                         auth_type=getattr(srv, "auth_type", MCPAuthType.NONE),
                         tool_name=tool.tool_name,
-                        display_name=getattr(tool, "display_name", None),
-                        description=str(getattr(tool, "description", "") or tool.tool_name),
+                        display_name=resolve_tool_display_name(tool),
+                        description=str(getattr(tool, "description", "") or resolve_tool_display_name(tool)),
                         risk_level=tool.risk_level,
                         effective_approval_mode=eff_mode,
                         input_schema=dict(tool.input_schema or {}),
