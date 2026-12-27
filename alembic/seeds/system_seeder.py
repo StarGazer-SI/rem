@@ -6,10 +6,18 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from seeds.base_seeder import BaseSeeder
 from core.settings import settings
+from modules.rag.ingestion_pipeline import model as ingestion_model  # noqa: F401
 from modules.system.authentication.auth_model import User, UserStatus
 from modules.system.rbac.rbac_model import Permission, Role, RolePermission, UserRole
 from modules.system.profile.user_profile_model import UserGender, UserProfile
 from modules.system.session import session_model  # noqa: F401
+from modules.system.audit_trail import audit_trail_model  # noqa: F401
+from modules.system.config import model as system_config_model  # noqa: F401
+from modules.personal_chat.chat import model as chat_model  # noqa: F401
+from modules.coworkspace import model as workspace_documents_model  # noqa: F401
+from modules.personal_chat.agent import model as agent_model  # noqa: F401
+from modules.mcp_server import model as mcp_model  # noqa: F401
+from modules.model_memory.personal_chat import model as memory_model  # noqa: F401
 from shares.rbac_enums import RoleName, SystemPermission
 
 

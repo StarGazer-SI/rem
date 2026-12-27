@@ -667,7 +667,10 @@ class RBACRepository(BaseRepository[Role]):
             role = role_map.get(r_enum.value)
             if not role:
                 continue
-            existing_perm_ids = {p.id for p in role.permissions}
+            existing_links_res = await self.db.execute(
+                select(RolePermission.permission_id).where(RolePermission.role_id == role.id)
+            )
+            existing_perm_ids = set(existing_links_res.scalars().all())
             for p_enum in perm_set:
                 code_str = p_enum.value if hasattr(p_enum, "value") else str(p_enum)
                 perm = perm_map.get(code_str)
