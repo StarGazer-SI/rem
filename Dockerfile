@@ -13,16 +13,11 @@ ENV UV_COMPILE_BYTECODE=1 \
     UV_PYTHON_DOWNLOADS=never \
     UV_PYTHON=python3.13
 
-# 1. Install third-party dependencies first for layer caching
+# 1. Install ONLY third-party dependencies into .venv so src/ edits never invalidate the .venv layer.
+#    Runtime stage sets PYTHONPATH="/app/src" and copies src/ directly at the end of the image.
 COPY pyproject.toml uv.lock ./
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-install-project
-
-# 2. Copy application source and install the project non-editably into .venv
-COPY README.md ./
-COPY src/ ./src/
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv sync --locked --no-dev --no-editable
 
 # =======================================================
 # Stage 2: Runtime (minimal, non-root image)
@@ -51,16 +46,8 @@ RUN groupadd --system appgroup \
         /app/.cache/docling \
     && chown -R appuser:appgroup /app /workspace
 
-# Copy built virtualenv, application source, static public assets, migrations, and entrypoint
+# Copy built virtualenv first (changes ONLY when pyproject.toml / uv.lock change)
 COPY --from=builder --chown=appuser:appgroup /app/.venv /app/.venv
-COPY --from=builder --chown=appuser:appgroup /app/src /app/src
-COPY --chown=appuser:appgroup public/ ./public/
-COPY --chown=appuser:appgroup alembic/ ./alembic/
-COPY --chown=appuser:appgroup alembic.ini entrypoint.sh ./
-
-# Normalize line endings and ensure entrypoint script is executable
-RUN sed -i 's/\r$//' /app/entrypoint.sh \
-    && chmod +x /app/entrypoint.sh
 
 ENV PATH="/app/.venv/bin:$PATH" \
     PYTHONPATH="/app/src" \
@@ -77,15 +64,27 @@ ENV PATH="/app/.venv/bin:$PATH" \
 
 USER appuser
 
-# Preload DuckDB httpfs extension so DUCKDB_BACKEND=s3_parquet works without runtime downloads
+# Preload DuckDB httpfs extension BEFORE copying app source so src/ edits keep this layer cached
 RUN if [ "$PRELOAD_DUCKDB_HTTPFS" = "true" ]; then \
         python -c "import duckdb; c = duckdb.connect(':memory:'); c.execute('INSTALL httpfs'); c.close()"; \
     fi
 
-# Optional air-gapped build hook: bake tiktoken + FastEmbed BM25 + Docling artifacts into the image
+# Optional air-gapped build hook: bake tiktoken + FastEmbed BM25 + Docling artifacts BEFORE copying app source
 RUN if [ "$PRELOAD_MODELS" = "true" ]; then \
         python -c "from pathlib import Path; import tiktoken; tiktoken.get_encoding('cl100k_base'); from fastembed.sparse.sparse_text_embedding import SparseTextEmbedding; SparseTextEmbedding(model_name='Qdrant/bm25', cache_dir='/app/.cache/fastembed'); from docling.utils.model_downloader import download_models; download_models(output_dir=Path('/app/.cache/docling'))"; \
     fi
+
+# Copy frequently-changing application files LAST so edits only invalidate tiny layers
+COPY --chown=appuser:appgroup public/ ./public/
+COPY --chown=appuser:appgroup alembic/ ./alembic/
+COPY --chown=appuser:appgroup alembic.ini entrypoint.sh ./
+COPY --chown=appuser:appgroup src/ ./src/
+
+# Normalize line endings and ensure entrypoint script is executable
+USER root
+RUN sed -i 's/\r$//' /app/entrypoint.sh \
+    && chmod +x /app/entrypoint.sh
+USER appuser
 
 EXPOSE 8000
 STOPSIGNAL SIGTERM
