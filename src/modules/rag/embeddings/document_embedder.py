@@ -74,8 +74,14 @@ class DocumentEmbedder:
 
         embeddings = await get_embedder_client().embeddings.create(**request_kwargs)
 
-        # sort by index to guarantee order matches input texts
-        ordered = sorted(embeddings.data, key=lambda item: item.index)
+        # Sort by index when provided; fall back to response position if a provider omits index (None)
+        ordered = [
+            item
+            for _, item in sorted(
+                enumerate(embeddings.data),
+                key=lambda pair: pair[1].index if pair[1].index is not None else pair[0],
+            )
+        ]
         vectors = [item.embedding for item in ordered]
 
         for vec in vectors:
@@ -126,8 +132,9 @@ class DocumentEmbedder:
                 ]
             except Exception as exc:
                 logger.error(
-                    "Internal server error. Check: %s",
+                    "Internal server error. Check: {}: {}",
                     type(exc).__name__,
+                    exc,
                 )
                 raise
 

@@ -163,6 +163,20 @@ class TestDocumentEmbedderInternalEmbed:
 
         assert vectors == [[0.0], [1.0], [2.0]]
 
+    async def test_edge_embed_preserves_order_when_provider_omits_index(
+        self, patched_embedder_model: MagicMock
+    ) -> None:
+        # OpenAI-compatible providers such as Gemini may omit item.index (None)
+        patched_embedder_model.embeddings.create.return_value = make_embed_response(
+            vectors=[[1.0, 2.0], [3.0, 4.0]],
+            indices=[None, None],
+        )
+        embedder = DocumentEmbedder(dimensions=2)
+
+        vectors = await embedder._embed(["a", "b"])
+
+        assert vectors == [[1.0, 2.0], [3.0, 4.0]]
+
     @pytest.mark.parametrize(
         "transient_exc",
         [

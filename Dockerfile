@@ -60,7 +60,7 @@ ENV PATH="/app/.venv/bin:$PATH" \
     HF_HOME="/app/.cache/huggingface" \
     FASTEMBED_CACHE_PATH="/app/.cache/fastembed" \
     TIKTOKEN_CACHE_DIR="/app/.cache/tiktoken" \
-    DOCLING_ARTIFACTS_PATH="/app/.cache/docling"
+    DOCLING_ARTIFACTS_PATH=""
 
 USER appuser
 

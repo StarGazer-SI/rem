@@ -2,6 +2,7 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+from loguru import logger
 from PIL import Image
 from docling_core.transforms.chunker.hybrid_chunker import HybridChunker
 from docling.datamodel.base_models import InputFormat
@@ -78,7 +79,14 @@ class PDFChunker(BaseChunker):
             "images_scale": image_scale,
         }
         if resolved_artifacts:
-            pipeline_kwargs["artifacts_path"] = Path(resolved_artifacts)
+            artifacts_dir = Path(resolved_artifacts)
+            if artifacts_dir.is_dir() and not any(artifacts_dir.iterdir()):
+                logger.warning(
+                    "DOCLING_ARTIFACTS_PATH '{}' is empty; omitting artifacts_path so Docling can auto-download models.",
+                    artifacts_dir,
+                )
+            else:
+                pipeline_kwargs["artifacts_path"] = artifacts_dir
         opts = PdfPipelineOptions(**pipeline_kwargs)
         self.converter = DocumentConverter(
             format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)}

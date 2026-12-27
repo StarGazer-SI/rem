@@ -146,6 +146,29 @@ class TestOpenAICompatibleEmbedding:
         )
         fake_client.close.assert_awaited_once()
 
+    async def test_preserves_order_when_provider_omits_index(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        fake_client = MagicMock()
+        fake_client.close = AsyncMock(return_value=None)
+        fake_client.embeddings.create = AsyncMock(
+            return_value=SimpleNamespace(
+                data=[
+                    SimpleNamespace(index=None, embedding=[0.1, 0.2]),
+                    SimpleNamespace(index=None, embedding=[0.3, 0.4]),
+                ]
+            )
+        )
+        monkeypatch.setattr(sem_mod, "create_embedder_client", lambda: fake_client)
+        monkeypatch.setattr(settings, "EMBEDDING_DIMENSIONS", None)
+        monkeypatch.setattr(settings, "EMBEDDING_SEND_DIMENSIONS", False)
+
+        adapter = OpenAICompatibleEmbedding(model_name="gemini-embedding-2-preview")
+        vectors = await adapter._aget_text_embeddings(["first", "second"])
+
+        assert vectors == [[0.1, 0.2], [0.3, 0.4]]
+        fake_client.close.assert_awaited_once()
+
 
 class TestPDFChunkerDoclingConfigAndOfflineTokenizer:
     def test_docling_artifacts_path_and_ocr_disable_forwarded_to_pipeline_options(
@@ -161,6 +184,18 @@ class TestPDFChunkerDoclingConfigAndOfflineTokenizer:
         assert opts.artifacts_path == artifacts_dir
         assert opts.do_ocr is False
         assert opts.do_table_structure is True
+
+    def test_empty_docling_artifacts_dir_is_omitted_for_auto_download(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        empty_dir = tmp_path / "empty-docling"
+        empty_dir.mkdir()
+        monkeypatch.setattr(settings, "DOCLING_ARTIFACTS_PATH", str(empty_dir))
+
+        chunker = PDFChunker("sample.pdf")
+        opts = chunker.converter.format_to_options[InputFormat.PDF].pipeline_options
+
+        assert opts.artifacts_path is None
 
     def test_pdf_chunker_supports_offline_fallback_tokenizer(
         self, monkeypatch: pytest.MonkeyPatch
