@@ -11,6 +11,36 @@ A production-oriented, **model, infrastructure, and environment-agnostic** multi
 
 ### Quick Start
 
+#### Option 1: One-Command Full-Stack Install (Recommended — Includes Web UI, Caddy HTTPS & Setup Wizard)
+
+Requires [Docker](https://docs.docker.com/get-docker/) (Docker Desktop on Windows/macOS or Docker Engine + Compose v2 on Linux).
+
+**Windows (PowerShell):**
+```powershell
+irm https://raw.githubusercontent.com/StarGazer-SI/star-cluster/main/packaging/scripts/install.ps1 | iex
+```
+
+**Linux / macOS:**
+```bash
+curl -fsSL https://raw.githubusercontent.com/StarGazer-SI/star-cluster/main/packaging/scripts/install.sh | sh
+```
+
+Once installed, **`remctl`** opens the guided Setup Wizard in your browser (`http://127.0.0.1:3001`, or interactive TUI over SSH on headless servers):
+1. Choose your domain (`localhost` or custom domain with automatic Let's Encrypt HTTPS) and create your initial SuperAdmin account.
+2. Leave any backend (`Postgres`, `Redis`, `Qdrant`, `MinIO`, `Ollama`) on **Auto-Managed** to provision it locally, or plug in external cloud URLs. *(Missing local Ollama models always ask for confirmation before downloading.)*
+3. Run live pre-flight checks (`remctl doctor`) and deploy (`remctl deploy`) — reboot recovery is registered automatically.
+
+> Prefer a clickable native installer (`.msi`, `.pkg`, `.deb`, `.rpm`)? Download directly from [**Star Cluster Releases**](https://github.com/StarGazer-SI/star-cluster/releases/latest).
+
+#### Option 2: Run Directly with Docker (API / Local Development)
+
+**Using the pre-built GHCR image** *(against external Postgres/Redis/Qdrant/S3 in `.env`)*:
+```bash
+docker run -d --name rem-api -p 8000:8000 --env-file .env --restart unless-stopped ghcr.io/stargazer-si/rem:v0.1.0
+```
+*(For air-gapped / preloaded model caches, use `ghcr.io/stargazer-si/rem:v0.1.0-offline`.)*
+
+**Or with Docker Compose from this repository:**
 1. Copy [`.env.example`](.env.example) to `.env` and set your model provider keys (or point to local Ollama).
 2. Start the full local stack: `docker compose --profile local-infra up -d` *(or `docker compose up -d api` against cloud services in `.env`)*.
 3. Verify live readiness at `GET /ready` and explore interactive routes at `/docs` *(automatically disabled in `prod`)*.
