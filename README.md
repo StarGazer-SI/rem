@@ -36,9 +36,9 @@ Once installed, **`remctl`** opens the guided Setup Wizard in your browser (`htt
 
 **Using the pre-built GHCR image** *(against external Postgres/Redis/Qdrant/S3 in `.env`)*:
 ```bash
-docker run -d --name rem-api -p 8000:8000 --env-file .env --restart unless-stopped ghcr.io/stargazer-si/rem:v0.1.0
+docker run -d --name rem-api -p 8000:8000 --env-file .env --restart unless-stopped ghcr.io/stargazer-si/rem:0.1.0
 ```
-*(For air-gapped / preloaded model caches, use `ghcr.io/stargazer-si/rem:v0.1.0-offline`.)*
+*(For air-gapped / preloaded model caches, use `ghcr.io/stargazer-si/rem:0.1.0-offline`.)*
 
 **Or with Docker Compose from this repository:**
 1. Copy [`.env.example`](.env.example) to `.env` and set your model provider keys (or point to local Ollama).
