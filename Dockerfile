@@ -59,8 +59,7 @@ ENV PATH="/app/.venv/bin:$PATH" \
     RUN_MIGRATIONS_ON_START="true" \
     HF_HOME="/app/.cache/huggingface" \
     FASTEMBED_CACHE_PATH="/app/.cache/fastembed" \
-    TIKTOKEN_CACHE_DIR="/app/.cache/tiktoken" \
-    DOCLING_ARTIFACTS_PATH=""
+    TIKTOKEN_CACHE_DIR="/app/.cache/tiktoken"
 
 USER appuser
 

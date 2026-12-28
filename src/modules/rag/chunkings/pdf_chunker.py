@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -7,6 +8,7 @@ from PIL import Image
 from docling_core.transforms.chunker.hybrid_chunker import HybridChunker
 from docling.datamodel.base_models import InputFormat
 from docling.datamodel.pipeline_options import PdfPipelineOptions
+from docling.datamodel.settings import settings as docling_settings
 from docling.document_converter import DocumentConverter, PdfFormatOption
 from docling_core.transforms.chunker.tokenizer.base import BaseTokenizer
 from docling_core.transforms.chunker.tokenizer.openai import OpenAITokenizer
@@ -78,15 +80,23 @@ class PDFChunker(BaseChunker):
             "generate_picture_images": generate_picture_images,
             "images_scale": image_scale,
         }
-        if resolved_artifacts:
-            artifacts_dir = Path(resolved_artifacts)
+        if resolved_artifacts and str(resolved_artifacts).strip():
+            artifacts_dir = Path(str(resolved_artifacts).strip())
             if artifacts_dir.is_dir() and not any(artifacts_dir.iterdir()):
                 logger.warning(
                     "DOCLING_ARTIFACTS_PATH '{}' is empty; omitting artifacts_path so Docling can auto-download models.",
                     artifacts_dir,
                 )
+                os.environ.pop("DOCLING_ARTIFACTS_PATH", None)
+                docling_settings.artifacts_path = None
             else:
                 pipeline_kwargs["artifacts_path"] = artifacts_dir
+        else:
+            # Ensure blank DOCLING_ARTIFACTS_PATH="" in container env cannot make Docling resolve Path(".")
+            if not (os.environ.get("DOCLING_ARTIFACTS_PATH") or "").strip():
+                os.environ.pop("DOCLING_ARTIFACTS_PATH", None)
+            if docling_settings.artifacts_path is not None and str(docling_settings.artifacts_path) in ("", "."):
+                docling_settings.artifacts_path = None
         opts = PdfPipelineOptions(**pipeline_kwargs)
         self.converter = DocumentConverter(
             format_options={InputFormat.PDF: PdfFormatOption(pipeline_options=opts)}
