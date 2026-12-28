@@ -197,6 +197,23 @@ class TestPDFChunkerDoclingConfigAndOfflineTokenizer:
 
         assert opts.artifacts_path is None
 
+    def test_blank_docling_env_clears_docling_dot_path_for_auto_download(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import os
+        from docling.datamodel.settings import settings as docling_settings
+
+        monkeypatch.setenv("DOCLING_ARTIFACTS_PATH", "")
+        monkeypatch.setattr(settings, "DOCLING_ARTIFACTS_PATH", None)
+        monkeypatch.setattr(docling_settings, "artifacts_path", Path("."))
+
+        chunker = PDFChunker("sample.pdf")
+        opts = chunker.converter.format_to_options[InputFormat.PDF].pipeline_options
+
+        assert opts.artifacts_path is None
+        assert docling_settings.artifacts_path is None
+        assert "DOCLING_ARTIFACTS_PATH" not in os.environ
+
     def test_pdf_chunker_supports_offline_fallback_tokenizer(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
