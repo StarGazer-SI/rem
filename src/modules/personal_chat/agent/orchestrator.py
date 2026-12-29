@@ -53,6 +53,11 @@ from modules.personal_chat.agent.schema import (
     SendChatMessageRequest,
     StartConversationMessageRequest,
 )
+from modules.personal_chat.agent.thought_sanitizer import (
+    DEFAULT_MAX_THOUGHT_CHARS,
+    sanitize_thought_text,
+    sanitize_user_intent,
+)
 from modules.personal_chat.chat.model import (
     ConversationStatus,
     MessageRole,
@@ -245,58 +250,254 @@ _CLIENT_TOOL_LABELS: dict[str, tuple[str, str]] = {
 }
 
 _CLIENT_STEP_LABELS: dict[str, tuple[str, str]] = {
-    "retrieve": ("Searching documents...", "Searched documents"),
-    "retrieve_all": ("Searching documents...", "Searched documents"),
-    "crag_rewrite": ("Refining search across your documents...", "Refined document search"),
-    "plan_subqueries": ("Planning search...", "Planned search"),
-    "plan_step": ("Thinking...", "Planned next step"),
-    "plan": ("Planning response...", "Planned response"),
-    "supervisor_plan": ("Planning response...", "Planned response"),
-    "discover_tools": ("Preparing tools...", "Prepared tools"),
-    "verify": ("Verifying answer...", "Verified answer"),
-    "supervisor_verify": ("Verifying answer...", "Verified answer"),
-    "synthesize": ("Writing response...", "Finished writing response"),
-    "tool_call": ("Running tool...", "Finished tool"),
+    "retrieve": ("Searching your documents…", "Searched your documents"),
+    "retrieval": ("Searching your documents…", "Searched your documents"),
+    "retrieve_all": ("Searching your documents…", "Searched your documents"),
+    "crag_rewrite": ("Broadening search across your files…", "Refined document search"),
+    "plan_subqueries": ("Analyzing your question…", "Focused search strategy"),
+    "plan_step": ("Evaluating next step…", "Determined next step"),
+    "plan": ("Analyzing your request…", "Ready to proceed"),
+    "supervisor_plan": ("Analyzing your request…", "Ready to proceed"),
+    "discover_tools": ("Selecting workspace capabilities…", "Selected capabilities"),
+    "verify": ("Double-checking against your sources…", "Verified findings"),
+    "supervisor_verify": ("Double-checking against your sources…", "Verified findings"),
+    "synthesize": ("Drafting response…", "Finished drafting response"),
+    "tool_call": ("Checking workspace data…", "Finished checking data"),
 }
+
+_GENERIC_TASK_TITLES = frozenset(
+    {
+        "multi-step analytical investigation",
+        "execute task",
+        "task",
+        "single_step",
+        "multi_step",
+    }
+)
+
+
+def _format_filename_list(raw_names: Any, *, max_shown: int = 2) -> list[str]:
+    if not isinstance(raw_names, list):
+        return []
+    cleaned: list[str] = []
+    seen: set[str] = set()
+    for item in raw_names:
+        if not isinstance(item, str):
+            continue
+        name = item.strip()
+        if not name or name in seen:
+            continue
+        seen.add(name)
+        cleaned.append(name[:64])
+        if len(cleaned) >= max_shown + 2:
+            break
+    return cleaned
+
+
+def _describe_files(names: list[str], total_count: int = 0) -> str:
+    if not names:
+        return ""
+    if len(names) == 1:
+        extra = max(0, total_count - 1)
+        return f"{names[0]} and {extra} other {'file' if extra == 1 else 'files'}" if extra > 0 else names[0]
+    shown = names[:2]
+    extra = max(len(names) - 2, total_count - len(shown), 0)
+    if extra > 0:
+        return f"{shown[0]}, {shown[1]}, and {extra} more"
+    return f"{shown[0]} and {shown[1]}"
+
+
+def _format_pages_detail(raw_pages: Any) -> str | None:
+    if not isinstance(raw_pages, list):
+        return None
+    pages = sorted({int(p) for p in raw_pages if isinstance(p, int) and p > 0})[:4]
+    if not pages:
+        return None
+    if len(pages) == 1:
+        return f"Page {pages[0]}"
+    return "Pages " + ", ".join(str(p) for p in pages)
 
 
 def format_client_step_event(
     event_name: str,
     step_data: dict[str, Any],
 ) -> dict[str, Any]:
-    """Translate raw internal tool/step metadata into clean user-facing SSE status payloads.
+    """Translate raw internal tool/step metadata into smart, sanitized client SSE payloads.
 
-    Strips internal tool identifiers (e.g., ``run_duckdb_sql``), raw SQL/arguments,
-    and internal router/worker node names before publishing to client SSE streams.
+    Combines Option 1 (contextual metadata like filenames, page hits, match counts,
+    safe query snippets) with Option 3a (sanitized planner ``user_facing_intent``)
+    while strictly stripping internal tool IDs, UUIDs, raw SQL, and router internals.
     """
     is_completed = event_name == "step_completed"
     idx = 1 if is_completed else 0
 
     raw_tool = str(step_data.get("tool_name") or step_data.get("tool") or "").strip().lower()
     raw_step = str(step_data.get("step") or step_data.get("task_type") or "").strip().lower()
+    args = step_data.get("arguments") if isinstance(step_data.get("arguments"), dict) else {}
+
+    user_intent = sanitize_user_intent(step_data.get("user_facing_intent"), max_len=110)
+    detail: str | None = None
+    sources: list[str] = []
 
     if raw_tool:
         pair = _CLIENT_TOOL_LABELS.get(raw_tool)
         if pair is None:
             if "sql" in raw_tool or "table" in raw_tool or "duckdb" in raw_tool:
-                pair = ("Reading table...", "Finished reading table")
+                pair = ("Analyzing spreadsheet data…", "Calculated spreadsheet results")
             elif "image" in raw_tool or "vision" in raw_tool:
-                pair = ("Inspecting image...", "Inspected image")
+                pair = ("Inspecting image…", "Inspected image")
             elif "search" in raw_tool or "retriev" in raw_tool or "chunk" in raw_tool:
-                pair = ("Searching documents...", "Searched documents")
+                pair = ("Searching your documents…", "Searched your documents")
             elif "turn" in raw_tool or "memory" in raw_tool:
-                pair = ("Reviewing earlier conversation...", "Reviewed earlier conversation")
+                pair = ("Reviewing earlier conversation…", "Reviewed earlier conversation")
             elif "doc" in raw_tool:
-                pair = ("Working on document...", "Finished document update")
+                pair = ("Working on document…", "Updated document")
             else:
                 pair = ("Using connected tool...", "Finished using tool")
         label = pair[idx]
+
+        # Enrich with safe, sanitized query/title snippets on tool start.
+        if not is_completed:
+            raw_query = args.get("query") or args.get("search_query") or args.get("rewritten_query")
+            safe_query = sanitize_user_intent(
+                str(raw_query) if isinstance(raw_query, str) else None, max_len=64
+            )
+            raw_title = args.get("title") or args.get("document_title")
+            safe_title = sanitize_user_intent(
+                str(raw_title) if isinstance(raw_title, str) else None, max_len=56
+            )
+            if raw_tool == "web_search" and safe_query:
+                label = f'Searching the web for "{safe_query}"…'
+            elif raw_tool in {"search_document_chunks", "retrieve_documents"} and safe_query:
+                label = f'Searching documents for "{safe_query}"…'
+            elif raw_tool == "create_workspace_document" and safe_title:
+                label = f'Drafting "{safe_title}"…'
+            elif raw_tool in {"update_workspace_document", "apply_document_edit"} and safe_title:
+                label = f'Updating "{safe_title}"…'
+            elif raw_tool == "read_workspace_document" and safe_title:
+                label = f'Reading "{safe_title}"…'
+    elif raw_step in {"retrieval", "retrieve", "retrieve_all"}:
+        if not is_completed:
+            doc_names = _format_filename_list(step_data.get("doc_filenames"))
+            doc_count = int(step_data.get("doc_count") or len(doc_names))
+            sources = doc_names[:3]
+            if doc_names:
+                label = f"Searching {_describe_files(doc_names, doc_count)}…"
+            else:
+                label = "Searching your documents…"
+            sub_q_count = step_data.get("sub_query_count")
+            if isinstance(sub_q_count, int) and sub_q_count > 1:
+                detail = f"Running {sub_q_count} focused lookups"
+        else:
+            chunk_count = int(step_data.get("chunk_count") or 0)
+            src_names = _format_filename_list(step_data.get("source_filenames"))
+            sources = src_names[:3]
+            pages_detail = _format_pages_detail(step_data.get("pages"))
+            if chunk_count > 0:
+                noun = "passage" if chunk_count == 1 else "passages"
+                if src_names:
+                    label = f"Found {chunk_count} relevant {noun} in {_describe_files(src_names)}"
+                else:
+                    label = f"Found {chunk_count} relevant {noun}"
+                detail = pages_detail
+            else:
+                label = "No matching passages found in your documents"
+    elif raw_step == "crag_rewrite":
+        if not is_completed:
+            label = "Broadening search across your files…"
+        else:
+            chunk_count = int(step_data.get("chunk_count") or 0)
+            if chunk_count > 0:
+                noun = "passage" if chunk_count == 1 else "passages"
+                label = f"Found {chunk_count} {noun} after refining search"
+            else:
+                label = "Refined document search"
+    elif raw_step == "plan_subqueries":
+        if not is_completed:
+            doc_names = _format_filename_list(step_data.get("doc_filenames"))
+            sources = doc_names[:3]
+            label = (
+                f"Analyzing how to search {_describe_files(doc_names)}…"
+                if doc_names
+                else "Analyzing your question…"
+            )
+        else:
+            sub_count = int(step_data.get("sub_query_count") or len(step_data.get("sub_queries") or []))
+            if user_intent:
+                label = user_intent
+                if sub_count > 1:
+                    detail = f"{sub_count} focused lookups"
+            elif sub_count > 1:
+                label = f"Breaking lookup into {sub_count} focused angles"
+            else:
+                label = "Focused search strategy"
+    elif raw_step == "supervisor_plan":
+        cycle = int(step_data.get("cycle") or 1)
+        if not is_completed:
+            doc_names = _format_filename_list(step_data.get("doc_filenames"))
+            sources = doc_names[:3]
+            if cycle > 1:
+                label = "Reviewing findings for next step…"
+            elif doc_names:
+                label = f"Analyzing your request across {_describe_files(doc_names)}…"
+            else:
+                label = "Analyzing your request…"
+        else:
+            decision = str(step_data.get("decision") or "").lower()
+            raw_titles = step_data.get("task_titles")
+            safe_titles = [
+                t
+                for item in (raw_titles if isinstance(raw_titles, list) else [])
+                if (t := sanitize_user_intent(str(item), max_len=60))
+                and t.lower() not in _GENERIC_TASK_TITLES
+            ][:2]
+            if user_intent:
+                label = user_intent
+                if safe_titles:
+                    detail = " · ".join(safe_titles)
+            elif decision == "verify":
+                label = "Gathered enough evidence — double-checking"
+            elif decision == "clarify":
+                label = "Preparing a clarifying question"
+            elif safe_titles:
+                label = f"Investigating: {' & '.join(safe_titles)}"
+            else:
+                label = "Mapped out the next steps"
+    elif raw_step == "plan_step":
+        raw_title = step_data.get("title")
+        safe_title = sanitize_user_intent(
+            str(raw_title) if isinstance(raw_title, str) else None, max_len=64
+        )
+        if safe_title and safe_title.lower() in _GENERIC_TASK_TITLES:
+            safe_title = None
+        if not is_completed:
+            label = f"Working on {safe_title}…" if safe_title else "Analyzing findings…"
+        else:
+            decision = str(step_data.get("decision") or "").lower()
+            if user_intent:
+                label = user_intent
+            elif decision == "verify":
+                label = "Ready to verify findings"
+            elif safe_title:
+                label = f"Progressing on {safe_title}"
+            else:
+                label = "Determined next step"
+    elif raw_step in {"verify", "supervisor_verify"}:
+        if not is_completed:
+            label = "Double-checking against your sources…"
+        else:
+            passed = step_data.get("passed")
+            label = "Verified findings" if passed is not False else "Refining answer for completeness"
     elif raw_step in _CLIENT_STEP_LABELS:
         label = _CLIENT_STEP_LABELS[raw_step][idx]
     else:
-        label = "Completed step" if is_completed else "Working..."
+        label = "Completed step" if is_completed else "Analyzing…"
 
     payload: dict[str, Any] = {"label": label}
+    if detail:
+        payload["detail"] = detail
+    if sources:
+        payload["sources"] = sources
     if is_completed:
         payload["success"] = step_data.get("success", not bool(step_data.get("error")))
         if isinstance(step_data.get("latency_ms"), (int, float)):
@@ -1718,6 +1919,7 @@ class ChatOrchestratorService:
         selected_route = resume_route or PipelineRoute.SINGLE_STEP
         router_reason: str | None = None
         answer_tokens: list[str] = []
+        emitted_thought_chars = 0
         raw_citations: list[dict[str, Any]] = []
         done_payload: dict[str, Any] = {}
         pending_hil_payload: dict[str, Any] | None = None
@@ -1755,25 +1957,44 @@ class ChatOrchestratorService:
 
         try:
             if attachment_candidates and resume_route is None:
-                has_doc_candidates = any(
-                    not is_image_mime_type(c.mime_type) for c in attachment_candidates
+                doc_candidates = [
+                    c for c in attachment_candidates if not is_image_mime_type(c.mime_type)
+                ]
+                has_doc_candidates = bool(doc_candidates)
+                doc_names = _format_filename_list(
+                    [c.filename for c in doc_candidates if c.filename]
                 )
                 if has_doc_candidates:
+                    read_label = (
+                        f"Reading {_describe_files(doc_names, len(doc_candidates))}…"
+                        if doc_names
+                        else "Reading attached file…"
+                    )
                     await handle.publish(
                         event="step_started",
                         route=None,
-                        data={"status": "running", "label": "Reading attached file..."},
+                        data={
+                            "status": "running",
+                            "label": read_label,
+                            **({"sources": doc_names[:3]} if doc_names else {}),
+                        },
                     )
                 inline_images, inline_docs = await self._attachment_loader.load(
                     attachment_candidates
                 )
                 if has_doc_candidates:
+                    done_label = (
+                        f"Read {_describe_files(doc_names, len(doc_candidates))}"
+                        if doc_names
+                        else "Finished reading attached file"
+                    )
                     await handle.publish(
                         event="step_completed",
                         route=None,
                         data={
                             "status": "completed",
-                            "label": "Finished reading attached file",
+                            "label": done_label,
+                            **({"sources": doc_names[:3]} if doc_names else {}),
                         },
                     )
                 if inline_images or inline_docs:
@@ -1806,6 +2027,25 @@ class ChatOrchestratorService:
                     delta = str(ev_data.get("delta") or "")
                     if delta:
                         answer_tokens.append(delta)
+                elif ev_name == "thought_delta":
+                    raw_thought = str(ev_data.get("delta") or "")
+                    if raw_thought and emitted_thought_chars < DEFAULT_MAX_THOUGHT_CHARS:
+                        safe_thought = sanitize_thought_text(raw_thought)
+                        if safe_thought:
+                            remaining = DEFAULT_MAX_THOUGHT_CHARS - emitted_thought_chars
+                            if emitted_thought_chars > 0:
+                                prefix = "\n" if raw_thought.startswith("\n") else " "
+                            else:
+                                prefix = ""
+                            piece = f"{prefix}{safe_thought}"[:remaining]
+                            if piece:
+                                emitted_thought_chars += len(piece)
+                                await handle.publish(
+                                    event="thought_delta",
+                                    route=None,
+                                    data={"delta": piece},
+                                )
+                    continue
                 elif ev_name == "citations":
                     cits = ev_data.get("citations")
                     if isinstance(cits, list):

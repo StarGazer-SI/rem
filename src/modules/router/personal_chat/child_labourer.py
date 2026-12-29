@@ -99,7 +99,9 @@ _PLAN_STEP_SYSTEM_PROMPT = (
     "- If a STAGNATION ALERT, CONVERGENCE WARNING, or VERIFICATION FEEDBACK is present, you MUST "
     "either converge immediately to `verify` (if the end-goal is met) or pivot strategy. NEVER "
     "repeat the same failing or redundant write/read call.\n"
-    f"- For `draft_answer` and `blocker_reason`, strictly obey:\n{INTERNAL_NON_DISCLOSURE_RULE}"
+    "- Also include a concise, natural 6-12 word `user_facing_intent` describing what you are "
+    "doing next for the user (never mentioning internal tool names, IDs, or worker names).\n"
+    f"- For `draft_answer`, `blocker_reason`, and `user_facing_intent`, strictly obey:\n{INTERNAL_NON_DISCLOSURE_RULE}"
 )
 
 _ACT_SYSTEM_PROMPT = (
@@ -156,6 +158,10 @@ class _PlanStepWire(BaseModel):
     blocked_criteria_ids: list[str] = Field(
         default_factory=list,
         description="IDs from locked end_goal.criteria that are unrecoverably blocked.",
+    )
+    user_facing_intent: str | None = Field(
+        default=None,
+        description="Brief 6-12 word natural user-facing status describing the next action (no internal terms/IDs).",
     )
 
 
@@ -503,8 +509,10 @@ class ChildLabourer:
                     data={
                         "step": "plan_step",
                         "actor_id": task.task_id,
+                        "title": task.title,
                         "cycle": cycle_count,
                         "decision": decision,
+                        "user_facing_intent": wire.user_facing_intent,
                         "reasoning": wire.reasoning[:400],
                         "tool_thoughts": thoughts,
                         "end_goal_resolved": end_goal.is_resolved(),

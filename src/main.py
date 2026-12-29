@@ -2,10 +2,11 @@ import asyncio
 from contextlib import asynccontextmanager
 from typing import Any, AsyncGenerator
 
-from fastapi import FastAPI, Request
+from fastapi import FastAPI
 from fastapi.responses import JSONResponse
 from loguru import logger
 from sqlalchemy import text
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from core.logging import setup_logging
 from core.runtime_config import (
@@ -301,16 +302,25 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Pin immutable Tier 1 runtime config snapshot per HTTP request (zero mid-request tearing)
-@app.middleware("http")
-async def pin_runtime_config_middleware(request: Request, call_next):
-    with pin_runtime_config():
-        return await call_next(request)
+class _PinRuntimeConfigMiddleware:
+    """Pure ASGI middleware pinning an immutable Tier 1 runtime config snapshot per request."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        with pin_runtime_config():
+            await self.app(scope, receive, send)
 
 
-# Register global middleware (LIFO order: last added = outermost)
+# Register global pure-ASGI middleware (LIFO order: last added = outermost)
+# Using pure ASGI middleware everywhere avoids Starlette BaseHTTPMiddleware stream buffering.
 # CORSMiddleware must be registered last so preflight OPTIONS bypass JWTValidator
 # and error responses (401/403/500) still carry CORS headers.
+app.add_middleware(_PinRuntimeConfigMiddleware)
 app.add_middleware(LoggingMiddleware)
 if settings.ENABLE_AUTH_MIDDLEWARE:
     app.add_middleware(JWTValidator)

@@ -201,6 +201,146 @@ def optional_reasoning_kwargs(reasoning_effort: str | None = None) -> dict[str, 
     return {"reasoning_effort": cleaned} if cleaned else {}
 
 
+# Cache of (base_url, model_name) pairs known to reject thinking/reasoning stream kwargs
+# so subsequent turns skip the extra BadRequestError round-trip.
+_UNSUPPORTED_THINKING_STREAM_MODELS: set[tuple[str, str]] = set()
+
+
+def _client_base_url_key(client: AsyncOpenAI) -> str:
+    try:
+        return str(getattr(client, "base_url", "") or "").rstrip("/").lower()
+    except Exception:
+        return ""
+
+
+def _build_thinking_stream_kwargs(
+    client: AsyncOpenAI,
+    *,
+    model: str,
+    enable_thinking: bool,
+    reasoning_effort: str | None = None,
+) -> dict[str, Any]:
+    """Build optional reasoning/thought-summary kwargs for streaming chat completions.
+
+    - Always respects ``optional_reasoning_kwargs()``.
+    - For Google Gemini OpenAI-compatible endpoints, requests ``include_thoughts=True``
+      so thought summaries arrive on ``delta.reasoning_content`` unless the model is
+      known to reject it or ``reasoning_effort`` is explicitly ``none``.
+    """
+    if not enable_thinking:
+        return {}
+
+    base_key = _client_base_url_key(client)
+    cache_key = (base_key, model.strip().lower())
+    if cache_key in _UNSUPPORTED_THINKING_STREAM_MODELS:
+        return {}
+
+    kwargs = optional_reasoning_kwargs(reasoning_effort)
+    effort_val = str(kwargs.get("reasoning_effort") or "").lower()
+    if effort_val == "none":
+        return kwargs
+
+    host = (urlparse(base_key).hostname or "").lower()
+    if host == "generativelanguage.googleapis.com":
+        kwargs["extra_body"] = {
+            "google": {
+                "thinking_config": {
+                    "include_thoughts": True,
+                }
+            }
+        }
+    return kwargs
+
+
+async def create_chat_stream_with_fallback(
+    client: AsyncOpenAI,
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    temperature: float,
+    max_tokens: int,
+    timeout: float,
+    tools: list[dict[str, Any]] | None = None,
+    enable_thinking: bool = True,
+    reasoning_effort: str | None = None,
+) -> Any:
+    """Create a streaming chat completion with automatic zero-error thinking fallback.
+
+    If a model or provider rejects ``reasoning_effort`` or provider-specific
+    ``extra_body`` thought parameters with ``BadRequestError``, caches the model as
+    unsupported and immediately retries cleanly without thinking kwargs.
+    """
+    base_kwargs: dict[str, Any] = {
+        "model": model,
+        "temperature": temperature,
+        "max_tokens": max_tokens,
+        "timeout": timeout,
+        "stream": True,
+        "messages": messages,
+    }
+    if tools:
+        base_kwargs["tools"] = tools
+        base_kwargs["tool_choice"] = "auto"
+
+    thinking_kwargs = _build_thinking_stream_kwargs(
+        client,
+        model=model,
+        enable_thinking=enable_thinking,
+        reasoning_effort=reasoning_effort,
+    )
+    if not thinking_kwargs:
+        return await client.chat.completions.create(**base_kwargs)
+
+    try:
+        return await client.chat.completions.create(**base_kwargs, **thinking_kwargs)
+    except BadRequestError as exc:
+        base_key = _client_base_url_key(client)
+        _UNSUPPORTED_THINKING_STREAM_MODELS.add((base_key, model.strip().lower()))
+        logger.info(
+            "Model '%s' rejected thinking stream parameters (%s); falling back to standard stream.",
+            model,
+            exc,
+        )
+        return await client.chat.completions.create(**base_kwargs)
+
+
+def extract_reasoning_delta(delta: Any) -> str | None:
+    """Safely extract provider-agnostic reasoning/thought delta text from a stream chunk.
+
+    Supports ``reasoning_content`` (DeepSeek, Gemini OpenAI-compat, vLLM, Ollama, Qwen),
+    ``reasoning`` (OpenRouter/proxies), Pydantic ``model_extra``, and structured
+    ``reasoning_details`` lists. Never raises on unexpected provider chunk shapes.
+    """
+    if delta is None:
+        return None
+    try:
+        for attr in ("reasoning_content", "reasoning"):
+            val = getattr(delta, attr, None)
+            if isinstance(val, str) and val:
+                return val
+
+        extra = getattr(delta, "model_extra", None)
+        if isinstance(extra, dict):
+            for key in ("reasoning_content", "reasoning", "thought"):
+                val = extra.get(key)
+                if isinstance(val, str) and val:
+                    return val
+
+            details = extra.get("reasoning_details")
+            if isinstance(details, list):
+                pieces: list[str] = []
+                for item in details:
+                    if isinstance(item, dict):
+                        txt = item.get("text") or item.get("summary")
+                        if isinstance(txt, str) and txt:
+                            pieces.append(txt)
+                if pieces:
+                    return "".join(pieces)
+    except Exception:
+        return None
+    return None
+
+
 def _expanded_token_ceiling(current_max_tokens: int) -> int:
     cap = max(1024, int(get_runtime_config().models_active.llm_structured_max_tokens_cap))
     return min(max(current_max_tokens * 3, 2048), cap)

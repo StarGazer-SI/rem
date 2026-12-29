@@ -24,9 +24,19 @@ from openai import (
 from pydantic import BaseModel, ConfigDict, Field
 
 from clients.langgraph_checkpointer import get_langgraph_checkpointer
-from clients.openai_client import get_llm_client, parse_structured_completion
+from clients.openai_client import (
+    create_chat_stream_with_fallback,
+    extract_reasoning_delta,
+    get_llm_client,
+    parse_structured_completion,
+)
 from core.runtime_config import get_runtime_config
 from core.settings import settings
+from modules.personal_chat.agent.thought_sanitizer import (
+    StreamingThoughtSanitizer,
+    extract_manifest_filenames,
+    extract_safe_chunk_sources,
+)
 from modules.mcp_server.context import tool_request_scope
 from modules.mcp_server.dispatcher import MultiServerMCPClient
 from modules.mcp_server.schema import ToolRequestScope
@@ -83,7 +93,10 @@ _SUBQUERY_SYSTEM_PROMPT = (
     "Decompose the user's complex office query into 1 to 3 concise, non-overlapping "
     "search sub-queries for hybrid document retrieval (dense + BM25). "
     "Preserve exact years, policy names, departments, numbers, and document titles. "
-    "If the query is already focused on a single comparison target, return 1-2 queries."
+    "If the query is already focused on a single comparison target, return 1-2 queries. "
+    "Also provide a crisp, natural 6-12 word `user_facing_intent` describing what you are "
+    "about to look up for the user (e.g., 'Comparing Q3 operating margins across your financial reports'). "
+    "Never mention internal tool names, IDs, or system terms in `user_facing_intent`."
 )
 
 _MULTI_STEP_SYNTHESIS_PROMPT = (
@@ -109,6 +122,10 @@ class _SubQueryPlanWire(BaseModel):
 
     sub_queries: list[str] = Field(
         description="1 to 3 concise search queries covering distinct facets of the user question."
+    )
+    user_facing_intent: str | None = Field(
+        default=None,
+        description="Brief 6-12 word natural user-facing status describing what is being investigated (no internal terms/IDs).",
     )
 
 
@@ -284,7 +301,7 @@ class MultiStepRouter:
         *,
         manifest_block: str = "",
         model_name: str | None = None,
-    ) -> list[str]:
+    ) -> tuple[list[str], str | None]:
         user_msg = (
             f"{query}\n\n{manifest_block}" if manifest_block else query
         )
@@ -294,7 +311,7 @@ class MultiStepRouter:
         ]
         fallback_prompt = (
             f"{_SUBQUERY_SYSTEM_PROMPT}\n"
-            'Return ONLY JSON: {"sub_queries": ["..."]}.'
+            'Return ONLY JSON: {"sub_queries": ["..."], "user_facing_intent": "..."}.'
         )
         parsed, raw = await parse_structured_completion(
             self.client,
@@ -307,17 +324,20 @@ class MultiStepRouter:
             timeout=20.0,
         )
         if parsed is not None:
-            return list(parsed.sub_queries)  # type: ignore[attr-defined]
+            return (
+                list(parsed.sub_queries),  # type: ignore[attr-defined]
+                getattr(parsed, "user_facing_intent", None),
+            )
         return self._parse_subqueries_json(raw)
 
     @staticmethod
-    def _parse_subqueries_json(raw: str) -> list[str]:
+    def _parse_subqueries_json(raw: str) -> tuple[list[str], str | None]:
         cleaned = _JSON_FENCE_RE.sub("", (raw or "").strip()).strip()
         if not cleaned:
-            return []
+            return [], None
         data = json.loads(cleaned)
         validated = _SubQueryPlanWire.model_validate(data)
-        return list(validated.sub_queries)
+        return list(validated.sub_queries), validated.user_facing_intent
 
     async def _stream_synthesis_llm(
         self,
@@ -326,13 +346,14 @@ class MultiStepRouter:
         has_images: bool = False,
         model_name: str | None = None,
     ) -> Any:
-        return await self.client.chat.completions.create(
+        return await create_chat_stream_with_fallback(
+            self.client,
             model=model_name or self.model_name,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,
-            stream=True,
             messages=messages,
+            enable_thinking=True,
         )
 
     async def _retrieve_across_subqueries(
@@ -431,19 +452,27 @@ class MultiStepRouter:
                 }
 
             plan_start = time.perf_counter()
+            doc_filenames = extract_manifest_filenames(manifest, req.inline_documents)
             writer(
                 RouterStreamEvent(
                     event="step_started",
                     route=PipelineRoute.MULTI_STEP,
-                    data={"step": "plan_subqueries"},
+                    data={
+                        "step": "plan_subqueries",
+                        "doc_filenames": doc_filenames,
+                    },
                 )
             )
             try:
-                raw_queries = await router._plan_subqueries_llm(
+                plan_res = await router._plan_subqueries_llm(
                     req.query,
                     manifest_block=manifest.to_prompt_block(),
                     model_name=req.model_name,
                 )
+                if isinstance(plan_res, tuple):
+                    raw_queries, user_facing_intent = plan_res
+                else:
+                    raw_queries, user_facing_intent = plan_res, None
                 cleaned = list(
                     dict.fromkeys(
                         q.strip() for q in raw_queries if isinstance(q, str) and q.strip()
@@ -467,6 +496,8 @@ class MultiStepRouter:
                         data={
                             "step": "plan_subqueries",
                             "sub_queries": sub_queries,
+                            "sub_query_count": len(sub_queries),
+                            "user_facing_intent": user_facing_intent,
                             "latency_ms": latency,
                         },
                     )
@@ -522,6 +553,10 @@ class MultiStepRouter:
             chunks: list[RetrievedChunk] = list(req.chunks)
             if not chunks and req.user_id is not None and sub_queries:
                 ret_start = time.perf_counter()
+                manifest_obj = state.get("source_manifest")
+                doc_filenames = extract_manifest_filenames(
+                    manifest_obj, req.inline_documents
+                )
                 writer(
                     RouterStreamEvent(
                         event="step_started",
@@ -529,12 +564,18 @@ class MultiStepRouter:
                         data={
                             "step": "retrieval",
                             "sub_query_count": len(sub_queries),
+                            "doc_filenames": doc_filenames,
+                            "doc_count": len(getattr(manifest_obj, "documents", []) or [])
+                            or len(req.document_ids or []),
                         },
                     )
                 )
                 try:
                     chunks = await router._retrieve_across_subqueries(req, sub_queries)
                     latency = (time.perf_counter() - ret_start) * 1000
+                    source_filenames, pages = extract_safe_chunk_sources(
+                        chunks, manifest_obj
+                    )
                     step_logs.append(
                         MultiStepStepLog(
                             step_number=len(step_logs) + 1,
@@ -552,6 +593,8 @@ class MultiStepRouter:
                                 "step": "retrieval",
                                 "sub_query_count": len(sub_queries),
                                 "chunk_count": len(chunks),
+                                "source_filenames": source_filenames,
+                                "pages": pages,
                                 "latency_ms": latency,
                             },
                         )
@@ -781,6 +824,15 @@ class MultiStepRouter:
                 )
 
             answer_parts: list[str] = []
+            thought_sanitizer = StreamingThoughtSanitizer()
+            synth_start = time.perf_counter()
+            writer(
+                RouterStreamEvent(
+                    event="step_started",
+                    route=PipelineRoute.MULTI_STEP,
+                    data={"step": "synthesize"},
+                )
+            )
             try:
                 stream = await router._stream_synthesis_llm(
                     messages=[
@@ -800,8 +852,28 @@ class MultiStepRouter:
                     if not choices:
                         continue
                     delta = getattr(choices[0], "delta", None)
+                    reasoning_raw = extract_reasoning_delta(delta)
+                    if reasoning_raw:
+                        safe_thought = thought_sanitizer.feed(reasoning_raw)
+                        if safe_thought:
+                            writer(
+                                RouterStreamEvent(
+                                    event="thought_delta",
+                                    route=PipelineRoute.MULTI_STEP,
+                                    data={"delta": safe_thought},
+                                )
+                            )
                     content_delta = getattr(delta, "content", None) if delta else None
                     if content_delta:
+                        tail_thought = thought_sanitizer.flush()
+                        if tail_thought:
+                            writer(
+                                RouterStreamEvent(
+                                    event="thought_delta",
+                                    route=PipelineRoute.MULTI_STEP,
+                                    data={"delta": tail_thought},
+                                )
+                            )
                         answer_parts.append(content_delta)
                         writer(
                             RouterStreamEvent(
@@ -810,11 +882,31 @@ class MultiStepRouter:
                                 data={"delta": content_delta},
                             )
                         )
+                tail_thought = thought_sanitizer.flush()
+                if tail_thought:
+                    writer(
+                        RouterStreamEvent(
+                            event="thought_delta",
+                            route=PipelineRoute.MULTI_STEP,
+                            data={"delta": tail_thought},
+                        )
+                    )
             except Exception as exc:
                 logger.warning(
                     "Multi-step final streaming failed (%s: %s); falling back to verified output.",
                     type(exc).__name__,
                     exc,
+                )
+            finally:
+                writer(
+                    RouterStreamEvent(
+                        event="step_completed",
+                        route=PipelineRoute.MULTI_STEP,
+                        data={
+                            "step": "synthesize",
+                            "latency_ms": (time.perf_counter() - synth_start) * 1000,
+                        },
+                    )
                 )
 
             final_answer = "".join(answer_parts).strip()

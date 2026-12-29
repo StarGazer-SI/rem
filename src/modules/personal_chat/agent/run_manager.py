@@ -72,6 +72,33 @@ class RunHandle:
     def redis_stream_key(self) -> str:
         return f"chat:run:events:{self.run_id}"
 
+    async def _mirror_event_to_redis(self, item: BufferedRunEvent) -> None:
+        client = redis_client()
+        if client is None:
+            return
+        try:
+            await client.xadd(
+                self.redis_stream_key,
+                {
+                    "seq": str(item.seq),
+                    "payload": json.dumps(
+                        item.to_wire_payload(),
+                        ensure_ascii=False,
+                        default=str,
+                    ),
+                },
+                maxlen=_REDIS_STREAM_MAXLEN,
+                approximate=True,
+            )
+            await client.expire(self.redis_stream_key, _REDIS_STREAM_TTL_SEC)
+        except Exception as exc:
+            logger.debug(
+                "Redis stream mirror skipped for run={} ({}: {}).",
+                self.run_id,
+                type(exc).__name__,
+                exc,
+            )
+
     async def publish(
         self,
         *,
@@ -79,7 +106,7 @@ class RunHandle:
         route: str | None,
         data: dict[str, Any],
     ) -> BufferedRunEvent:
-        """Append a sequenced event to memory + optional Redis Stream and wake all SSE readers."""
+        """Append a sequenced event, wake live SSE readers immediately, and mirror to Redis async."""
         item = BufferedRunEvent(
             seq=self.next_seq,
             event=event,
@@ -89,35 +116,17 @@ class RunHandle:
         self.next_seq += 1
         self.events.append(item)
 
-        # Best-effort mirror to Redis Streams for multi-worker / reconnect durability
-        if settings.ENABLE_REDIS:
-            client = redis_client()
-            if client is not None:
-                try:
-                    await client.xadd(
-                        self.redis_stream_key,
-                        {
-                            "seq": str(item.seq),
-                            "payload": json.dumps(
-                                item.to_wire_payload(),
-                                ensure_ascii=False,
-                                default=str,
-                            ),
-                        },
-                        maxlen=_REDIS_STREAM_MAXLEN,
-                        approximate=True,
-                    )
-                    await client.expire(self.redis_stream_key, _REDIS_STREAM_TTL_SEC)
-                except Exception as exc:
-                    logger.debug(
-                        "Redis stream mirror skipped for run={} ({}: {}).",
-                        self.run_id,
-                        type(exc).__name__,
-                        exc,
-                    )
-
+        # Wake all live SSE subscribers BEFORE any Redis I/O for minimal token TTFT.
         async with self._notify:
             self._notify.notify_all()
+
+        # Best-effort async mirror to Redis Streams for multi-worker / reconnect durability
+        if settings.ENABLE_REDIS and redis_client() is not None:
+            asyncio.create_task(
+                self._mirror_event_to_redis(item),
+                name=f"redis-sse-mirror-{self.run_id}-{item.seq}",
+            )
+
         return item
 
     async def mark_finished(self, final_result: Any = None) -> None:

@@ -24,9 +24,18 @@ from tenacity import (
     wait_random_exponential,
 )
 
-from clients.openai_client import get_llm_client
+from clients.openai_client import (
+    create_chat_stream_with_fallback,
+    extract_reasoning_delta,
+    get_llm_client,
+)
 from core.runtime_config import get_runtime_config
 from core.settings import settings
+from modules.personal_chat.agent.thought_sanitizer import (
+    StreamingThoughtSanitizer,
+    extract_manifest_filenames,
+    extract_safe_chunk_sources,
+)
 from modules.mcp_server.context import tool_request_scope
 from modules.mcp_server.dispatcher import MultiServerMCPClient
 from modules.mcp_server.schema import ToolRequestScope
@@ -397,18 +406,16 @@ class SingleStepRouter:
         has_images: bool = False,
         model_name: str | None = None,
     ) -> Any:
-        kwargs: dict[str, Any] = {
-            "model": model_name or self.model_name,
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
-            "timeout": self.timeout,
-            "stream": True,
-            "messages": messages,
-        }
-        if tools:
-            kwargs["tools"] = tools
-            kwargs["tool_choice"] = "auto"
-        return await self.client.chat.completions.create(**kwargs)
+        return await create_chat_stream_with_fallback(
+            self.client,
+            model=model_name or self.model_name,
+            temperature=self.temperature,
+            max_tokens=self.max_tokens,
+            timeout=self.timeout,
+            messages=messages,
+            tools=tools,
+            enable_thinking=True,
+        )
 
     async def _retrieve_and_hydrate(
         self,
@@ -657,15 +664,21 @@ class SingleStepRouter:
             chunks: list[RetrievedChunk] = list(req.chunks)
             if not chunks and req.user_id is not None:
                 retrieval_start = time.perf_counter()
+                doc_filenames = extract_manifest_filenames(manifest, req.inline_documents)
                 writer(
                     RouterStreamEvent(
                         event="step_started",
                         route=PipelineRoute.SINGLE_STEP,
-                        data={"step": "retrieval"},
+                        data={
+                            "step": "retrieval",
+                            "doc_filenames": doc_filenames,
+                            "doc_count": len(manifest.documents) or len(req.document_ids or []),
+                        },
                     )
                 )
                 try:
                     chunks = await router._retrieve_and_hydrate(req)
+                    source_filenames, pages = extract_safe_chunk_sources(chunks, manifest)
                     writer(
                         RouterStreamEvent(
                             event="step_completed",
@@ -673,6 +686,8 @@ class SingleStepRouter:
                             data={
                                 "step": "retrieval",
                                 "chunk_count": len(chunks),
+                                "source_filenames": source_filenames,
+                                "pages": pages,
                                 "latency_ms": (time.perf_counter() - retrieval_start)
                                 * 1000,
                             },
@@ -851,6 +866,7 @@ class SingleStepRouter:
 
             round_text: list[str] = []
             tool_acc = StreamToolCallAccumulator()
+            thought_sanitizer = StreamingThoughtSanitizer()
 
             try:
                 stream = await router._create_stream(
@@ -868,8 +884,29 @@ class SingleStepRouter:
                     if delta is None:
                         continue
 
+                    reasoning_raw = extract_reasoning_delta(delta)
+                    if reasoning_raw:
+                        safe_thought = thought_sanitizer.feed(reasoning_raw)
+                        if safe_thought:
+                            writer(
+                                RouterStreamEvent(
+                                    event="thought_delta",
+                                    route=PipelineRoute.SINGLE_STEP,
+                                    data={"delta": safe_thought},
+                                )
+                            )
+
                     content_delta = getattr(delta, "content", None)
                     if content_delta:
+                        tail_thought = thought_sanitizer.flush()
+                        if tail_thought:
+                            writer(
+                                RouterStreamEvent(
+                                    event="thought_delta",
+                                    route=PipelineRoute.SINGLE_STEP,
+                                    data={"delta": tail_thought},
+                                )
+                            )
                         round_text.append(content_delta)
                         answer_parts.append(content_delta)
                         writer(
@@ -881,6 +918,16 @@ class SingleStepRouter:
                         )
 
                     tool_acc.feed(getattr(delta, "tool_calls", None))
+
+                tail_thought = thought_sanitizer.flush()
+                if tail_thought:
+                    writer(
+                        RouterStreamEvent(
+                            event="thought_delta",
+                            route=PipelineRoute.SINGLE_STEP,
+                            data={"delta": tail_thought},
+                        )
+                    )
             except Exception as exc:
                 logger.error(
                     "Single-step generation round failed ({}: {}).",

@@ -24,8 +24,17 @@ from openai import (
 from pydantic import BaseModel, ConfigDict, Field
 
 from clients.langgraph_checkpointer import get_langgraph_checkpointer
-from clients.openai_client import get_llm_client, parse_structured_completion
+from clients.openai_client import (
+    create_chat_stream_with_fallback,
+    extract_reasoning_delta,
+    get_llm_client,
+    parse_structured_completion,
+)
 from core.settings import settings
+from modules.personal_chat.agent.thought_sanitizer import (
+    StreamingThoughtSanitizer,
+    extract_manifest_filenames,
+)
 from modules.mcp_server.context import tool_request_scope
 from modules.mcp_server.dispatcher import MultiServerMCPClient
 from modules.mcp_server.registry.service import humanize_tool_name
@@ -111,7 +120,10 @@ _SUPERVISOR_PLAN_PROMPT = (
     "returned a gap, adapt your plan rather than repeating the exact same failed task.\n"
     "- If a STAGNATION ALERT, CONVERGENCE WARNING, or VERIFICATION FEEDBACK is present, you MUST "
     "converge cleanly, pivot strategy, or report a structured blocker.\n"
-    f"- For user-facing fields (`clarification_question` and `blocker_reason`), strictly obey:\n{INTERNAL_NON_DISCLOSURE_RULE}"
+    "- Provide a concise, natural 6-12 word `user_facing_intent` summarizing what you are "
+    "about to do next for the user (e.g., 'Checking your Q3 report and drafting the summary'). "
+    "Never mention internal tool names, IDs, or worker names in `user_facing_intent`.\n"
+    f"- For user-facing fields (`clarification_question`, `blocker_reason`, and `user_facing_intent`), strictly obey:\n{INTERNAL_NON_DISCLOSURE_RULE}"
 )
 
 _SUPERVISOR_VERIFY_PROMPT = (
@@ -165,6 +177,10 @@ class _SupervisorPlanWire(BaseModel):
     blocker_reason: str | None
     satisfied_criteria_ids: list[str] = Field(default_factory=list)
     blocked_criteria_ids: list[str] = Field(default_factory=list)
+    user_facing_intent: str | None = Field(
+        default=None,
+        description="Brief 6-12 word natural user-facing status summarizing the next action (no internal terms/IDs).",
+    )
 
 
 class _SupervisorVerifyWire(BaseModel):
@@ -402,13 +418,14 @@ class AgenticRouter:
         has_images: bool = False,
         model_name: str | None = None,
     ) -> Any:
-        return await self.client.chat.completions.create(
+        return await create_chat_stream_with_fallback(
+            self.client,
             model=model_name or self.model_name,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,
-            stream=True,
             messages=messages,
+            enable_thinking=True,
         )
 
     def _build_graph(self, *, checkpointer: BaseCheckpointSaver | None = None) -> Any:
@@ -433,11 +450,18 @@ class AgenticRouter:
             authorized_tools = configurable.get("authorized_tools") or []
 
             plan_start = time.perf_counter()
+            existing_manifest = state.get("source_manifest")
             writer(
                 RouterStreamEvent(
                     event="step_started",
                     route=PipelineRoute.AGENTIC,
-                    data={"step": "supervisor_plan", "cycle": cycle},
+                    data={
+                        "step": "supervisor_plan",
+                        "cycle": cycle,
+                        "doc_filenames": extract_manifest_filenames(
+                            existing_manifest, req.inline_documents
+                        ),
+                    },
                 )
             )
 
@@ -576,6 +600,8 @@ class AgenticRouter:
                         "decision": decision,
                         "goal": plan.goal,
                         "dispatched_count": len(new_tasks),
+                        "task_titles": [t.title for t in new_tasks[:3]],
+                        "user_facing_intent": wire.user_facing_intent,
                         "reasoning": wire.reasoning[:400],
                         "latency_ms": (time.perf_counter() - plan_start) * 1000,
                     },
@@ -1021,6 +1047,15 @@ class AgenticRouter:
                 )
 
             answer_parts: list[str] = []
+            thought_sanitizer = StreamingThoughtSanitizer()
+            synth_start = time.perf_counter()
+            writer(
+                RouterStreamEvent(
+                    event="step_started",
+                    route=PipelineRoute.AGENTIC,
+                    data={"step": "synthesize"},
+                )
+            )
             try:
                 stream = await router._synthesis_stream(
                     messages=[
@@ -1040,8 +1075,28 @@ class AgenticRouter:
                     if not choices:
                         continue
                     delta = getattr(choices[0], "delta", None)
+                    reasoning_raw = extract_reasoning_delta(delta)
+                    if reasoning_raw:
+                        safe_thought = thought_sanitizer.feed(reasoning_raw)
+                        if safe_thought:
+                            writer(
+                                RouterStreamEvent(
+                                    event="thought_delta",
+                                    route=PipelineRoute.AGENTIC,
+                                    data={"delta": safe_thought},
+                                )
+                            )
                     content_delta = getattr(delta, "content", None) if delta else None
                     if content_delta:
+                        tail_thought = thought_sanitizer.flush()
+                        if tail_thought:
+                            writer(
+                                RouterStreamEvent(
+                                    event="thought_delta",
+                                    route=PipelineRoute.AGENTIC,
+                                    data={"delta": tail_thought},
+                                )
+                            )
                         answer_parts.append(content_delta)
                         writer(
                             RouterStreamEvent(
@@ -1050,6 +1105,15 @@ class AgenticRouter:
                                 data={"delta": content_delta},
                             )
                         )
+                tail_thought = thought_sanitizer.flush()
+                if tail_thought:
+                    writer(
+                        RouterStreamEvent(
+                            event="thought_delta",
+                            route=PipelineRoute.AGENTIC,
+                            data={"delta": tail_thought},
+                        )
+                    )
             except Exception as exc:
                 logger.error(
                     "Agentic final synthesis failed (%s: %s).",
@@ -1061,6 +1125,17 @@ class AgenticRouter:
                         event="error",
                         route=PipelineRoute.AGENTIC,
                         data={"message": f"Synthesis error: {type(exc).__name__}"},
+                    )
+                )
+            finally:
+                writer(
+                    RouterStreamEvent(
+                        event="step_completed",
+                        route=PipelineRoute.AGENTIC,
+                        data={
+                            "step": "synthesize",
+                            "latency_ms": (time.perf_counter() - synth_start) * 1000,
+                        },
                     )
                 )
 

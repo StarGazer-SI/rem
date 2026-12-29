@@ -17,6 +17,7 @@ RouterEventType = Literal[
     "route_selected",
     "step_started",
     "step_completed",
+    "thought_delta",
     "token",
     "citations",
     "document_updated",

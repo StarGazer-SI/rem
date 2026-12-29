@@ -35,10 +35,13 @@ router = APIRouter(
 )
 
 _SSE_HEADERS = {
-    "Cache-Control": "no-cache",
+    "Cache-Control": "no-cache, no-transform",
     "Connection": "keep-alive",
+    "Content-Encoding": "identity",
     "X-Accel-Buffering": "no",
 }
+
+_SSE_OPEN_FRAME = ": stream-open\n\n"
 
 
 @router.post(
@@ -68,6 +71,7 @@ async def start_conversation_and_send_message(
 
     if payload.stream:
         async def _event_gen():
+            yield _SSE_OPEN_FRAME
             async for buffered in handle.subscribe(after_seq=0):
                 yield buffered.to_sse()
 
@@ -122,6 +126,7 @@ async def send_chat_message(
 
     if payload.stream:
         async def _event_gen():
+            yield _SSE_OPEN_FRAME
             async for buffered in handle.subscribe(after_seq=0):
                 yield buffered.to_sse()
 
@@ -168,6 +173,7 @@ async def regenerate_chat_message(
 
     if payload.stream:
         async def _event_gen():
+            yield _SSE_OPEN_FRAME
             async for buffered in handle.subscribe(after_seq=0):
                 yield buffered.to_sse()
 
@@ -202,6 +208,7 @@ async def reattach_run_stream(
     orchestrator: ChatOrchestratorService = Depends(get_chat_orchestrator_service),
 ) -> StreamingResponse:
     async def _gen():
+        yield _SSE_OPEN_FRAME
         async for frame in orchestrator.stream_run_sse(
             owner_user_id=user_id,
             run_id=run_id,
@@ -239,6 +246,7 @@ async def resume_agent_run(
 
     if payload.stream:
         async def _event_gen():
+            yield _SSE_OPEN_FRAME
             async for buffered in handle.subscribe(after_seq=0):
                 yield buffered.to_sse()
 
@@ -384,6 +392,7 @@ async def decide_hil_approval(
 
     if payload.stream:
         async def _event_gen():
+            yield _SSE_OPEN_FRAME
             async for buffered in handle.subscribe(after_seq=0):
                 yield buffered.to_sse()
 

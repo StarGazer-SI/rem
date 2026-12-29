@@ -19,10 +19,16 @@ from tenacity import (
     wait_random_exponential,
 )
 
-from clients.openai_client import get_llm_client, optional_reasoning_kwargs
+from clients.openai_client import (
+    create_chat_stream_with_fallback,
+    extract_reasoning_delta,
+    get_llm_client,
+    optional_reasoning_kwargs,
+)
 from core.runtime_config import get_runtime_config
 from core.settings import settings
 from modules.model_memory.personal_chat.schema import MemoryTurnSummary
+from modules.personal_chat.agent.thought_sanitizer import StreamingThoughtSanitizer
 from modules.router.guardrails import INTERNAL_NON_DISCLOSURE_RULE
 from modules.router.personal_chat.multimodal import (
     DEFAULT_ATTACHMENT_PROMPT,
@@ -124,17 +130,17 @@ class SnapshotRouter:
         has_images: bool = False,
         model_name: str | None = None,
     ) -> Any:
-        return await self.client.chat.completions.create(
+        return await create_chat_stream_with_fallback(
+            self.client,
             model=model_name or self.model_name,
             temperature=temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,
-            stream=True,
             messages=[
                 {"role": "system", "content": instruction},
                 {"role": "user", "content": user_content},
             ],
-            **optional_reasoning_kwargs(),
+            enable_thinking=False,
         )
 
     def _build_instruction(self, request: SnapshotRequest) -> str:
@@ -243,6 +249,7 @@ class SnapshotRouter:
         parts: list[str] = []
 
         try:
+            thought_sanitizer = StreamingThoughtSanitizer()
             stream = await self._chat_stream(
                 user_content=user_content,
                 instruction=instruction,
@@ -255,14 +262,37 @@ class SnapshotRouter:
                 if not choices:
                     continue
                 delta_obj = getattr(choices[0], "delta", None)
+                reasoning_raw = extract_reasoning_delta(delta_obj)
+                if reasoning_raw:
+                    safe_thought = thought_sanitizer.feed(reasoning_raw)
+                    if safe_thought:
+                        yield RouterStreamEvent(
+                            event="thought_delta",
+                            route=PipelineRoute.SNAPSHOT,
+                            data={"delta": safe_thought},
+                        )
                 delta = getattr(delta_obj, "content", None) if delta_obj else None
                 if delta:
+                    tail_thought = thought_sanitizer.flush()
+                    if tail_thought:
+                        yield RouterStreamEvent(
+                            event="thought_delta",
+                            route=PipelineRoute.SNAPSHOT,
+                            data={"delta": tail_thought},
+                        )
                     parts.append(delta)
                     yield RouterStreamEvent(
                         event="token",
                         route=PipelineRoute.SNAPSHOT,
                         data={"delta": delta},
                     )
+            tail_thought = thought_sanitizer.flush()
+            if tail_thought:
+                yield RouterStreamEvent(
+                    event="thought_delta",
+                    route=PipelineRoute.SNAPSHOT,
+                    data={"delta": tail_thought},
+                )
         except Exception as exc:
             logger.error(
                 "Snapshot stream failed (%s: %s). Falling back safely.",
