@@ -44,6 +44,7 @@ class UserProfile(Base, TimestampMixin):
         nullable=False,
     )
     cellphone_number: Mapped[str] = mapped_column(String(20), nullable=False)
+    avatar_s3_key: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
 
     # Structured address fields
     street: Mapped[Optional[str]] = mapped_column(String(150), nullable=True)

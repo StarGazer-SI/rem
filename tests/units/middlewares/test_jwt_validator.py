@@ -39,6 +39,18 @@ def create_test_app():
             "user_status": request.state.user_status,
         }
 
+    @app.post("/api/private/profile/me")
+    async def profile_create_route(request: Request):
+        return {"message": "profile ok", "user_id": str(request.state.user_id)}
+
+    @app.post("/api/private/profile/me/photo")
+    async def profile_photo_route(request: Request):
+        return {"message": "photo ok"}
+
+    @app.post("/api/private/session/logout")
+    async def logout_route(request: Request):
+        return {"message": "logout ok"}
+
     return app
 
 
@@ -318,3 +330,51 @@ async def test_jwt_validator_valid_token_injects_state_and_succeeds(mock_redis_c
         assert data["user_id"] == user_id
         assert data["session_id"] == session_id
         assert data["user_status"] == "ACTIVE"
+
+
+@pytest.mark.asyncio
+async def test_jwt_validator_blocks_incomplete_profile_except_onboarding_and_logout(mock_redis_client):
+    """Users without a completed profile are blocked at middleware perimeter on all private routes except profile setup and logout."""
+    user_id = str(uuid.uuid4())
+    session_id = str(uuid.uuid4())
+    token = generate_test_jwt(user_id, session_id)
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+    cached_payload = {
+        "id": session_id,
+        "user_id": user_id,
+        "is_active": True,
+        "user_status": "ACTIVE",
+        "access_token_hash": token_hash,
+        "is_profile_completed": False,
+    }
+
+    profile_flag = {"value": "0"}
+
+    async def fake_redis_get(key: str):
+        if "profile_completed" in key:
+            return profile_flag["value"]
+        return json.dumps(cached_payload)
+
+    mock_redis_client.get.side_effect = fake_redis_get
+
+    app = create_test_app()
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        headers = {"Authorization": f"Bearer {token}"}
+
+        # Blocked on general private resource
+        blocked = await client.get("/api/private/resource", headers=headers)
+        assert blocked.status_code == 403
+        assert blocked.json()["error"]["code"] == "PROFILE_SETUP_REQUIRED"
+
+        # Allowed on profile onboarding & photo upload & logout
+        assert (await client.post("/api/private/profile/me", headers=headers)).status_code == 200
+        assert (await client.post("/api/private/profile/me/photo", headers=headers)).status_code == 200
+        assert (await client.post("/api/private/session/logout", headers=headers)).status_code == 200
+
+        # Once profile completion flag flips to "1" in Redis, same session unlocks immediately
+        profile_flag["value"] = "1"
+        unlocked = await client.get("/api/private/resource", headers=headers)
+        assert unlocked.status_code == 200
+        assert unlocked.json()["user_id"] == user_id

@@ -5,6 +5,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, Response, status
 
+from dependencies.current_user import require_user_profile_and_get_id
 from dependencies.rate_limit import rate_limit_by_user
 from dependencies.rbac_guard import require_permission, require_role
 from modules.system.config.schema import (
@@ -81,6 +82,7 @@ async def get_system_capabilities(
     status_code=status.HTTP_200_OK,
     response_model=SystemConfigOverviewResponse,
     dependencies=[
+        Depends(require_user_profile_and_get_id),
         Depends(require_permission(SystemPermission.SYSTEM_CONFIG_READ)),
         Depends(rate_limit_by_user(max_requests=60, window_sec=60)),
     ],
@@ -97,6 +99,7 @@ async def get_system_config_overview(
     status_code=status.HTTP_200_OK,
     response_model=ConfigHistoryListResponse,
     dependencies=[
+        Depends(require_user_profile_and_get_id),
         Depends(require_permission(SystemPermission.SYSTEM_CONFIG_READ)),
         Depends(rate_limit_by_user(max_requests=60, window_sec=60)),
     ],
@@ -116,6 +119,7 @@ async def list_system_config_history(
     status_code=status.HTTP_200_OK,
     response_model=ConfigExportResponse,
     dependencies=[
+        Depends(require_user_profile_and_get_id),
         Depends(require_permission(SystemPermission.SYSTEM_CONFIG_READ)),
         Depends(rate_limit_by_user(max_requests=30, window_sec=60)),
     ],
@@ -136,6 +140,7 @@ async def export_system_config(
     status_code=status.HTTP_200_OK,
     response_model=ConfigImportResponse,
     dependencies=[
+        Depends(require_user_profile_and_get_id),
         Depends(require_role(RoleName.SUPER_ADMIN)),
         Depends(require_permission(SystemPermission.SYSTEM_CONFIG_IMPORT)),
         Depends(rate_limit_by_user(max_requests=10, window_sec=60)),
@@ -164,6 +169,7 @@ async def import_system_config(
     status_code=status.HTTP_200_OK,
     response_model=ConfigMutationActionResponse,
     dependencies=[
+        Depends(require_user_profile_and_get_id),
         Depends(require_role(RoleName.SUPER_ADMIN)),
         Depends(require_permission(SystemPermission.SYSTEM_CONFIG_ROLLBACK)),
         Depends(rate_limit_by_user(max_requests=10, window_sec=60)),
@@ -194,6 +200,7 @@ async def rollback_system_config(
     status_code=status.HTTP_200_OK,
     response_model=LocalModelsRefreshResponse,
     dependencies=[
+        Depends(require_user_profile_and_get_id),
         Depends(require_permission(SystemPermission.SYSTEM_CONFIG_UPDATE)),
         Depends(rate_limit_by_user(max_requests=20, window_sec=60)),
     ],
@@ -210,6 +217,7 @@ async def refresh_detected_local_models(
     status_code=status.HTTP_200_OK,
     response_model=SystemConfigSingleSectionResponse,
     dependencies=[
+        Depends(require_user_profile_and_get_id),
         Depends(require_permission(SystemPermission.SYSTEM_CONFIG_READ)),
         Depends(rate_limit_by_user(max_requests=60, window_sec=60)),
     ],
@@ -227,6 +235,7 @@ async def get_system_config_section(
     status_code=status.HTTP_200_OK,
     response_model=ConfigMutationActionResponse,
     dependencies=[
+        Depends(require_user_profile_and_get_id),
         Depends(require_permission(SystemPermission.SYSTEM_CONFIG_UPDATE)),
         Depends(rate_limit_by_user(max_requests=30, window_sec=60)),
     ],
@@ -256,6 +265,7 @@ async def patch_system_config_section(
     status_code=status.HTTP_200_OK,
     response_model=ConfigMutationActionResponse,
     dependencies=[
+        Depends(require_user_profile_and_get_id),
         Depends(require_permission(SystemPermission.SYSTEM_CONFIG_UPDATE)),
         Depends(rate_limit_by_user(max_requests=20, window_sec=60)),
     ],

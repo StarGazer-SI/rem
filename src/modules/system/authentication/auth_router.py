@@ -4,15 +4,16 @@ from uuid import UUID
 from core.settings import settings
 from dependencies.current_user import require_user_profile_and_get_id
 from dependencies.rate_limit import rate_limit_by_ip, rate_limit_by_user
-from dependencies.rbac_guard import require_role
+from dependencies.rbac_guard import require_permission, require_role
 from fastapi import APIRouter, Depends, Request, Response, status
 from loguru import logger
-from shares.rbac_enums import RoleName
+from shares.rbac_enums import RoleName, SystemPermission
 
 from modules.system.authentication.auth_schema import (
     ApproveUserRequest,
     PendingUserResponse,
     RefreshAuthenticationTokensResponse,
+    UserAccessResponse,
     UserApprovalActionResponse,
     UserAuthenticationRequest,
     UserAuthenticationResponse,
@@ -147,6 +148,31 @@ async def refresh_tokens(
 
 
 # ======================================================================
+# SELF-SERVICE AUTHENTICATED USER ACCESS SNAPSHOT (FINE-GRAINED RBAC)
+# ======================================================================
+@router.get(
+    "/api/private/auth/me/access",
+    tags=["Private: Authenticated User Access & Permissions"],
+    summary="Retrieve the authenticated user's live roles and resolved effective permissions.",
+    status_code=status.HTTP_200_OK,
+    response_model=UserAccessResponse,
+    dependencies=[
+        Depends(rate_limit_by_user(max_requests=120, window_sec=60)),
+    ],
+)
+async def get_my_access(
+    user_id: UUID = Depends(require_user_profile_and_get_id),
+    service: AuthenticationService = Depends(),
+) -> UserAccessResponse:
+    """
+    Returns the caller's live roles, highest authority rank, and resolved effective
+    permissions (RolePermissions UNION DirectGrants MINUS DirectRevocations) from
+    the Redis-backed RBAC cache.
+    """
+    return await service.get_current_user_access(user_id=user_id)
+
+
+# ======================================================================
 # ADMINISTRATIVE USER APPROVAL ENDPOINTS
 # ======================================================================
 @router.get(
@@ -158,6 +184,7 @@ async def refresh_tokens(
     dependencies=[
         Depends(require_user_profile_and_get_id),
         Depends(require_role(RoleName.SUPER_ADMIN, RoleName.ADMIN)),
+        Depends(require_permission(SystemPermission.AUTHENTICATION_USER_READ)),
         Depends(rate_limit_by_user(max_requests=30, window_sec=60)),
     ],
 )
@@ -177,6 +204,7 @@ async def list_pending_user_registrations(
     dependencies=[
         Depends(require_user_profile_and_get_id),
         Depends(require_role(RoleName.SUPER_ADMIN, RoleName.ADMIN)),
+        Depends(require_permission(SystemPermission.AUTHENTICATION_REGISTRATION_ACCEPT)),
         Depends(rate_limit_by_user(max_requests=20, window_sec=60)),
     ],
 )
@@ -199,6 +227,7 @@ async def approve_user_registration(
     dependencies=[
         Depends(require_user_profile_and_get_id),
         Depends(require_role(RoleName.SUPER_ADMIN, RoleName.ADMIN)),
+        Depends(require_permission(SystemPermission.AUTHENTICATION_REGISTRATION_REJECT)),
         Depends(rate_limit_by_user(max_requests=20, window_sec=60)),
     ],
 )

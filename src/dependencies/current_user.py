@@ -73,16 +73,13 @@ async def require_user_profile_and_get_id(
     cache_utils: MaintainCacheKeyUtils = Depends()
 ) -> UUID:
     """
-    Dependency guard enforcing profile completion for private routes.
-    
+    High-security dependency guard enforcing profile completion for all private routes
+    across every environment (dev, staging, prod).
+
     Reads lightweight dedicated Redis key 'user:profile_completed:<user_id>'.
     Falls back to PostgreSQL query on cache miss and populates Redis.
-    Raises HTTP 403 Forbidden if profile is not completed.
+    Raises HTTP 403 Forbidden (PROFILE_SETUP_REQUIRED) if profile is not completed.
     """
-    if settings.ENVIRONMENT != "prod":
-        logger.warning("Profile completion check skipped for non-production environment.")
-        return user_id
-
     cache_key = cache_utils.get_profile_completion_key(user_id)
     try:
         cached_val = await cache_utils.async_cache.get(name=cache_key)
@@ -93,13 +90,16 @@ async def require_user_profile_and_get_id(
     if cached_val is not None:
         is_profile_completed = str(cached_val).strip() in ("1", "true", "True")
     else:
-        # Cache miss or Redis error: fallback to DB check
+        # Cache miss or Redis error: fallback to authoritative PostgreSQL check
         user_profile = await user_profile_repo.get_by_id(user_id)
         is_profile_completed = user_profile is not None
-        await cache_utils.profile_completion_cache(
-            user_id=user_id, 
-            is_profile_completed=is_profile_completed
-        )
+        try:
+            await cache_utils.profile_completion_cache(
+                user_id=user_id,
+                is_profile_completed=is_profile_completed,
+            )
+        except Exception as e:
+            logger.warning(f"Failed to warm profile completion cache for user {user_id}: {e}")
 
     if not is_profile_completed:
         logger.warning(f"Access denied for user {user_id}: profile setup not completed.")

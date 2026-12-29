@@ -14,7 +14,7 @@ from fastapi import (
 
 from dependencies.current_user import require_user_profile_and_get_id
 from dependencies.rate_limit import rate_limit_by_user
-from dependencies.rbac_guard import require_role
+from dependencies.rbac_guard import require_permission, require_role
 from modules.system.audit_trail.audit_trail_schema import (
     AuditExportJobStatusResponse,
     AuditLogDetailResponse,
@@ -28,7 +28,7 @@ from modules.system.audit_trail.audit_trail_schema import (
     RecordHistoryResponse,
 )
 from modules.system.audit_trail.audit_trail_service import AuditTrailService
-from shares.rbac_enums import RoleName
+from shares.rbac_enums import RoleName, SystemPermission
 
 router = APIRouter(
     prefix="/api/private/admin/audit-trail",
@@ -36,6 +36,7 @@ router = APIRouter(
     dependencies=[
         Depends(require_user_profile_and_get_id),
         Depends(require_role(RoleName.SUPER_ADMIN, RoleName.ADMIN)),
+        Depends(require_permission(SystemPermission.AUDIT_TRAIL_AUDIT_LOG_READ)),
     ],
 )
 
@@ -80,6 +81,7 @@ async def poll_audit_logs(
     summary="Export filtered audit logs as CSV or Excel (Admin only).",
     status_code=status.HTTP_200_OK,
     dependencies=[
+        Depends(require_permission(SystemPermission.AUDIT_TRAIL_AUDIT_LOG_EXPORT)),
         Depends(rate_limit_by_user(max_requests=10, window_sec=60)),
     ],
 )
@@ -117,6 +119,7 @@ async def export_audit_logs(
     status_code=status.HTTP_200_OK,
     response_model=AuditExportJobStatusResponse,
     dependencies=[
+        Depends(require_permission(SystemPermission.AUDIT_TRAIL_AUDIT_LOG_EXPORT)),
         Depends(rate_limit_by_user(max_requests=60, window_sec=60)),
     ],
 )
@@ -133,6 +136,7 @@ async def get_export_job_status(
     summary="Download completed export file artifact (Admin only).",
     status_code=status.HTTP_200_OK,
     dependencies=[
+        Depends(require_permission(SystemPermission.AUDIT_TRAIL_AUDIT_LOG_EXPORT)),
         Depends(rate_limit_by_user(max_requests=30, window_sec=60)),
     ],
 )

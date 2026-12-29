@@ -2,7 +2,7 @@ from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, status
 
-from dependencies.current_user import get_current_user_id
+from dependencies.current_user import require_user_profile_and_get_id
 from dependencies.rate_limit import rate_limit_by_user
 from modules.rag.document_source.schema import DocumentSourceViewResponse
 from modules.rag.document_source.service import DocumentSourceService
@@ -47,7 +47,7 @@ async def get_document_source_view(
         default=True,
         description="For text/markdown/code files (<= 512 KB), return documentText + exact line/char highlight offsets.",
     ),
-    user_id: UUID = Depends(get_current_user_id),
+    user_id: UUID = Depends(require_user_profile_and_get_id),
     service: DocumentSourceService = Depends(),
 ) -> DocumentSourceViewResponse:
     return await service.get_source_view(

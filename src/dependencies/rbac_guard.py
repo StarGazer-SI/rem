@@ -119,3 +119,52 @@ def require_role(*role_names: Union[str, Enum]) -> Callable:
         return user_id
 
     return role_dependency
+
+
+def require_role_or_any_permission(
+    *,
+    roles: tuple[Union[str, Enum], ...] = (),
+    permissions: tuple[Union[str, Enum], ...] = (),
+) -> Callable:
+    """
+    Declarative FastAPI Dependency Guard allowing access when the caller holds
+    SUPER_ADMIN, OR at least one of `roles`, OR at least one of `permissions`.
+
+    Ideal for admin governance read endpoints where regular users legitimately
+    hold a shared read permission (e.g. `MCP:MCP_SERVER:READ` for their own
+    catalog) but must NOT inspect org-wide admin registries or user assignments
+    unless they are an admin or have been explicitly delegated a governance
+    permission.
+    """
+    role_strs = [_extract_str(r) for r in roles]
+    perm_strs = [_extract_str(p) for p in permissions]
+
+    async def role_or_permission_dependency(
+        request: Request,
+        rbac_service: RBACService = Depends(),
+    ) -> UUID:
+        user_id: UUID = getattr(request.state, "user_id", None)
+        if not user_id:
+            raise UnauthorizedException(message="Authentication required.")
+
+        user_perms = await rbac_service.get_or_cache_user_permissions(user_id)
+
+        if "SUPER_ADMIN" in user_perms.roles:
+            return user_id
+
+        if any(role in user_perms.roles for role in role_strs):
+            return user_id
+
+        if any(code in user_perms.permissions for code in perm_strs):
+            return user_id
+
+        logger.warning(
+            f"Access denied for user {user_id}: requires one of roles {role_strs} "
+            f"or permissions {perm_strs}."
+        )
+        raise ForbiddenException(
+            message="Permission denied. Administrative governance access required.",
+            error_code="PERMISSION_DENIED",
+        )
+
+    return role_or_permission_dependency

@@ -1,5 +1,5 @@
 from fastapi import APIRouter, BackgroundTasks, Depends, Query
-from dependencies.current_user import get_current_user_id
+from dependencies.current_user import require_user_profile_and_get_id
 from modules.rag.ingestion_pipeline.model import IngestionStatus
 from modules.rag.ingestion_pipeline.schema import (
     UploadUrlResponse, UploadUrlRequest,
@@ -56,7 +56,7 @@ async def bulk_confirm_uploads(
         default=None,
         description="Optional folder UUID to automatically link all confirmed non-image uploads to.",
     ),
-    user_id: UUID = Depends(get_current_user_id),
+    user_id: UUID = Depends(require_user_profile_and_get_id),
     service: IngestionPipelineService = Depends()
 ):
     confirmed = await service.bulk_confirm_uploads(
@@ -99,7 +99,7 @@ async def get_documents_status(
         default_factory=list,
         description="One or more document UUIDs to check status for (repeatable query param).",
     ),
-    user_id: UUID = Depends(get_current_user_id),
+    user_id: UUID = Depends(require_user_profile_and_get_id),
     service: IngestionPipelineService = Depends(),
 ):
     if not ids:

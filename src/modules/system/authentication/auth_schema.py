@@ -39,12 +39,31 @@ class UserAuthenticationResponse(BaseSchema):
     email: str | None = None
     status: str | None = None
     roles: list[str] = Field(default_factory=list)
+    permissions: list[str] = Field(default_factory=list)
+    highest_rank: int = -1
+    is_super_admin: bool = False
     is_profile_completed: bool = False
+    avatar_url: str | None = None
     # auth tokens on success
     auth_token_payload: AuthenticationTokenPayload | None = None 
     # to add personal information responses
     user_profile_payload: UserProfileResponse | None = None
     response_details: SchemaResponseDetails | None = None
+
+
+class UserAccessResponse(BaseSchema):
+    """Self-service fine-grained RBAC snapshot for the authenticated caller."""
+    user_id: str
+    user_code: str | None = None
+    username: str | None = None
+    email: str | None = None
+    status: str | None = None
+    roles: list[str] = Field(default_factory=list)
+    permissions: list[str] = Field(default_factory=list)
+    highest_rank: int = -1
+    is_super_admin: bool = False
+    is_profile_completed: bool = True
+    avatar_url: str | None = None
     
 
 # Regex Patterns

@@ -24,6 +24,7 @@ import asyncio
 from modules.system.authentication.auth_schema import (
     AuthenticationTokenPayload,
     RefreshAuthenticationTokensResponse,
+    UserAccessResponse,
     UserAuthenticationRequest,
     UserAuthenticationResponse,
     UserRegistrationRequest,
@@ -43,6 +44,9 @@ from exceptions.app_exception import (
 )
 from modules.system.authentication.auth_repository import AuthenticationRepository
 from modules.system.profile.user_profile_schema import UserProfileResponse
+from modules.system.rbac.rbac_service import RBACService
+from database.s3_service import S3StorageService
+from shares.rbac_enums import RoleName, get_user_highest_rank
 from utils.maintain_cache_key import MaintainCacheKeyUtils
 from utils.schema_response import SchemaResponseDetails
 
@@ -56,13 +60,15 @@ class AuthenticationService:
             user_profile_repo: UserProfileRepository = Depends(),
             user_session_repo: UserSessionRepository = Depends(),
             async_cache: aioredis.Redis = Depends(get_async_cache),
-            cache_utils: MaintainCacheKeyUtils = Depends()
+            cache_utils: MaintainCacheKeyUtils = Depends(),
+            rbac_service: RBACService = Depends(),
         ):
         self._auth_repo = auth_repo
         self._user_profile_repo = user_profile_repo
         self._user_session_repo = user_session_repo
         self._async_cache = async_cache
         self._cache_utils = cache_utils
+        self._rbac_service = rbac_service
 
     # ======================================================================
     # USER REGISTRATION | PUBLIC ACCESS
@@ -284,6 +290,15 @@ class AuthenticationService:
                 logger.info(f"No user profile yet for user {user_id}. Redirect to set user profile endpoint.")
             else:
                 user_profile_payload = UserProfileResponse.model_validate(user_profile)
+                avatar_key = getattr(user_profile, "avatar_s3_key", None)
+                if isinstance(avatar_key, str) and avatar_key.strip():
+                    try:
+                        user_profile_payload.avatar_url = await S3StorageService().generate_download_url(
+                            object_key=avatar_key.strip(),
+                            expires_in=3600,
+                        )
+                    except Exception as exc:
+                        logger.warning(f"Could not presign avatar URL on login for user {user_id}: {exc}")
             
 
             # == GENERATE AUTHENTICATION TOKENS ==
@@ -361,6 +376,21 @@ class AuthenticationService:
                 if getattr(r, "name", None)
             ]
 
+            effective_permissions: list[str] = []
+            if self._rbac_service is not None and hasattr(
+                self._rbac_service, "get_or_cache_user_permissions"
+            ):
+                try:
+                    rbac_payload = await self._rbac_service.get_or_cache_user_permissions(user_id)
+                    if rbac_payload.roles:
+                        user_roles = list(rbac_payload.roles)
+                    effective_permissions = list(rbac_payload.permissions)
+                except Exception as e:
+                    logger.warning(f"Failed to resolve RBAC permissions on login for user {user_id}: {e}")
+
+            highest_rank = get_user_highest_rank(user_roles)
+            is_super_admin = RoleName.SUPER_ADMIN.value in user_roles
+
             logger.info("Returning all data...")
             return UserAuthenticationResponse(
                 session_id=str(new_session.id),
@@ -370,7 +400,11 @@ class AuthenticationService:
                 email=user.email,
                 status=str(user.status.value) if hasattr(user.status, "value") else str(user.status),
                 roles=user_roles,
+                permissions=effective_permissions,
+                highest_rank=highest_rank,
+                is_super_admin=is_super_admin,
                 is_profile_completed=is_profile_completed,
+                avatar_url=user_profile_payload.avatar_url if user_profile_payload else None,
                 auth_token_payload=AuthenticationTokenPayload(
                     # raw tokens
                     access_token=access_token,
@@ -390,6 +424,54 @@ class AuthenticationService:
             raise InternalServerException(
                 message="Unexpected error during user authentication."
             )
+
+    async def get_current_user_access(self, user_id: UUID) -> UserAccessResponse:
+        """
+        Returns live, Redis-backed roles and resolved effective permissions for the
+        authenticated caller (used by frontend fine-grained component RBAC).
+        """
+        user = await self._auth_repo.get_by_id(user_id)
+        if not user:
+            raise UnauthorizedException(message="Authenticated user no longer exists.")
+
+        roles: list[str] = []
+        permissions: list[str] = []
+        if self._rbac_service is not None and hasattr(
+            self._rbac_service, "get_or_cache_user_permissions"
+        ):
+            rbac_payload = await self._rbac_service.get_or_cache_user_permissions(user_id)
+            roles = list(rbac_payload.roles)
+            permissions = list(rbac_payload.permissions)
+
+        highest_rank = get_user_highest_rank(roles)
+        is_super_admin = RoleName.SUPER_ADMIN.value in roles
+
+        avatar_url: str | None = None
+        if self._user_profile_repo is not None and hasattr(self._user_profile_repo, "get_by_id"):
+            try:
+                user_profile = await self._user_profile_repo.get_by_id(user_id)
+                avatar_key = getattr(user_profile, "avatar_s3_key", None) if user_profile else None
+                if isinstance(avatar_key, str) and avatar_key.strip():
+                    avatar_url = await S3StorageService().generate_download_url(
+                        object_key=avatar_key.strip(),
+                        expires_in=3600,
+                    )
+            except Exception as exc:
+                logger.warning(f"Could not resolve avatar URL for user {user_id}: {exc}")
+
+        return UserAccessResponse(
+            user_id=str(user.id),
+            user_code=user.user_code,
+            username=user.username,
+            email=user.email,
+            status=str(user.status.value) if hasattr(user.status, "value") else str(user.status),
+            roles=roles,
+            permissions=permissions,
+            highest_rank=highest_rank,
+            is_super_admin=is_super_admin,
+            is_profile_completed=True,
+            avatar_url=avatar_url,
+        )
 
 
     # ======================================================================

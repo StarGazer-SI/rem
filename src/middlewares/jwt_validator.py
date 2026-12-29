@@ -40,6 +40,18 @@ class JWTValidator(BaseHTTPMiddleware):
             "/redoc",
             "/openapi.json",
         }
+        # Strict allowlist of private endpoints reachable before a user creates a profile record.
+        # Every other /api/private/* route is blocked at the perimeter with 403 PROFILE_SETUP_REQUIRED.
+        self.profile_onboarding_allowed_prefixes = (
+            "/api/private/profile",
+            "/api/private/session/logout",
+        )
+
+    def _is_profile_onboarding_allowed(self, req_path: str) -> bool:
+        for prefix in self.profile_onboarding_allowed_prefixes:
+            if req_path == prefix or req_path.startswith(f"{prefix}/"):
+                return True
+        return False
 
     def _create_error_response(self, status_code: int, message: str, error_code: str) -> JSONResponse:
         response_model = ErrorResponseSchema(
@@ -182,13 +194,34 @@ class JWTValidator(BaseHTTPMiddleware):
                         error_code="UNAUTHORIZED"
                     )
 
+            # Validation #4: Mandatory Profile Completion Perimeter Gate
+            # Fast-path uses session_payload when already completed; otherwise checks
+            # the dedicated Redis completion key so newly created profiles unlock immediately.
+            session_profile_flag = session_payload.get("is_profile_completed")
+            if session_profile_flag is True:
+                is_profile_completed = True
+            else:
+                profile_key = self.cache_utils.get_profile_completion_key(UUID(str(user_id)))
+                cached_profile_flag = await async_cache.get(profile_key)
+                is_profile_completed = str(cached_profile_flag).strip() in ("1", "true", "True")
+
+            if not is_profile_completed and not self._is_profile_onboarding_allowed(req_path):
+                logger.warning(
+                    f"Perimeter block for user {user_id} on {req_path}: profile setup not completed."
+                )
+                return self._create_error_response(
+                    status_code=403,
+                    message="Profile setup required before accessing private resources.",
+                    error_code="PROFILE_SETUP_REQUIRED",
+                )
+
             # ------------------------------------------------------------------
             # CONTEXT INJECTION (request.state)
             # ------------------------------------------------------------------
             request.state.user_id = UUID(str(user_id))
             request.state.session_id = UUID(str(session_id))
             request.state.user_status = str(user_status)
-            request.state.is_profile_completed = bool(session_payload.get("is_profile_completed", True))
+            request.state.is_profile_completed = is_profile_completed
 
         except Exception as e:
             logger.exception(f"Unexpected error during Redis session validation in middleware: {e}")

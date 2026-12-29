@@ -7,13 +7,13 @@ from loguru import logger
 from dependencies.credential_guard import require_sudo_credential
 from dependencies.current_user import require_user_profile_and_get_id
 from dependencies.rate_limit import rate_limit_by_user
-from dependencies.rbac_guard import require_role
+from dependencies.rbac_guard import require_permission, require_role
 from modules.system.session.session_schema import (
     AdminUserSessionListItemResponse,
     SessionLogoutResponse,
 )
 from modules.system.session.session_service import SessionService
-from shares.rbac_enums import RoleName
+from shares.rbac_enums import RoleName, SystemPermission
 
 
 router = APIRouter(
@@ -56,6 +56,7 @@ async def logout_current_session(
     dependencies=[
         Depends(require_user_profile_and_get_id),
         Depends(require_role(RoleName.SUPER_ADMIN, RoleName.ADMIN)),
+        Depends(require_permission(SystemPermission.SESSION_SESSION_READ)),
         Depends(rate_limit_by_user(max_requests=30, window_sec=60)),
     ],
 )
@@ -75,6 +76,7 @@ async def get_all_active_sessions(
     dependencies=[
         Depends(require_user_profile_and_get_id),
         Depends(require_role(RoleName.SUPER_ADMIN, RoleName.ADMIN)),
+        Depends(require_permission(SystemPermission.SESSION_SESSION_REVOKE)),
         Depends(rate_limit_by_user(max_requests=30, window_sec=60)),
     ],
 )
@@ -94,6 +96,7 @@ async def admin_logout_session_by_id(
     dependencies=[
         Depends(require_user_profile_and_get_id),
         Depends(require_role(RoleName.SUPER_ADMIN, RoleName.ADMIN)),
+        Depends(require_permission(SystemPermission.SESSION_SESSION_REVOKE)),
         Depends(require_sudo_credential),
         Depends(rate_limit_by_user(max_requests=5, window_sec=300)),
     ],

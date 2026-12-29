@@ -251,8 +251,6 @@ ROLE_DEFAULT_PERMISSIONS: dict[RoleName, set[SystemPermission]] = {
         SystemPermission.MCP_CONNECTION_READ,
         SystemPermission.MCP_CONNECTION_UPDATE,
         SystemPermission.MCP_CONNECTION_DELETE,
-        SystemPermission.SYSTEM_CONFIG_READ,
-        SystemPermission.SYSTEM_CONFIG_UPDATE,
     },
     RoleName.ADMIN: {
         SystemPermission.AUTHENTICATION_USER_READ,

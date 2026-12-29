@@ -103,21 +103,33 @@ async def test_get_current_user_id_invalid_jwt_signature():
 
 
 @pytest.mark.asyncio
-async def test_require_user_profile_non_prod_skipped():
-    """Test require_user_profile_and_get_id skips check when ENVIRONMENT is not 'prod'."""
+async def test_require_user_profile_enforced_in_non_prod(monkeypatch):
+    """High-security enforcement: profile completion is enforced in dev/staging as well as prod."""
+    monkeypatch.setattr(settings, "ENVIRONMENT", "dev")
     user_id = uuid.uuid4()
     mock_repo = AsyncMock()
+    mock_repo.get_by_id.return_value = None
+
     mock_cache_utils = MagicMock()
+    mock_cache_utils.get_profile_completion_key.return_value = f"user:profile_completed:{user_id}"
+    mock_cache_utils.async_cache = AsyncMock()
+    mock_cache_utils.async_cache.get.return_value = None
+    mock_cache_utils.profile_completion_cache = AsyncMock()
 
-    result = await require_user_profile_and_get_id(
+    with pytest.raises(ForbiddenException) as exc_info:
+        await require_user_profile_and_get_id(
+            user_id=user_id,
+            user_profile_repo=mock_repo,
+            cache_utils=mock_cache_utils,
+        )
+
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.error_code == "PROFILE_SETUP_REQUIRED"
+    mock_repo.get_by_id.assert_awaited_once_with(user_id)
+    mock_cache_utils.profile_completion_cache.assert_awaited_once_with(
         user_id=user_id,
-        user_profile_repo=mock_repo,
-        cache_utils=mock_cache_utils
+        is_profile_completed=False,
     )
-
-    assert result == user_id
-    mock_repo.get_by_id.assert_not_called()
-    mock_cache_utils.get_profile_completion_key.assert_not_called()
 
 
 @pytest.mark.asyncio

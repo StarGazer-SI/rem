@@ -5,7 +5,10 @@ from loguru import logger
 
 from dependencies.current_user import require_user_profile_and_get_id
 from dependencies.rate_limit import rate_limit_by_user
-from dependencies.rbac_guard import require_permission
+from dependencies.rbac_guard import (
+    require_permission,
+    require_role_or_any_permission,
+)
 from modules.mcp_server.registry.schema import (
     CreateMCPConnectionRequest,
     CreateMCPServerRequest,
@@ -27,9 +30,23 @@ from modules.mcp_server.registry.schema import (
     UserToolPolicyDetailResponse,
 )
 from modules.mcp_server.registry.service import MCPRegistryService
-from shares.rbac_enums import SystemPermission
+from shares.rbac_enums import RoleName, SystemPermission
 
 router = APIRouter(tags=["MCP Registry, Governance & User Connections"])
+
+# Prevents regular STAFF_USERs (who legitimately hold MCP_SERVER_READ / MCP_TOOL_READ
+# for their personal `/api/private/mcp/catalog`) from calling org-wide admin registry
+# and user-assignment read endpoints unless they are ADMIN/SUPER_ADMIN or explicitly
+# delegated an MCP governance permission.
+_require_mcp_governance_access = require_role_or_any_permission(
+    roles=(RoleName.ADMIN, RoleName.SUPER_ADMIN),
+    permissions=(
+        SystemPermission.MCP_SERVER_CREATE,
+        SystemPermission.MCP_SERVER_UPDATE,
+        SystemPermission.MCP_SERVER_DELETE,
+        SystemPermission.MCP_TOOL_UPDATE,
+    ),
+)
 
 
 # =====================================================================
@@ -63,6 +80,7 @@ async def register_mcp_server(
     response_model=MCPServerListResponse,
     dependencies=[
         Depends(require_user_profile_and_get_id),
+        Depends(_require_mcp_governance_access),
         Depends(require_permission(SystemPermission.MCP_SERVER_READ)),
         Depends(rate_limit_by_user(max_requests=60, window_sec=60)),
     ],
@@ -80,6 +98,7 @@ async def list_admin_mcp_servers(
     response_model=MCPServerDetailResponse,
     dependencies=[
         Depends(require_user_profile_and_get_id),
+        Depends(_require_mcp_governance_access),
         Depends(require_permission(SystemPermission.MCP_SERVER_READ)),
         Depends(rate_limit_by_user(max_requests=60, window_sec=60)),
     ],
@@ -177,6 +196,7 @@ async def update_mcp_tool(
     response_model=MCPServerAssignmentsResponse,
     dependencies=[
         Depends(require_user_profile_and_get_id),
+        Depends(_require_mcp_governance_access),
         Depends(require_permission(SystemPermission.MCP_SERVER_READ)),
         Depends(rate_limit_by_user(max_requests=60, window_sec=60)),
     ],
@@ -240,6 +260,7 @@ async def delete_mcp_server_assignment(
     response_model=MCPToolAssignmentsResponse,
     dependencies=[
         Depends(require_user_profile_and_get_id),
+        Depends(_require_mcp_governance_access),
         Depends(require_permission(SystemPermission.MCP_TOOL_READ)),
         Depends(rate_limit_by_user(max_requests=60, window_sec=60)),
     ],

@@ -548,3 +548,122 @@ async def test_verify_admin_user_credential():
     assert await service.verify_admin_user_credential(uuid.uuid4(), "admin", "CorrectPassword123!") is False
 
 
+@pytest.mark.asyncio
+async def test_get_current_user_access_differentiates_crud_vs_readonly_staff():
+    """
+    Fine-grained RBAC: two STAFF_USER accounts can have completely different
+    effective permissions (e.g., full CRUD vs READ-only after direct revocations).
+    """
+    from modules.system.rbac.rbac_schema import UserPermissionsCachePayload
+
+    user_a_id = uuid.uuid4()
+    user_b_id = uuid.uuid4()
+
+    mock_auth_repo = AsyncMock()
+    mock_rbac_service = AsyncMock()
+
+    user_a = MagicMock(
+        id=user_a_id,
+        user_code="USR-A",
+        username="staff_crud",
+        email="crud@example.com",
+        status=UserStatus.ACTIVE,
+    )
+    user_b = MagicMock(
+        id=user_b_id,
+        user_code="USR-B",
+        username="staff_readonly",
+        email="readonly@example.com",
+        status=UserStatus.ACTIVE,
+    )
+
+    service = AuthenticationService(
+        auth_repo=mock_auth_repo,
+        user_profile_repo=AsyncMock(),
+        user_session_repo=AsyncMock(),
+        async_cache=AsyncMock(),
+        cache_utils=AsyncMock(),
+        rbac_service=mock_rbac_service,
+    )
+
+    # User A: STAFF_USER with full MCP_CONNECTION CRUD
+    mock_auth_repo.get_by_id.return_value = user_a
+    mock_rbac_service.get_or_cache_user_permissions.return_value = UserPermissionsCachePayload(
+        user_id=user_a_id,
+        roles=["STAFF_USER"],
+        permissions=[
+            "MCP:MCP_CONNECTION:CREATE",
+            "MCP:MCP_CONNECTION:READ",
+            "MCP:MCP_CONNECTION:UPDATE",
+            "MCP:MCP_CONNECTION:DELETE",
+        ],
+    )
+    access_a = await service.get_current_user_access(user_a_id)
+    assert access_a.roles == ["STAFF_USER"]
+    assert access_a.highest_rank == 10
+    assert access_a.is_super_admin is False
+    assert "MCP:MCP_CONNECTION:CREATE" in access_a.permissions
+    assert "MCP:MCP_CONNECTION:DELETE" in access_a.permissions
+
+    # User B: Same STAFF_USER role, but only READ permission effective
+    mock_auth_repo.get_by_id.return_value = user_b
+    mock_rbac_service.get_or_cache_user_permissions.return_value = UserPermissionsCachePayload(
+        user_id=user_b_id,
+        roles=["STAFF_USER"],
+        permissions=["MCP:MCP_CONNECTION:READ"],
+    )
+    access_b = await service.get_current_user_access(user_b_id)
+    assert access_b.roles == ["STAFF_USER"]
+    assert access_b.highest_rank == 10
+    assert access_b.is_super_admin is False
+    assert access_b.permissions == ["MCP:MCP_CONNECTION:READ"]
+    assert "MCP:MCP_CONNECTION:CREATE" not in access_b.permissions
+    assert "MCP:MCP_CONNECTION:DELETE" not in access_b.permissions
+
+
+@pytest.mark.asyncio
+async def test_get_current_user_access_multi_role_and_super_admin():
+    """Verify multi-role rank resolution and SUPER_ADMIN flag in access snapshot."""
+    from modules.system.rbac.rbac_schema import UserPermissionsCachePayload
+
+    super_id = uuid.uuid4()
+    mock_auth_repo = AsyncMock()
+    mock_auth_repo.get_by_id.return_value = MagicMock(
+        id=super_id,
+        user_code="USR-ROOT",
+        username="root_admin",
+        email="root@example.com",
+        status=UserStatus.ACTIVE,
+    )
+    mock_rbac_service = AsyncMock()
+    mock_rbac_service.get_or_cache_user_permissions.return_value = UserPermissionsCachePayload(
+        user_id=super_id,
+        roles=["STAFF_USER", "SUPER_ADMIN"],
+        permissions=["SYSTEM:CONFIG:READ", "SYSTEM:CONFIG:IMPORT"],
+    )
+
+    service = AuthenticationService(
+        auth_repo=mock_auth_repo,
+        user_profile_repo=AsyncMock(),
+        user_session_repo=AsyncMock(),
+        async_cache=AsyncMock(),
+        cache_utils=AsyncMock(),
+        rbac_service=mock_rbac_service,
+    )
+
+    access = await service.get_current_user_access(super_id)
+    assert access.highest_rank == 100
+    assert access.is_super_admin is True
+    assert set(access.roles) == {"STAFF_USER", "SUPER_ADMIN"}
+
+
+def test_staff_user_default_permissions_exclude_system_config():
+    """STAFF_USER must never receive SYSTEM:CONFIG:* permissions by default."""
+    from shares.rbac_enums import ROLE_DEFAULT_PERMISSIONS, RoleName
+
+    staff_defaults = {p.value for p in ROLE_DEFAULT_PERMISSIONS[RoleName.STAFF_USER]}
+    assert not any(code.startswith("SYSTEM:CONFIG:") for code in staff_defaults)
+
+
+
+

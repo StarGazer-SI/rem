@@ -90,6 +90,7 @@ from modules.system.authentication.auth_router import router as auth_router
 from modules.system.config.repository import SystemConfigRepository
 from modules.system.config.router import router as system_config_router
 from modules.system.config.service import seed_system_config_if_absent
+from modules.system.profile.user_profile_router import router as user_profile_router
 from modules.system.rbac.rbac_router import router as rbac_router
 from modules.system.session.session_router import router as session_router
 
@@ -321,6 +322,7 @@ register_exception_handlers(app)
 
 # mount module routers & MCP server
 app.include_router(auth_router)
+app.include_router(user_profile_router)
 app.include_router(session_router)
 app.include_router(rbac_router)
 app.include_router(audit_trail_router)
