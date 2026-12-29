@@ -30,7 +30,7 @@ Once installed, **`remctl`** opens the guided Setup Wizard in your browser (`htt
 2. Leave any backend (`Postgres`, `Redis`, `Qdrant`, `MinIO`, `Ollama`) on **Auto-Managed** to provision it locally, or plug in external cloud URLs. *(Missing local Ollama models always ask for confirmation before downloading.)*
 3. Run live pre-flight checks (`remctl doctor`) and deploy (`remctl deploy`) — reboot recovery is registered automatically, and future online `remctl deploy` runs pull updated images without wiping data volumes or client connections.
 
-> Prefer a clickable native installer (`.msi`, `.pkg`, `.deb`, `.rpm`)? Download directly from [**Star Cluster Releases**](https://github.com/StarGazer-SI/star-cluster/releases/latest).
+> Prefer a clickable native installer (`.msi`, `.pkg`, `.deb`, `.rpm`)? Visit the [**Rem Download Page**](https://stargazer-rem.vercel.app) (or browse [**GitHub Releases**](https://github.com/StarGazer-SI/star-cluster/releases/latest)).
 
 #### Option 2: Run Directly with Docker (API / Local Development)
 
