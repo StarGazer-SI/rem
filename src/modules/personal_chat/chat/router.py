@@ -61,6 +61,10 @@ async def create_conversation(
 async def list_conversations(
     folder_id: UUID | None = Query(default=None),
     conv_status: ConversationStatus | None = Query(default=None, alias="status"),
+    include_empty: bool = Query(
+        default=False,
+        description="Include conversations with zero messages (excluded by default so empty chats do not clutter history).",
+    ),
     limit: int = Query(default=20, ge=1, le=100),
     cursor: str | None = Query(default=None),
     user_id: UUID = Depends(require_user_profile_and_get_id),
@@ -70,6 +74,7 @@ async def list_conversations(
         owner_user_id=user_id,
         folder_id=folder_id,
         status=conv_status,
+        include_empty=include_empty,
         limit=limit,
         cursor=cursor,
     )

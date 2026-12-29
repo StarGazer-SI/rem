@@ -214,6 +214,7 @@ class ChatService:
         owner_user_id: UUID,
         folder_id: UUID | None = None,
         status: ConversationStatus | None = None,
+        include_empty: bool = False,
         limit: int = 20,
         cursor: str | None = None,
     ) -> ConversationListResponse:
@@ -224,6 +225,7 @@ class ChatService:
             owner_user_id=owner_user_id,
             folder_id=folder_id,
             status=status,
+            include_empty=include_empty,
             limit=limit,
             cursor_ts=cursor_ts,
             cursor_id=cursor_id,

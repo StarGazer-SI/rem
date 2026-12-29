@@ -26,6 +26,7 @@ from modules.personal_chat.agent.schema import (
     RegenerateMessageRequest,
     ResumeRunRequest,
     SendChatMessageRequest,
+    StartConversationMessageRequest,
 )
 
 router = APIRouter(
@@ -38,6 +39,58 @@ _SSE_HEADERS = {
     "Connection": "keep-alive",
     "X-Accel-Buffering": "no",
 }
+
+
+@router.post(
+    "/messages",
+    summary="Atomically create a conversation on the first message and stream (SSE) or await (JSON) a detached AI turn",
+    status_code=status.HTTP_200_OK,
+    response_model=ChatTurnResponse,
+    dependencies=[Depends(rate_limit_by_user(max_requests=30, window_sec=60))],
+)
+async def start_conversation_and_send_message(
+    payload: StartConversationMessageRequest,
+    user_id: UUID = Depends(require_user_profile_and_get_id),
+    orchestrator: ChatOrchestratorService = Depends(get_chat_orchestrator_service),
+):
+    logger.info(
+        "User {} starting new conversation with first message (folder_id={}, stream={}).",
+        user_id,
+        payload.folder_id,
+        payload.stream,
+    )
+    handle, conversation_id, run_id, _user_msg_id, _assistant_msg_id = (
+        await orchestrator.start_new_conversation_turn(
+            owner_user_id=user_id,
+            payload=payload,
+        )
+    )
+
+    if payload.stream:
+        async def _event_gen():
+            async for buffered in handle.subscribe(after_seq=0):
+                yield buffered.to_sse()
+
+        return StreamingResponse(
+            _event_gen(),
+            media_type="text/event-stream",
+            headers={
+                **_SSE_HEADERS,
+                "X-Agent-Run-Id": str(run_id),
+                "X-Conversation-Id": str(conversation_id),
+            },
+        )
+
+    result = await orchestrator.run_manager.await_completion(
+        run_id=run_id,
+        owner_user_id=user_id,
+    )
+    if result is None:
+        raise InternalServerException(
+            message="Chat orchestration failed before completing.",
+            error_code="CHAT_TURN_FAILED",
+        )
+    return result
 
 
 @router.post(

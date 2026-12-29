@@ -51,6 +51,7 @@ from modules.personal_chat.agent.schema import (
     RegenerateMessageRequest,
     ResumeRunRequest,
     SendChatMessageRequest,
+    StartConversationMessageRequest,
 )
 from modules.personal_chat.chat.model import (
     ConversationStatus,
@@ -65,6 +66,11 @@ from modules.personal_chat.chat.schema import (
 from modules.personal_chat.chat.service import (
     ChatService,
     get_personal_memory_service,
+)
+from modules.personal_chat.chat.title_generator import (
+    ConversationTitleGenerator,
+    DEFAULT_CONVERSATION_TITLE,
+    is_default_conversation_title,
 )
 from modules.rag.document_source.schema import (
     build_highlight_snippet,
@@ -352,6 +358,7 @@ class ChatOrchestratorService:
         session_factory_provider: Callable[[], Any] = postgres_session,
         mcp_tools_resolver: Callable[[UUID, Any], Any] | None = None,
         attachment_loader: AttachmentContextLoader | None = None,
+        title_generator: ConversationTitleGenerator | None = None,
     ) -> None:
         self.query_router = query_router
         self.memory_service = memory_service
@@ -359,6 +366,12 @@ class ChatOrchestratorService:
         self._session_factory_provider = session_factory_provider
         self._mcp_tools_resolver = mcp_tools_resolver
         self._attachment_loader = attachment_loader or AttachmentContextLoader()
+        self._title_generator = title_generator
+
+    def _get_title_generator(self) -> ConversationTitleGenerator:
+        if self._title_generator is None:
+            self._title_generator = ConversationTitleGenerator()
+        return self._title_generator
 
     @staticmethod
     def _extract_attachment_ids_from_metadata(metadata_json: Any) -> list[UUID]:
@@ -548,6 +561,195 @@ class ChatOrchestratorService:
     # Pre-Run Setup (Short-Lived DB Transaction) + Spawn Detached Worker
     # ------------------------------------------------------------------
 
+    async def start_new_conversation_turn(
+        self,
+        *,
+        owner_user_id: UUID,
+        payload: StartConversationMessageRequest,
+    ) -> tuple[RunHandle, UUID, UUID, UUID, UUID]:
+        """Atomically create a conversation + its first turn in ONE DB tx and spawn the detached worker.
+
+        Guarantees that no empty conversation is ever created unless a real user message is persisted.
+        Returns `(handle, conversation_id, run_id, user_msg_id, assistant_msg_id)`.
+        """
+        session_factory = self._require_session_factory()
+        initial_title = payload.title or DEFAULT_CONVERSATION_TITLE
+        should_auto_title = is_default_conversation_title(initial_title)
+
+        async with session_factory() as db:
+            chat_repo = ChatRepository(db=db)
+            agent_repo = AgentRunRepository(db=db)
+            chat_svc = ChatService(
+                repo=chat_repo,
+                memory_service=self.memory_service,
+                s3_service=None,
+            )
+
+            if payload.folder_id is not None:
+                folder = await chat_repo.get_owned_folder(
+                    owner_user_id=owner_user_id,
+                    folder_id=payload.folder_id,
+                )
+                if folder is None:
+                    raise NotFoundException(
+                        message="Folder not found.",
+                        error_code="FOLDER_NOT_FOUND",
+                    )
+
+            # Validate explicit attachments BEFORE creating the conversation row
+            persisted_attachments, attachment_items, explicit_candidates = (
+                await self._resolve_turn_attachments_and_candidates(
+                    chat_repo=chat_repo,
+                    owner_user_id=owner_user_id,
+                    explicit_doc_ids=list(payload.attachment_document_ids),
+                    pinned_doc_ids=[],
+                )
+            )
+
+            try:
+                conv = await chat_repo.create_conversation(
+                    owner_user_id=owner_user_id,
+                    title=initial_title,
+                    folder_id=payload.folder_id,
+                    custom_instructions=payload.custom_instructions,
+                    model_override=payload.model_override,
+                )
+                conversation_id = conv.id
+
+                # Auto-pin non-image staged attachments to the newly created conversation
+                if hasattr(chat_repo, "pin_document_to_conversation"):
+                    for att_item in attachment_items:
+                        if att_item.kind != "image":
+                            await chat_repo.pin_document_to_conversation(
+                                conversation_id=conversation_id,
+                                document_id=att_item.document_id,
+                                pinned_by_user_id=owner_user_id,
+                            )
+
+                effective_ctx = await chat_svc.resolve_effective_context(
+                    owner_user_id=owner_user_id,
+                    conversation_id=conversation_id,
+                )
+                resolved_tools, allowed_tool_names, hil_tools, server_creds = (
+                    await self._resolve_user_mcp_tools(
+                        db=db,
+                        owner_user_id=owner_user_id,
+                    )
+                )
+
+                # Carry over any still-ingesting folder-pinned documents alongside explicit attachments
+                pinned_doc_ids = list(effective_ctx.pinned_document_ids or [])
+                if pinned_doc_ids:
+                    _, _, attachment_candidates = (
+                        await self._resolve_turn_attachments_and_candidates(
+                            chat_repo=chat_repo,
+                            owner_user_id=owner_user_id,
+                            explicit_doc_ids=list(payload.attachment_document_ids),
+                            pinned_doc_ids=pinned_doc_ids,
+                        )
+                    )
+                else:
+                    attachment_candidates = explicit_candidates
+
+                turn_index = 1
+                effective_query = payload.content or DEFAULT_ATTACHMENT_PROMPT
+                prompt_tokens_est = count_tokens(effective_query)
+                model_name = (
+                    effective_ctx.effective_model or settings.MAIN_LLM_MODEL_NAME
+                )
+                user_meta = (
+                    {"attachments": persisted_attachments}
+                    if persisted_attachments
+                    else {}
+                )
+
+                user_msg = await agent_repo.create_message(
+                    conversation_id=conversation_id,
+                    owner_user_id=owner_user_id,
+                    parent_message_id=None,
+                    turn_index=turn_index,
+                    role=MessageRole.USER,
+                    content=payload.content,
+                    status=MessageStatus.COMPLETED,
+                    token_count=prompt_tokens_est,
+                    metadata_json=user_meta,
+                )
+                assistant_msg = await agent_repo.create_message(
+                    conversation_id=conversation_id,
+                    owner_user_id=owner_user_id,
+                    parent_message_id=user_msg.id,
+                    turn_index=turn_index,
+                    role=MessageRole.ASSISTANT,
+                    content="",
+                    status=MessageStatus.STREAMING,
+                    model_name=model_name,
+                )
+                run = await agent_repo.create_run(
+                    conversation_id=conversation_id,
+                    owner_user_id=owner_user_id,
+                    trigger_message_id=user_msg.id,
+                    response_message_id=assistant_msg.id,
+                    route=PipelineRoute.SINGLE_STEP,
+                    model_name=model_name,
+                    status=RunStatus.RUNNING,
+                )
+                if hasattr(agent_repo, "update_conversation_after_turn"):
+                    await agent_repo.update_conversation_after_turn(
+                        conversation_id=conversation_id,
+                        active_leaf_message_id=assistant_msg.id,
+                        status=ConversationStatus.ACTIVE,
+                        increment_turn_count=False,
+                    )
+                await db.commit()
+            except Exception:
+                await db.rollback()
+                raise
+
+            run_id = run.id
+            user_msg_id = user_msg.id
+            assistant_msg_id = assistant_msg.id
+            user_msg_created_at = getattr(user_msg, "created_at", None) or datetime.now(
+                timezone.utc
+            )
+
+        dispatch_req = RouterDispatchRequest(
+            query=effective_query,
+            user_id=owner_user_id,
+            thread_id=str(conversation_id),
+            graph_thread_id=str(run_id),
+            has_pending_hil=False,
+            custom_instructions=effective_ctx.custom_instructions,
+            document_ids=effective_ctx.pinned_document_ids or None,
+            allowed_tool_names=allowed_tool_names,
+            resolved_tools=resolved_tools,
+            server_credentials=server_creds,
+            approval_required_tools=hil_tools,
+        )
+
+        handle = self.run_manager.start_run(
+            run_id=run_id,
+            owner_user_id=owner_user_id,
+            conversation_id=conversation_id,
+            worker_factory=lambda h: self._execute_detached_run(
+                handle=h,
+                owner_user_id=owner_user_id,
+                conversation_id=conversation_id,
+                run_id=run_id,
+                user_message_id=user_msg_id,
+                assistant_message_id=assistant_msg_id,
+                user_message_created_at=user_msg_created_at,
+                turn_index=turn_index,
+                model_name=model_name,
+                dispatch_req=dispatch_req,
+                prompt_tokens_est=prompt_tokens_est,
+                attachment_candidates=attachment_candidates,
+                attachment_items=attachment_items,
+                should_auto_title=should_auto_title,
+                raw_user_content=payload.content,
+            ),
+        )
+        return handle, conversation_id, run_id, user_msg_id, assistant_msg_id
+
     async def start_message_turn(
         self,
         *,
@@ -676,6 +878,12 @@ class ChatOrchestratorService:
             turn_index = await agent_repo.get_next_turn_index(
                 conversation_id=conversation_id
             )
+            raw_conv_title = getattr(conv, "title", None)
+            should_auto_title = (
+                turn_index == 1
+                and isinstance(raw_conv_title, str)
+                and is_default_conversation_title(raw_conv_title)
+            )
             effective_query = payload.content or DEFAULT_ATTACHMENT_PROMPT
             prompt_tokens_est = count_tokens(effective_query)
             model_name = effective_ctx.effective_model or settings.MAIN_LLM_MODEL_NAME
@@ -768,6 +976,8 @@ class ChatOrchestratorService:
                 prompt_tokens_est=prompt_tokens_est,
                 attachment_candidates=attachment_candidates,
                 attachment_items=attachment_items,
+                should_auto_title=should_auto_title,
+                raw_user_content=payload.content,
             ),
         )
         return handle, run_id, user_msg_id, assistant_msg_id
@@ -1309,6 +1519,60 @@ class ChatOrchestratorService:
 
         asyncio.create_task(_write_job(), name=f"memory-write-{conversation_id}-{turn_index}")
 
+    async def _auto_title_conversation(
+        self,
+        *,
+        handle: RunHandle,
+        owner_user_id: UUID,
+        conversation_id: UUID,
+        user_query: str,
+        attachment_filenames: list[str],
+        assistant_answer: str | None = None,
+    ) -> str | None:
+        """Generate and conditionally persist a first-topic title, emitting a live SSE event."""
+        try:
+            generated = await self._get_title_generator().generate_title(
+                user_query=user_query,
+                assistant_answer=assistant_answer,
+                attachment_filenames=attachment_filenames,
+            )
+            if not generated or is_default_conversation_title(generated):
+                return None
+
+            session_factory = self._require_session_factory()
+            async with session_factory() as db:
+                agent_repo = AgentRunRepository(db=db)
+                if not hasattr(agent_repo, "update_conversation_title_if_default"):
+                    return None
+                updated = await agent_repo.update_conversation_title_if_default(
+                    conversation_id=conversation_id,
+                    owner_user_id=owner_user_id,
+                    new_title=generated,
+                )
+                await db.commit()
+
+            if not updated:
+                return None
+
+            if not handle.finished:
+                await handle.publish(
+                    event="conversation_title_updated",
+                    route=None,
+                    data={
+                        "conversation_id": str(conversation_id),
+                        "title": generated,
+                    },
+                )
+            return generated
+        except Exception as exc:
+            logger.warning(
+                "Auto-title update skipped for conv={} ({}: {}).",
+                conversation_id,
+                type(exc).__name__,
+                exc,
+            )
+            return None
+
     async def _execute_detached_run(
         self,
         *,
@@ -1327,10 +1591,25 @@ class ChatOrchestratorService:
         user_message_created_at: datetime | None = None,
         attachment_candidates: list[AttachmentCandidate] | None = None,
         attachment_items: list[MessageAttachmentItem] | None = None,
+        should_auto_title: bool = False,
+        raw_user_content: str | None = None,
     ) -> ChatTurnResponse | None:
         start_ts = time.perf_counter()
         resolved_user_created_at = user_message_created_at or datetime.now(timezone.utc)
         resolved_attachments = list(attachment_items or [])
+        attachment_filenames = [
+            item.filename for item in resolved_attachments if item.filename
+        ]
+        user_text_for_title = (
+            raw_user_content if raw_user_content is not None else dispatch_req.query
+        ).strip()
+        has_substantive_title_query = bool(
+            user_text_for_title
+            and user_text_for_title != DEFAULT_ATTACHMENT_PROMPT
+            and len(user_text_for_title) >= 4
+        )
+        title_task: asyncio.Task[str | None] | None = None
+        resolved_conversation_title: str | None = None
         selected_route = resume_route or PipelineRoute.SINGLE_STEP
         router_reason: str | None = None
         answer_tokens: list[str] = []
@@ -1355,6 +1634,19 @@ class ChatOrchestratorService:
                 "resumed": resume_route is not None,
             },
         )
+
+        # Kick off first-topic title generation in parallel when opening prompt has real text
+        if should_auto_title and resume_route is None and has_substantive_title_query:
+            title_task = asyncio.create_task(
+                self._auto_title_conversation(
+                    handle=handle,
+                    owner_user_id=owner_user_id,
+                    conversation_id=conversation_id,
+                    user_query=user_text_for_title,
+                    attachment_filenames=attachment_filenames,
+                ),
+                name=f"auto-title-{conversation_id}",
+            )
 
         try:
             if attachment_candidates and resume_route is None:
@@ -1667,6 +1959,38 @@ class ChatOrchestratorService:
                     assistant_answer=final_answer,
                 )
 
+            # Finalize or trigger first-topic auto-title (bounded wait so stream never hangs)
+            if should_auto_title and resume_route is None:
+                if title_task is None:
+                    title_task = asyncio.create_task(
+                        self._auto_title_conversation(
+                            handle=handle,
+                            owner_user_id=owner_user_id,
+                            conversation_id=conversation_id,
+                            user_query=user_text_for_title,
+                            attachment_filenames=attachment_filenames,
+                            assistant_answer=final_answer,
+                        ),
+                        name=f"auto-title-{conversation_id}",
+                    )
+                    title_wait_sec = 4.0
+                else:
+                    title_wait_sec = 2.5
+
+                try:
+                    resolved_conversation_title = await asyncio.wait_for(
+                        asyncio.shield(title_task),
+                        timeout=title_wait_sec,
+                    )
+                except (TimeoutError, asyncio.TimeoutError):
+                    logger.debug(
+                        "Auto-title for conv={} still running after {:.1f}s; continuing in background.",
+                        conversation_id,
+                        title_wait_sec,
+                    )
+                except Exception:
+                    resolved_conversation_title = None
+
             raw_cit_by_idx = {
                 int(c.get("citation_index") or idx): c
                 for idx, c in enumerate(raw_citations, start=1)
@@ -1720,6 +2044,7 @@ class ChatOrchestratorService:
             )
             turn_response = ChatTurnResponse(
                 conversation_id=conversation_id,
+                conversation_title=resolved_conversation_title,
                 user_message_id=user_message_id,
                 assistant_message_id=assistant_message_id,
                 user_message_created_at=resolved_user_created_at,

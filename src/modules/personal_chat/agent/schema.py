@@ -55,6 +55,53 @@ class SendChatMessageRequest(BaseSchema):
         return self
 
 
+class StartConversationMessageRequest(SendChatMessageRequest):
+    """Atomically create a new conversation AND send its opening message in one transaction.
+
+    Eliminates empty 'New Chat' conversations by only persisting a conversation once an actual
+    user message (text and/or attachment) is sent.
+    """
+
+    title: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=255,
+        description="Optional explicit title. When omitted, the server auto-renames based on the first topic.",
+    )
+    folder_id: UUID | None = Field(
+        default=None,
+        description="Optional parent folder UUID owned by the current user.",
+    )
+    custom_instructions: str | None = Field(
+        default=None,
+        max_length=8000,
+        description="Optional per-conversation custom instructions layered over folder instructions.",
+    )
+    model_override: str | None = Field(
+        default=None,
+        max_length=128,
+        description="Optional LLM model override for this conversation.",
+    )
+
+    @field_validator("title")
+    @classmethod
+    def clean_optional_title(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("Conversation title must not be blank.")
+        return cleaned
+
+    @field_validator("custom_instructions", "model_override")
+    @classmethod
+    def clean_optional_meta(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        return cleaned or None
+
+
 class RegenerateMessageRequest(BaseSchema):
     """Request payload to regenerate an assistant reply as a new sibling branch."""
 
@@ -154,6 +201,7 @@ class ChatTurnResponse(BaseSchema):
     """Synchronous JSON response returned when `stream=false`."""
 
     conversation_id: UUID
+    conversation_title: str | None = None
     user_message_id: UUID
     assistant_message_id: UUID
     user_message_created_at: datetime | None = None
@@ -237,6 +285,7 @@ class DecideHILRequest(BaseSchema):
 
 __all__ = [
     "SendChatMessageRequest",
+    "StartConversationMessageRequest",
     "RegenerateMessageRequest",
     "ResumeRunRequest",
     "AgentStepResponse",

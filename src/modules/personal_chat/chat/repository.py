@@ -3,7 +3,7 @@ from typing import Sequence
 from uuid import UUID
 
 from fastapi import Depends
-from sqlalchemy import delete, literal, select, tuple_
+from sqlalchemy import delete, literal, or_, select, tuple_
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import selectinload
 
@@ -71,6 +71,7 @@ class ChatRepository:
         owner_user_id: UUID,
         folder_id: UUID | None = None,
         status: ConversationStatus | None = None,
+        include_empty: bool = False,
         limit: int = 20,
         cursor_ts: datetime | None = None,
         cursor_id: UUID | None = None,
@@ -79,6 +80,13 @@ class ChatRepository:
         stmt = select(Conversation).where(
             Conversation.owner_user_id == owner_user_id
         )
+        if not include_empty:
+            stmt = stmt.where(
+                or_(
+                    Conversation.active_leaf_message_id.is_not(None),
+                    Conversation.turn_count > 0,
+                )
+            )
         if folder_id is not None:
             stmt = stmt.where(Conversation.folder_id == folder_id)
         if status is not None:

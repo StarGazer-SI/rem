@@ -26,6 +26,7 @@ from modules.personal_chat.chat.model import (
     MessageRole,
     MessageStatus,
 )
+from modules.personal_chat.chat.title_generator import DEFAULT_CONVERSATION_TITLE
 from modules.coworkspace.model import WorkspaceDocument
 from shares.route_enums import PipelineRoute
 
@@ -192,6 +193,37 @@ class AgentRunRepository:
         )
         await self.db.execute(stmt)
         await self.db.flush()
+
+    async def update_conversation_title_if_default(
+        self,
+        *,
+        conversation_id: UUID,
+        owner_user_id: UUID,
+        new_title: str,
+    ) -> bool:
+        """Atomically rename a conversation ONLY if its title is still the default ('New Chat').
+
+        Prevents race conditions from overwriting a user's manual rename or explicit custom title.
+        """
+        cleaned = new_title.strip()[:255]
+        if not cleaned:
+            return False
+        stmt = (
+            update(Conversation)
+            .where(
+                Conversation.id == conversation_id,
+                Conversation.owner_user_id == owner_user_id,
+                func.lower(func.trim(Conversation.title))
+                == DEFAULT_CONVERSATION_TITLE.lower(),
+            )
+            .values(title=cleaned)
+            .returning(Conversation.id)
+        )
+        updated_id = (await self.db.execute(stmt)).scalar_one_or_none()
+        if updated_id is not None:
+            await self.db.flush()
+            return True
+        return False
 
     # ------------------------------------------------------------------
     # Agent Runs & Steps

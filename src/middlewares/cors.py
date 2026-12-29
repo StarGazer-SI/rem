@@ -26,6 +26,7 @@ DEFAULT_CORS_ALLOW_HEADERS: tuple[str, ...] = (
 DEFAULT_CORS_EXPOSE_HEADERS: tuple[str, ...] = (
     "X-Request-ID",
     "X-Agent-Run-Id",
+    "X-Conversation-Id",
 )
 
 _IGNORED_ORIGIN_TOKENS: frozenset[str] = frozenset({"none", "null"})
