@@ -102,8 +102,8 @@ jobs:
           build-args: |
             PRELOAD_MODELS=${{ matrix.preload_models }}
             PRELOAD_DUCKDB_HTTPFS=true
-          cache-from: type=gha,scope=rem-${{ matrix.flavor }}-${{ matrix.arch }}
-          cache-to: type=gha,mode=min,scope=rem-${{ matrix.flavor }}-${{ matrix.arch }}
+          cache-from: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.flavor }}-${{ matrix.arch }}
+          cache-to: type=registry,ref=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:buildcache-${{ matrix.flavor }}-${{ matrix.arch }},mode=max
 
       - name: Export image digest artifact
         run: |

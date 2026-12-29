@@ -26,9 +26,9 @@ curl -fsSL https://raw.githubusercontent.com/StarGazer-SI/star-cluster/main/pack
 ```
 
 Once installed, **`remctl`** opens the guided Setup Wizard in your browser (`http://127.0.0.1:3001`, or interactive TUI over SSH on headless servers):
-1. Choose your domain (`localhost` or custom domain with automatic Let's Encrypt HTTPS) and create your initial SuperAdmin account.
+1. Choose your network address (`localhost` for this machine, a private LAN IP/hostname like `192.168.1.50` or `rem.local` for single-port shared LAN access over HTTP, or a public domain for automatic Let's Encrypt HTTPS) and create your initial SuperAdmin account.
 2. Leave any backend (`Postgres`, `Redis`, `Qdrant`, `MinIO`, `Ollama`) on **Auto-Managed** to provision it locally, or plug in external cloud URLs. *(Missing local Ollama models always ask for confirmation before downloading.)*
-3. Run live pre-flight checks (`remctl doctor`) and deploy (`remctl deploy`) — reboot recovery is registered automatically.
+3. Run live pre-flight checks (`remctl doctor`) and deploy (`remctl deploy`) — reboot recovery is registered automatically, and future online `remctl deploy` runs pull updated images without wiping data volumes or client connections.
 
 > Prefer a clickable native installer (`.msi`, `.pkg`, `.deb`, `.rpm`)? Download directly from [**Star Cluster Releases**](https://github.com/StarGazer-SI/star-cluster/releases/latest).
 
