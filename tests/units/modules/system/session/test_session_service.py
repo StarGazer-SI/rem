@@ -289,3 +289,123 @@ async def test_get_all_active_sessions_with_joined_user_and_profile():
     assert result[1].user.full_name is None
     assert result[1].user.roles == []
     assert result[1].ip_address == "192.168.1.51"
+
+
+@pytest.mark.asyncio
+async def test_list_own_active_sessions_marks_current_device():
+    """Users can list only their own active sessions with `is_current` tagged accurately."""
+    now = datetime.now(timezone.utc)
+    uid = uuid.uuid4()
+    sid_current = uuid.uuid4()
+    sid_other = uuid.uuid4()
+
+    s1 = MagicMock(
+        id=sid_current,
+        user_id=uid,
+        is_active=True,
+        ip_address="10.0.0.1",
+        user_agent="Chrome/120.0",
+        expires_at=now,
+        last_active_at=now,
+        created_at=now,
+    )
+    s2 = MagicMock(
+        id=sid_other,
+        user_id=uid,
+        is_active=True,
+        ip_address="10.0.0.2",
+        user_agent="Safari/17.0",
+        expires_at=now,
+        last_active_at=now,
+        created_at=now,
+    )
+
+    mock_repo = AsyncMock()
+    mock_repo.get_active_sessions_by_user_id.return_value = [s1, s2]
+
+    service = SessionService(
+        user_session_repo=mock_repo,
+        async_cache=AsyncMock(),
+        cache_utils=MagicMock(),
+    )
+
+    items = await service.list_own_active_sessions(user_id=uid, current_session_id=sid_current)
+    assert len(items) == 2
+    assert items[0].id == sid_current
+    assert items[0].is_current is True
+    assert items[1].id == sid_other
+    assert items[1].is_current is False
+    mock_repo.get_active_sessions_by_user_id.assert_awaited_once_with(uid)
+
+
+@pytest.mark.asyncio
+async def test_revoke_own_session_enforces_ownership_and_purges_redis():
+    """Users can revoke their own sessions, but attempting to revoke another user's session raises 404 (IDOR protection)."""
+    uid = uuid.uuid4()
+    own_sid = uuid.uuid4()
+    foreign_sid = uuid.uuid4()
+
+    mock_repo = AsyncMock()
+    mock_cache = AsyncMock()
+    mock_cache_utils = MagicMock()
+    mock_cache_utils.create_cache_key.return_value = f"sessions:{own_sid}:user:{uid}"
+    mock_cache_utils.create_cache_name.return_value = f"user:sessions:{uid}"
+
+    service = SessionService(
+        user_session_repo=mock_repo,
+        async_cache=mock_cache,
+        cache_utils=mock_cache_utils,
+    )
+
+    # Foreign session -> get_owned_session_by_id returns None -> NotFoundException
+    mock_repo.get_owned_session_by_id.return_value = None
+    with pytest.raises(NotFoundException):
+        await service.revoke_own_session_by_id(user_id=uid, session_id=foreign_sid)
+
+    # Owned active session -> deactivated in DB and evicted from Redis
+    mock_repo.get_owned_session_by_id.return_value = MagicMock(
+        id=own_sid, user_id=uid, is_active=True
+    )
+    res = await service.revoke_own_session_by_id(user_id=uid, session_id=own_sid)
+    assert res.status is True
+    assert res.session_id == own_sid
+    mock_repo.deactivate_session_by_id.assert_awaited_once_with(own_sid)
+    mock_cache.delete.assert_awaited_once_with(f"sessions:{own_sid}:user:{uid}")
+    mock_cache.srem.assert_awaited_once_with(
+        f"user:sessions:{uid}", f"sessions:{own_sid}:user:{uid}"
+    )
+
+
+@pytest.mark.asyncio
+async def test_revoke_other_own_sessions_keeps_current_device_alive():
+    """Signing out other devices deactivates & evicts only non-current sessions for that user."""
+    uid = uuid.uuid4()
+    current_sid = uuid.uuid4()
+    other_1 = uuid.uuid4()
+    other_2 = uuid.uuid4()
+
+    mock_repo = AsyncMock()
+    mock_repo.deactivate_other_active_sessions_by_user_id.return_value = [other_1, other_2]
+    mock_cache = AsyncMock()
+    mock_cache_utils = MagicMock()
+    mock_cache_utils.create_cache_key.side_effect = (
+        lambda session_id, user_id: f"sessions:{session_id}:user:{user_id}"
+    )
+    mock_cache_utils.create_cache_name.return_value = f"user:sessions:{uid}"
+
+    service = SessionService(
+        user_session_repo=mock_repo,
+        async_cache=mock_cache,
+        cache_utils=mock_cache_utils,
+    )
+
+    res = await service.revoke_other_own_sessions(user_id=uid, current_session_id=current_sid)
+    assert res.status is True
+    assert res.revoked_count == 2
+    mock_repo.deactivate_other_active_sessions_by_user_id.assert_awaited_once_with(
+        user_id=uid, exclude_session_id=current_sid
+    )
+    mock_cache.delete.assert_awaited_once_with(
+        f"sessions:{other_1}:user:{uid}", f"sessions:{other_2}:user:{uid}"
+    )
+

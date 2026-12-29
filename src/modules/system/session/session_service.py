@@ -10,6 +10,7 @@ from exceptions.app_exception import BadRequestException, NotFoundException
 from modules.system.session.session_repo import UserSessionRepository
 from modules.system.session.session_schema import (
     AdminUserSessionListItemResponse,
+    OwnSessionItemResponse,
     SessionLogoutResponse,
     SessionUserInfo,
 )
@@ -54,6 +55,108 @@ class SessionService:
             status=True,
             description="Successfully logged out of current session.",
             session_id=session_id,
+        )
+
+    async def list_own_active_sessions(
+        self,
+        *,
+        user_id: UUID,
+        current_session_id: UUID | None = None,
+    ) -> List[OwnSessionItemResponse]:
+        """List all active, unexpired sessions strictly owned by the authenticated caller."""
+        sessions = await self.user_session_repo.get_active_sessions_by_user_id(user_id)
+        return [
+            OwnSessionItemResponse(
+                id=s.id,
+                is_active=s.is_active,
+                is_current=current_session_id is not None and s.id == current_session_id,
+                ip_address=s.ip_address,
+                user_agent=s.user_agent,
+                expires_at=s.expires_at,
+                last_active_at=s.last_active_at,
+                created_at=s.created_at,
+            )
+            for s in sessions
+        ]
+
+    async def revoke_own_session_by_id(
+        self,
+        *,
+        user_id: UUID,
+        session_id: UUID,
+    ) -> SessionLogoutResponse:
+        """
+        Revoke one specific session owned by `user_id` (immediately evicting Redis + DB).
+        Rejects foreign session UUIDs with 404 to prevent IDOR / enumeration.
+        """
+        session = await self.user_session_repo.get_owned_session_by_id(
+            user_id=user_id,
+            session_id=session_id,
+        )
+        if not session:
+            raise NotFoundException(
+                message="Session not found.",
+                error_code="SESSION_NOT_FOUND",
+            )
+
+        if not session.is_active:
+            raise BadRequestException(
+                message="Session is already inactive.",
+                error_code="SESSION_ALREADY_INACTIVE",
+            )
+
+        await self.user_session_repo.deactivate_session_by_id(session_id)
+
+        cache_key = self.cache_utils.create_cache_key(
+            session_id=str(session.id), user_id=str(user_id)
+        )
+        cache_name = self.cache_utils.create_cache_name(user_id=str(user_id))
+        try:
+            await self.async_cache.delete(cache_key)
+            await self.async_cache.srem(cache_name, cache_key)
+        except Exception as e:
+            logger.warning(f"Error purging own session key from Redis: {e}")
+
+        return SessionLogoutResponse(
+            status=True,
+            description="Session has been signed out.",
+            session_id=session_id,
+        )
+
+    async def revoke_other_own_sessions(
+        self,
+        *,
+        user_id: UUID,
+        current_session_id: UUID,
+    ) -> SessionLogoutResponse:
+        """Sign out every other active device for `user_id` while keeping `current_session_id` active."""
+        revoked_ids = await self.user_session_repo.deactivate_other_active_sessions_by_user_id(
+            user_id=user_id,
+            exclude_session_id=current_session_id,
+        )
+        cache_name = self.cache_utils.create_cache_name(user_id=str(user_id))
+        if revoked_ids:
+            keys = [
+                self.cache_utils.create_cache_key(
+                    session_id=str(sid), user_id=str(user_id)
+                )
+                for sid in revoked_ids
+            ]
+            try:
+                await self.async_cache.delete(*keys)
+                await self.async_cache.srem(cache_name, *keys)
+            except Exception as e:
+                logger.warning(f"Error purging other own session keys from Redis: {e}")
+
+        count = len(revoked_ids)
+        return SessionLogoutResponse(
+            status=True,
+            description=(
+                f"Signed out {count} other active {'session' if count == 1 else 'sessions'}."
+                if count > 0
+                else "No other active sessions found."
+            ),
+            revoked_count=count,
         )
 
 

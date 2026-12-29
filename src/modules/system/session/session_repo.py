@@ -83,6 +83,74 @@ class UserSessionRepository(BaseRepository[UserSession]):
                 error_code="SESSION_QUERY_FAILED",
             )
 
+    async def get_active_sessions_by_user_id(
+        self, user_id: UUID
+    ) -> List[UserSession]:
+        """Fetch all active, unexpired sessions owned by a specific user."""
+        try:
+            stmt = (
+                select(UserSession)
+                .where(
+                    UserSession.user_id == user_id,
+                    UserSession.is_active.is_(True),
+                    UserSession.expires_at > datetime.now(timezone.utc),
+                )
+                .order_by(UserSession.last_active_at.desc())
+            )
+            result = await self.db.execute(stmt)
+            return list(result.scalars().all())
+        except Exception as e:
+            logger.error(f"Error querying active sessions for user {user_id}: {e}")
+            raise InternalServerException(
+                message="Failed to retrieve user sessions",
+                error_code="SESSION_QUERY_FAILED",
+            )
+
+    async def get_owned_session_by_id(
+        self, user_id: UUID, session_id: UUID
+    ) -> Optional[UserSession]:
+        """Fetch a session only when strictly owned by `user_id` (prevents IDOR)."""
+        try:
+            stmt = select(UserSession).where(
+                UserSession.id == session_id,
+                UserSession.user_id == user_id,
+            )
+            result = await self.db.execute(stmt)
+            return result.scalar_one_or_none()
+        except Exception as e:
+            logger.error(f"Error fetching owned session {session_id} for user {user_id}: {e}")
+            raise InternalServerException(
+                message="Failed to query session",
+                error_code="SESSION_QUERY_FAILED",
+            )
+
+    async def deactivate_other_active_sessions_by_user_id(
+        self, user_id: UUID, exclude_session_id: UUID
+    ) -> List[UUID]:
+        """Deactivate all active sessions owned by `user_id` except `exclude_session_id`."""
+        try:
+            stmt = (
+                update(UserSession)
+                .where(
+                    UserSession.user_id == user_id,
+                    UserSession.id != exclude_session_id,
+                    UserSession.is_active.is_(True),
+                )
+                .values(is_active=False)
+                .returning(UserSession.id)
+            )
+            result = await self.db.execute(stmt)
+            await self.db.commit()
+            return list(result.scalars().all())
+        except Exception as e:
+            logger.error(
+                f"Error deactivating other active sessions for user {user_id}: {e}"
+            )
+            raise InternalServerException(
+                message="Failed to revoke other sessions",
+                error_code="SESSION_UPDATE_FAILED",
+            )
+
     async def deactivate_session_by_id(
         self, session_id: UUID
     ) -> Optional[UserSession]:

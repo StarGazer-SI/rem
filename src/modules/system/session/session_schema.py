@@ -24,6 +24,18 @@ class SessionUserInfo(BaseSchema):
     full_name: Optional[str] = Field(default=None, description="Formatted first and last name from UserProfile")
 
 
+class OwnSessionItemResponse(BaseSchema):
+    """Active session record visible to the authenticated session owner."""
+    id: UUID
+    is_active: bool
+    is_current: bool = False
+    ip_address: Optional[str] = None
+    user_agent: Optional[str] = None
+    expires_at: datetime
+    last_active_at: datetime
+    created_at: datetime
+
+
 class AdminUserSessionListItemResponse(BaseSchema):
     """Enriched session record for administrative monitoring and auditing."""
     id: UUID
