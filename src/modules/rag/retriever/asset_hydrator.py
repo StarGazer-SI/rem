@@ -91,7 +91,7 @@ class AssetHydrator:
                 return idx, url
             except Exception as exc:
                 logger.warning(
-                    "Failed to generate presigned download URL for '%s' (%s: %s).",
+                    "Failed to generate presigned download URL for '{}' ({}: {}).",
                     object_key,
                     type(exc).__name__,
                     exc,
@@ -123,7 +123,7 @@ class AssetHydrator:
             )
         except Exception as exc:
             logger.warning(
-                "Failed to hydrate tabular table schemas from Postgres (%s: %s).",
+                "Failed to hydrate tabular table schemas from Postgres ({}: {}).",
                 type(exc).__name__,
                 exc,
             )

@@ -81,7 +81,7 @@ class DocumentReranker:
                 apply_score_threshold=False,
             )
 
-        logger.info("Document candidates to rerank: %d.", len(valid_chunks))
+        logger.info("Document candidates to rerank: {}.", len(valid_chunks))
         try:
             reranked = await self._call_reranker(
                 query=cleaned_query,
@@ -96,7 +96,7 @@ class DocumentReranker:
             )
         except Exception as exc:
             logger.error(
-                "Reranking of documents failed. Falling back to RRF documents. Error: %s: %s",
+                "Reranking of documents failed. Falling back to RRF documents. Error: {}: {}",
                 type(exc).__name__,
                 exc,
             )
@@ -136,7 +136,7 @@ class DocumentReranker:
             if len(top_documents) >= max_k:
                 break
 
-        logger.info("Document size after cutting against threshold: %d", len(top_documents))
+        logger.info("Document size after cutting against threshold: {}", len(top_documents))
         return top_documents
 
     @retry(

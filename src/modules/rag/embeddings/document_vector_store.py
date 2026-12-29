@@ -195,7 +195,11 @@ class DocumentVectorStore:
             await self.vector_store.async_add(nodes)
             logger.info(f"[INFO] Vector database upserted {len(nodes)} nodes for in collection={self.collection_name}")
         except Exception as exc:
-            logger.error("Upsert of embedded documents failed. Check: %s",type(exc).__name__,)
+            logger.error(
+                "Upsert of embedded documents failed. Check: {}: {}",
+                type(exc).__name__,
+                exc,
+            )
             raise
 
     async def ensure_payload_indexes(self) -> None:

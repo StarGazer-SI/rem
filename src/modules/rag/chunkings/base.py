@@ -270,8 +270,9 @@ class BaseChunker(ABC):
                     return chunk, img
                 except MODEL_CLIENT_ERROR as exc:
                     logger.error(
-                        "LLM provider error. Either rate limit, malformed api or server error. Check: %s",
+                        "LLM provider error. Either rate limit, malformed api or server error. Check: {}: {}",
                         type(exc).__name__,
+                        exc,
                     )
                     raise
 

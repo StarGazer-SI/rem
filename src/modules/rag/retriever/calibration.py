@@ -74,7 +74,7 @@ async def calibrate_reranker(
         )
     except Exception as exc:
         logger.warning(
-            "Reranker calibration probe failed for model '%s' (%s: %s). "
+            "Reranker calibration probe failed for model '{}' ({}: {}). "
             "Falling back to unnormalized scores until a future probe succeeds.",
             resolved_model,
             type(exc).__name__,
@@ -88,7 +88,7 @@ async def calibrate_reranker(
     }
     if 0 not in scores_by_index or 1 not in scores_by_index:
         logger.warning(
-            "Reranker calibration probe returned incomplete results for model '%s': %s",
+            "Reranker calibration probe returned incomplete results for model '{}': {}",
             resolved_model,
             scores_by_index,
         )
@@ -98,7 +98,7 @@ async def calibrate_reranker(
     neg_anchor = scores_by_index[1]
     if pos_anchor <= neg_anchor:
         logger.warning(
-            "Degenerate reranker anchors for model '%s' (pos=%.6f <= neg=%.6f); "
+            "Degenerate reranker anchors for model '{}' (pos={:.6f} <= neg={:.6f}); "
             "skipping normalization.",
             resolved_model,
             pos_anchor,
@@ -109,7 +109,7 @@ async def calibrate_reranker(
     anchors = RerankerAnchors(neg_anchor=neg_anchor, pos_anchor=pos_anchor)
     _calibration_cache[cache_key] = anchors
     logger.info(
-        "Calibrated reranker '%s' -> neg_anchor=%.6f, pos_anchor=%.6f",
+        "Calibrated reranker '{}' -> neg_anchor={:.6f}, pos_anchor={:.6f}",
         resolved_model,
         neg_anchor,
         pos_anchor,

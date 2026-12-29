@@ -401,7 +401,7 @@ class TabularChunker(BaseChunker):
                 stderr=subprocess.DEVNULL,
             )
         except subprocess.SubprocessError as exc:
-            logger.warning("LibreOffice formula recalculation failed (%s); using original file.", exc)
+            logger.warning("LibreOffice formula recalculation failed ({}); using original file.", exc)
             return file_path
 
         converted = tmp_dir / f"{file_path.stem}.xlsx"
@@ -1677,7 +1677,7 @@ class TabularChunker(BaseChunker):
                     pil_img = opened.copy()
             except (UnidentifiedImageError, OSError, AttributeError, ValueError) as exc:
                 logger.warning(
-                    "Skipping unreadable image #%d on sheet '%s': %s",
+                    "Skipping unreadable image #{} on sheet '{}': {}",
                     idx,
                     sheet_name,
                     exc,

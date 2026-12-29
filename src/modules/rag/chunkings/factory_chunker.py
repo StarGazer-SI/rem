@@ -161,7 +161,7 @@ class FactoryChunker:
     def pdf_triage(self, file: Path | str) -> PDFTriage:
         """Identify tables or images in a PDF to route to the right chunker."""
         if self.detect_file_type(file) != "pdf":
-            logger.error("pdf_triage expected a PDF file, got: %s", file)
+            logger.error("pdf_triage expected a PDF file, got: {}", file)
             raise ValueError(f"Expected a PDF file, got: {file}")
 
         has_image = False
@@ -179,17 +179,17 @@ class FactoryChunker:
                     has_table = True
 
                 if has_image and has_table:
-                    logger.info("PDF triage [%s] -> DOCLING_IMAGE_TABLE", file)
+                    logger.info("PDF triage [{}] -> DOCLING_IMAGE_TABLE", file)
                     return PDFTriage.DOCLING_IMAGE_TABLE
 
         if has_image:
-            logger.info("PDF triage [%s] -> DOCLING_IMAGE_ONLY", file)
+            logger.info("PDF triage [{}] -> DOCLING_IMAGE_ONLY", file)
             return PDFTriage.DOCLING_IMAGE_ONLY
         if has_table:
-            logger.info("PDF triage [%s] -> DOCLING_TABLE_ONLY", file)
+            logger.info("PDF triage [{}] -> DOCLING_TABLE_ONLY", file)
             return PDFTriage.DOCLING_TABLE_ONLY
 
-        logger.info("PDF triage [%s] -> FAST_CHUNKING", file)
+        logger.info("PDF triage [{}] -> FAST_CHUNKING", file)
         return PDFTriage.FAST_CHUNKING
 
     def is_multi_column_pdf(self, file: Path | str) -> bool:
@@ -225,7 +225,7 @@ class FactoryChunker:
                         x_gap = max(bx0 - ax1, ax0 - bx1)
                         y_overlap = min(ay1, by1) - max(ay0, by0)
                         if x_gap >= 8.0 and y_overlap >= 10.0:
-                            logger.info("Detected multi-column layout in PDF: %s", file)
+                            logger.info("Detected multi-column layout in PDF: {}", file)
                             return True
         return False
 
@@ -236,43 +236,43 @@ class FactoryChunker:
     ) -> ChunkResult:
         """Load file(s) from URL or local path/dir, check file type, triage, and chunk."""
         file_type = self.detect_file_type(loaded.local_path)
-        logger.info("Detected file_type='%s' for: %s", file_type, loaded.source)
+        logger.info("Detected file_type='{}' for: {}", file_type, loaded.source)
 
         if file_type == "pdf":
             triage = self.pdf_triage(loaded.local_path)
 
             if triage == PDFTriage.DOCLING_IMAGE_TABLE:
-                logger.info("Routing '%s' -> docling_image_table", loaded.source)
+                logger.info("Routing '{}' -> docling_image_table", loaded.source)
                 selected: BaseChunker = self.docling_image_table
             elif triage == PDFTriage.DOCLING_IMAGE_ONLY:
-                logger.info("Routing '%s' -> docling_image_only", loaded.source)
+                logger.info("Routing '{}' -> docling_image_only", loaded.source)
                 selected = self.docling_image_only
             elif triage == PDFTriage.DOCLING_TABLE_ONLY:
-                logger.info("Routing '%s' -> docling_table_only", loaded.source)
+                logger.info("Routing '{}' -> docling_table_only", loaded.source)
                 selected = self.docling_table_only
             else:
                 if self.is_multi_column_pdf(loaded.local_path):
                     # Multi-column text PDF: use Docling layout parser to preserve column reading order & hierarchy
-                    logger.info("Routing '%s' -> docling_layout_only (multi-column PDF)", loaded.source)
+                    logger.info("Routing '{}' -> docling_layout_only (multi-column PDF)", loaded.source)
                     selected = self.docling_layout_only
                 else:
                     # simple 1-column PDF (no image/table): convert PDF -> MD via MDChunker
-                    logger.info("Routing '%s' -> md_chunker (fast PDF -> MD)", loaded.source)
+                    logger.info("Routing '{}' -> md_chunker (fast PDF -> MD)", loaded.source)
                     selected = self.md_chunker
         elif file_type in MD_EXTENSIONS:
-            logger.info("Routing '%s' -> md_chunker", loaded.source)
+            logger.info("Routing '{}' -> md_chunker", loaded.source)
             selected = self.md_chunker
         elif file_type in TXT_EXTENSIONS:
-            logger.info("Routing '%s' -> txt_chunker", loaded.source)
+            logger.info("Routing '{}' -> txt_chunker", loaded.source)
             selected = self.txt_chunker
         elif file_type in CODE_EXTENSIONS:
-            logger.info("Routing '%s' -> code_chunker", loaded.source)
+            logger.info("Routing '{}' -> code_chunker", loaded.source)
             selected = self.code_chunker
         elif file_type in TABULAR_EXTENSIONS:
-            logger.info("Routing '%s' -> tabular_chunker", loaded.source)
+            logger.info("Routing '{}' -> tabular_chunker", loaded.source)
             selected = self.tabular_chunker
         else:
-            logger.warning("Unsupported file type '%s': %s", file_type, loaded.source)
+            logger.warning("Unsupported file type '{}': {}", file_type, loaded.source)
             raise ValueError(f"Unsupported file type '{file_type}': {loaded.source}")
 
         result = selected.chunk_with_assets(
@@ -282,7 +282,7 @@ class FactoryChunker:
             content_hash=loaded.content_hash,
         )
         logger.info(
-            "Produced %d chunk(s), %d image(s), and %d tabular table(s) for: %s",
+            "Produced {} chunk(s), {} image(s), and {} tabular table(s) for: {}",
             len(result.chunks),
             len(result.image_assets),
             len(result.tabular_tables),

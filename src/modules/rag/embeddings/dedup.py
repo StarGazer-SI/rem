@@ -121,7 +121,7 @@ class Deduplication:
         payload = records[0].payload or {}
         existing_doc_id = payload.get("document_id")
         logger.info(
-            "Exact duplicate found (content_hash=%s, document_id=%s).",
+            "Exact duplicate found (content_hash={}, document_id={}).",
             content_hash,
             existing_doc_id,
         )
@@ -290,7 +290,7 @@ class Deduplication:
         rounded_score = round(best_score, 2)
         if best_doc_id is not None and rounded_score >= self.similarity_threshold:
             logger.info(
-                "Near-duplicate found (score=%.2f%%, existing_document_id=%s).",
+                "Near-duplicate found (score={:.2f}%, existing_document_id={}).",
                 rounded_score,
                 best_doc_id,
             )

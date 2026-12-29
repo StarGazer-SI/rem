@@ -138,7 +138,7 @@ class IngestionPipelineService:
                 file.content_type = file.content_type.lower().strip()
                 valid_files.append(file)
             except ValueError:
-                logger.warning("Invalid file content type found: %s", file.content_type)
+                logger.warning("Invalid file content type found: {}", file.content_type)
                 invalid_files.append(file)
 
         if not valid_files:
@@ -150,7 +150,7 @@ class IngestionPipelineService:
         results: list[UploadUrlResponse] = []
 
         for file in valid_files:
-            logger.info("Generating signed upload URL for %s.", file.filename)
+            logger.info("Generating signed upload URL for {}.", file.filename)
             time_series = f"{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S')}_{uuid4().hex[:8]}"
             obj_key = self._generate_obj_key(filename=file.filename, time_series=time_series)
             file_type = Path(file.filename).suffix.lower().lstrip(".") or "unknown"
@@ -204,7 +204,7 @@ class IngestionPipelineService:
 
             max_bytes = get_runtime_config().features_toggles.max_file_size_bytes
             if byte_size is not None and 0 < byte_size <= max_bytes:
-                logger.info("File confirmed in S3: %s (%d bytes)", file.storage_key, byte_size)
+                logger.info("File confirmed in S3: {} ({} bytes)", file.storage_key, byte_size)
                 is_image = is_image_mime_type(file.mime_type)
                 doc_entry: dict = {
                     "source": file.source,
@@ -228,7 +228,7 @@ class IngestionPipelineService:
                     )
                 )
             else:
-                logger.info("Skipping file not found or invalid size: %s", file.storage_key)
+                logger.info("Skipping file not found or invalid size: {}", file.storage_key)
 
         if not uploaded_files:
             raise HTTPException(
@@ -292,7 +292,7 @@ class IngestionPipelineService:
             await self.db.commit()
         except IntegrityError as exc:
             await self.db.rollback()
-            logger.warning("Duplicate storage_key during bulk confirm: %s", exc)
+            logger.warning("Duplicate storage_key during bulk confirm: {}", exc)
             raise HTTPException(
                 status_code=409,
                 detail="One or more uploaded files have already been confirmed.",
@@ -523,7 +523,7 @@ class IngestionPipelineService:
                         )
 
             except Exception as exc:
-                logger.exception("Ingestion failed for document %s (%s)", doc.id, doc.filename)
+                logger.exception("Ingestion failed for document {} ({})", doc.id, doc.filename)
                 failed += 1
                 ingested_resp: IngestedDocumentResponse | None = None
                 try:
@@ -545,7 +545,7 @@ class IngestionPipelineService:
                             status=IngestionStatus.FAILED,
                         )
                 except Exception:
-                    logger.exception("Failed to record FAILED status for document %s", doc.id)
+                    logger.exception("Failed to record FAILED status for document {}", doc.id)
 
                 results.append(
                     IngestionDocumentResult(
@@ -584,7 +584,7 @@ class IngestionPipelineService:
         user_id: UUID | None = None,
     ) -> IngestionDocumentResult:
         logger.warning(
-            "Duplicate found. Skipping the vector upsert for: %s",
+            "Duplicate found. Skipping the vector upsert for: {}",
             doc.filename,
         )
         reason = (
@@ -778,10 +778,10 @@ class IngestionPipelineService:
             )
             await self.db.commit()
             if not updated:
-                logger.warning("Document status unchanged or record not found: %s", id)
+                logger.warning("Document status unchanged or record not found: {}", id)
         except Exception:
             await self.db.rollback()
-            logger.exception("Failed to update document status for %s.", id)
+            logger.exception("Failed to update document status for {}.", id)
             raise
 
 
@@ -836,5 +836,5 @@ class IngestionPipelineService:
             return ingested
         except Exception:
             await self.db.rollback()
-            logger.exception("Failed to persist ingested document record for %s.", doc_id)
+            logger.exception("Failed to persist ingested document record for {}.", doc_id)
             raise

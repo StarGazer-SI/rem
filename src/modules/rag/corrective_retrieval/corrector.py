@@ -177,7 +177,7 @@ class CorrectiveRetriever:
             )
         except Exception as exc:
             logger.warning(
-                "CRAG query rewrite failed (%s: %s); keeping initial retrieval result.",
+                "CRAG query rewrite failed ({}: {}); keeping initial retrieval result.",
                 type(exc).__name__,
                 exc,
             )
@@ -234,7 +234,7 @@ class CorrectiveRetriever:
         for batch in batches:
             if isinstance(batch, Exception):
                 logger.warning(
-                    "CRAG rewritten retrieval failed (%s: %s).",
+                    "CRAG rewritten retrieval failed ({}: {}).",
                     type(batch).__name__,
                     batch,
                 )
