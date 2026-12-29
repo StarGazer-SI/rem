@@ -138,7 +138,8 @@ class TestSnapshotRouter:
         sys_msg_1 = mock_openai_client.chat.completions.create.await_args.kwargs[
             "messages"
         ][0]["content"]
-        assert "History:\nLast turn: Discussed remote work policy." in sys_msg_1
+        assert "History:\n- Discussed remote work policy." in sys_msg_1
+        assert "Last turn:" not in sys_msg_1
         assert "Previous turn:" not in sys_msg_1
 
         # 2 previous turns + conversation summary
@@ -152,9 +153,9 @@ class TestSnapshotRouter:
         sys_msg_2 = mock_openai_client.chat.completions.create.await_args.kwargs[
             "messages"
         ][0]["content"]
-        assert "Conversation summary: User is updating HR travel policy docs." in sys_msg_2
-        assert "Previous turn: Asked about hotel limits." in sys_msg_2
-        assert "Last turn: Reviewed flight rules." in sys_msg_2
+        assert "Earlier context summary: User is updating HR travel policy docs." in sys_msg_2
+        assert "- Asked about hotel limits." in sys_msg_2
+        assert "- Reviewed flight rules." in sys_msg_2
 
     @pytest.mark.parametrize("empty_query", [None, "", "   "])
     async def test_edge_empty_query_returns_fallback_without_calling_api(

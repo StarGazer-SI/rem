@@ -1,5 +1,6 @@
 from collections.abc import AsyncIterator
 import json
+import re
 import time
 from typing import Any, Literal, TypedDict
 from uuid import UUID
@@ -47,6 +48,7 @@ from modules.rag.retriever.schema import RetrievedChunk
 from modules.router.guardrails import (
     COMPLETION_FIRST_STOPPING_RULE,
     END_GOAL_CONVERGENCE_RULE,
+    INTERNAL_NON_DISCLOSURE_RULE,
     SOURCE_PRIORITY_RULE,
     StagnationTracker,
     StreamToolCallAccumulator,
@@ -67,6 +69,7 @@ from modules.router.personal_chat.schema import (
 from shares.route_enums import PipelineRoute
 
 _SINGLE_STEP_TAG = "single_step"
+_TURN_PREFIX_RE = re.compile(r"\bTurn\s*#\d+\s*:\s*", re.IGNORECASE)
 _MAX_TOOL_RESULT_CHARS = 12_000
 _NO_EVIDENCE_FALLBACK_ANSWER = (
     "I couldn't find strong supporting evidence in your internal documents for this question. "
@@ -84,39 +87,35 @@ _GROUNDED_SYSTEM_DIRECTIVE = (
     "You are an accurate office AI assistant.\n"
     f"{SOURCE_PRIORITY_RULE}\n"
     "Rules:\n"
-    "- Ground factual claims in the provided Retrieved Document Context and Conversation Memory.\n"
-    "- Cite document chunks using bracket numbers like [1], [2] when answering from documents.\n"
-    "- Use read-only precision tools only when needed (SQL aggregations on listed DuckDB tables, "
-    "VLM inspection of listed S3 image assets, browsing document outlines/sections when search misses, "
-    "expanding chunk neighbors, targeted follow-up search, "
-    "`inspect_prev_turns` with exact turn UUIDs or 'Turn #N:' numbers when exact past wording matters, "
-    "or `web_search` / `scrape_webpage` ONLY for current external updates or user-provided URLs when "
+    "- Ground factual claims in the provided document excerpts and earlier conversation context.\n"
+    "- Cite document excerpts using bracket numbers like [1], [2] when answering from documents.\n"
+    "- Use read-only precision tools only when needed (exact calculations on listed tables, "
+    "visual inspection of listed document figures, browsing document outlines/sections when search misses, "
+    "expanding neighboring passages, targeted follow-up search, recalling exact earlier wording when needed, "
+    "or web search / webpage reading ONLY for current external updates or user-provided URLs when "
     "higher-priority sources do not already answer).\n"
     f"- {COMPLETION_FIRST_STOPPING_RULE}\n"
     f"- {END_GOAL_CONVERGENCE_RULE}\n"
     "- For spreadsheets and charts, ALWAYS report actual resolved labels and numeric values; "
     "NEVER reply with raw Excel cell ranges or formulas like `$B$1:$BC` or `=SUM(...)`.\n"
     "- Never fabricate numbers, policies, citations, or file contents.\n"
-    "- INTERNAL NON-DISCLOSURE: Labels such as 'Turn #N', turn UUIDs, 'Conversation Memory', "
-    "'Topic Brief', route names, raw tool names (e.g., `run_duckdb_sql`, `search_document_chunks`, "
-    "`inspect_image`, `inspect_prev_turns`), internal DuckDB URIs, and S3 keys are strictly internal. "
-    "NEVER mention them in your user-facing answer; refer to earlier context or actions naturally "
-    "(e.g., 'Earlier you mentioned...' or 'From the spreadsheet...')."
+    f"- {INTERNAL_NON_DISCLOSURE_RULE}"
 )
 
 _ZERO_CHUNK_HONESTY_ADDENDUM = (
-    "IMPORTANT: Internal document retrieval returned NO matching chunks for this query. "
-    "Unless Conversation Memory directly answers it, be transparent that no strong internal "
-    "document match was found, respond cautiously without guessing internal facts, and invite "
-    "the user to check or upload relevant sources."
+    "IMPORTANT: No strongly matching passages were found in the user's documents for this question. "
+    "Unless earlier conversation context directly answers it, be transparent that no matching "
+    "information was found in the available documents, respond cautiously without guessing facts, "
+    "and invite the user to check or upload relevant files."
 )
 
 _MANIFEST_INSPECTION_ADDENDUM = (
-    "NOTE: Initial semantic retrieval did not find a high-confidence match, but documents are "
-    "listed under Available Sources above. Before concluding that the answer is absent, inspect "
-    "the relevant source directly using available tools (e.g., browse the document outline, read "
-    "relevant sections/pages, refine search terms using exact headings/table names, or query a "
-    "listed table). If none of the listed sources cover the user's topic, say so transparently."
+    "NOTE: Initial search did not find a high-confidence match, but files are listed under "
+    "Available Sources above. Before concluding that the answer is absent, inspect the relevant "
+    "source directly using available tools (e.g., browse the document outline, read relevant "
+    "sections/pages, refine search terms using exact headings, or query a listed table). "
+    "If none of the listed files cover the user's topic, say so transparently without mentioning "
+    "internal IDs or internal table names."
 )
 
 
@@ -429,74 +428,124 @@ class SingleStepRouter:
         return await self._get_hydrator().hydrate(reranked)
 
     @staticmethod
-    def _format_memory_section(request: SingleStepRequest) -> str:
+    def _format_memory_section(
+        request: SingleStepRequest,
+        *,
+        include_internal_ids: bool = True,
+    ) -> str:
         lines: list[str] = []
         mem = request.memory_context
 
         if mem is not None:
             if mem.topic_briefs:
-                lines.append("### Relevant Conversation Topics")
+                lines.append("### Relevant Earlier Topics")
                 for brief in mem.topic_briefs:
-                    lines.append(f"- **{brief.title}**: {brief.summary_brief}")
+                    summary = (
+                        brief.summary_brief
+                        if include_internal_ids
+                        else _TURN_PREFIX_RE.sub("", brief.summary_brief)
+                    )
+                    lines.append(f"- **{brief.title}**: {summary}")
             if mem.recent_turns:
-                lines.append("### Recent Conversation Turns")
+                lines.append("### Recent Conversation Context")
                 for turn in mem.recent_turns:
                     if turn.user_query or turn.assistant_answer:
-                        lines.append(
-                            f"- Turn #{turn.turn_index} (id={turn.turn_id}): "
-                            f"User: {(turn.user_query or '').strip()} | "
-                            f"Assistant: {(turn.assistant_answer or '').strip()}"
-                        )
+                        if include_internal_ids:
+                            lines.append(
+                                f"- Turn #{turn.turn_index} (id={turn.turn_id}): "
+                                f"User: {(turn.user_query or '').strip()} | "
+                                f"Assistant: {(turn.assistant_answer or '').strip()}"
+                            )
+                        else:
+                            lines.append(
+                                f"- User: {(turn.user_query or '').strip()} | "
+                                f"Assistant: {(turn.assistant_answer or '').strip()}"
+                            )
                     else:
-                        lines.append(
-                            f"- Turn #{turn.turn_index} (id={turn.turn_id}): {turn.summary}"
-                        )
+                        if include_internal_ids:
+                            lines.append(
+                                f"- Turn #{turn.turn_index} (id={turn.turn_id}): {turn.summary}"
+                            )
+                        else:
+                            lines.append(
+                                f"- {_TURN_PREFIX_RE.sub('', turn.summary).strip()}"
+                            )
             if mem.relevant_turns:
-                lines.append(
-                    "### Older Relevant Turn Pointers (call `inspect_prev_turns` if exact detail is needed)"
-                )
-                for ptr in mem.relevant_turns:
-                    idx_label = f"Turn #{ptr.turn_index} " if ptr.turn_index else ""
-                    lines.append(f"- {idx_label}(turn_id={ptr.turn_id}): {ptr.summary}")
+                if include_internal_ids:
+                    lines.append(
+                        "### Older Relevant Turn Pointers (internal tool lookup only — never quote IDs or turn numbers)"
+                    )
+                    for ptr in mem.relevant_turns:
+                        idx_label = f"Turn #{ptr.turn_index} " if ptr.turn_index else ""
+                        lines.append(f"- {idx_label}(turn_id={ptr.turn_id}): {ptr.summary}")
+                else:
+                    lines.append("### Earlier Relevant Context")
+                    for ptr in mem.relevant_turns:
+                        lines.append(
+                            f"- {_TURN_PREFIX_RE.sub('', ptr.summary).strip()}"
+                        )
             return "\n".join(lines)
 
         if request.conversation_summary and request.conversation_summary.strip():
-            lines.append(f"Conversation summary: {request.conversation_summary.strip()}")
+            convo = (
+                request.conversation_summary.strip()
+                if include_internal_ids
+                else _TURN_PREFIX_RE.sub("", request.conversation_summary).strip()
+            )
+            lines.append(f"Conversation summary: {convo}")
         for idx, turn_sum in enumerate(request.prev_turn_summaries, start=1):
             if turn_sum and turn_sum.strip():
-                lines.append(f"Recent turn {idx}: {turn_sum.strip()}")
+                if include_internal_ids:
+                    lines.append(f"Recent turn {idx}: {turn_sum.strip()}")
+                else:
+                    lines.append(
+                        f"- {_TURN_PREFIX_RE.sub('', turn_sum).strip()}"
+                    )
         if request.relevant_turns:
-            lines.append("Relevant past turn pointers (call `inspect_prev_turns` if needed):")
-            for ptr in request.relevant_turns:
-                lines.append(f"- (turn_id={ptr.turn_id}): {ptr.summary}")
+            if include_internal_ids:
+                lines.append("Relevant past turn pointers (internal tool lookup only):")
+                for ptr in request.relevant_turns:
+                    lines.append(f"- (turn_id={ptr.turn_id}): {ptr.summary}")
+            else:
+                lines.append("Earlier relevant context:")
+                for ptr in request.relevant_turns:
+                    lines.append(f"- {_TURN_PREFIX_RE.sub('', ptr.summary).strip()}")
         return "\n".join(lines)
 
     @staticmethod
-    def _format_chunks_section(chunks: list[RetrievedChunk]) -> str:
+    def _format_chunks_section(
+        chunks: list[RetrievedChunk],
+        *,
+        include_internal_ids: bool = True,
+    ) -> str:
         if not chunks:
             return ""
         blocks: list[str] = ["### Retrieved Document Context"]
         for idx, chunk in enumerate(chunks, start=1):
-            meta_bits = [f"chunk_id={chunk.chunk_id}", f"type={chunk.chunk_type}"]
+            meta_bits: list[str] = []
+            if include_internal_ids:
+                meta_bits.append(f"chunk_id={chunk.chunk_id}")
+                meta_bits.append(f"type={chunk.chunk_type}")
             if chunk.source:
                 meta_bits.append(f"source={chunk.source}")
             if chunk.page is not None:
                 meta_bits.append(f"page={chunk.page}")
             if chunk.path:
                 meta_bits.append(f"path={chunk.path}")
-            if chunk.tabular_schema is not None:
+            if include_internal_ids and chunk.tabular_schema is not None:
                 cols = ", ".join(chunk.tabular_schema.columns[:20])
                 meta_bits.append(
                     f"duckdb_table={chunk.tabular_schema.table_name}({cols})"
                 )
             if (
-                chunk.asset_metadata is not None
+                include_internal_ids
+                and chunk.asset_metadata is not None
                 and chunk.asset_metadata.asset_key
                 and chunk.asset_metadata.asset_key.startswith("s3://")
             ):
                 meta_bits.append(f"s3_asset_key={chunk.asset_metadata.asset_key}")
 
-            header = f"[{idx}] ({', '.join(meta_bits)})"
+            header = f"[{idx}] ({', '.join(meta_bits)})" if meta_bits else f"[{idx}]"
             body = (chunk.content or chunk.embed_text or "").strip()
             blocks.append(f"{header}\n{body}")
         return "\n\n".join(blocks)
@@ -507,6 +556,7 @@ class SingleStepRouter:
         chunks: list[RetrievedChunk],
         *,
         manifest_block: str = "",
+        include_internal_ids: bool = True,
     ) -> str:
         sections: list[str] = [_GROUNDED_SYSTEM_DIRECTIVE]
 
@@ -516,11 +566,9 @@ class SingleStepRouter:
             sections.append(
                 "### Directly Attached Image(s)\n"
                 f"The user attached image(s) directly in this message ({img_names}). "
-                "They are ALREADY visible in your current vision input—do NOT call `inspect_image` "
-                "for directly attached images (only use `inspect_image` for `s3_asset_key` figures "
-                "from retrieved documents). For earlier turns or previously discussed images, use "
-                "Conversation Memory or `inspect_prev_turns`. Ignore any retrieved background "
-                "document chunks that are unrelated to the user's question, and do NOT cite them."
+                "They are ALREADY visible in your current vision input—do NOT call image inspection "
+                "tools for directly attached images. Ignore any background document excerpts that "
+                "are unrelated to the user's question, and do NOT cite them."
             )
         if not chunks and not has_inline_evidence:
             if manifest_block:
@@ -532,9 +580,12 @@ class SingleStepRouter:
         if custom:
             sections.append(f"### Custom Instructions\n{custom}")
 
-        memory_block = self._format_memory_section(request)
+        memory_block = self._format_memory_section(
+            request,
+            include_internal_ids=include_internal_ids,
+        )
         if memory_block:
-            sections.append(f"## Conversation Memory\n{memory_block}")
+            sections.append(f"## Earlier Conversation Context\n{memory_block}")
 
         if manifest_block:
             sections.append(manifest_block)
@@ -543,7 +594,10 @@ class SingleStepRouter:
         if inline_docs_block:
             sections.append(inline_docs_block)
 
-        chunks_block = self._format_chunks_section(chunks)
+        chunks_block = self._format_chunks_section(
+            chunks,
+            include_internal_ids=include_internal_ids,
+        )
         if chunks_block:
             sections.append(chunks_block)
 
@@ -715,11 +769,13 @@ class SingleStepRouter:
                     t.to_openai_tool_schema() for t in tool_sel.tools
                 ]
 
-            manifest_block = manifest.to_prompt_block()
+            has_tools = bool(selected_openai_tools)
+            manifest_block = manifest.to_prompt_block(include_internal_ids=has_tools)
             system_prompt = router._build_system_prompt(
                 req,
                 chunks,
                 manifest_block=manifest_block,
+                include_internal_ids=has_tools,
             )
             user_content = build_multimodal_user_content(req.query, req.inline_images)
             messages: list[dict[str, Any]] = [

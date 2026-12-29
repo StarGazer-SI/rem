@@ -52,14 +52,26 @@ class SourceManifest(BaseModel):
     def is_empty(self) -> bool:
         return not self.documents and not self.cowork_drafts
 
-    def to_prompt_block(self, *, max_docs: int = 12) -> str:
-        """Render a compact, high-signal prompt section (~40-200 tokens) for LLM/CRAG awareness."""
+    def to_prompt_block(
+        self,
+        *,
+        max_docs: int = 12,
+        include_internal_ids: bool = True,
+    ) -> str:
+        """Render a compact, high-signal prompt section (~40-200 tokens) for LLM/CRAG awareness.
+
+        Pass ``include_internal_ids=False`` for tool-less final synthesis prompts so raw
+        ``document_id`` UUIDs and internal DuckDB table names are never even exposed to the model.
+        """
         sections: list[str] = []
 
         if self.documents:
             lines: list[str] = ["### Available Sources in Scope"]
             for entry in self.documents[:max_docs]:
-                bits = [f"document_id={entry.document_id}", f"type={entry.file_type}"]
+                bits: list[str] = []
+                if include_internal_ids:
+                    bits.append(f"document_id={entry.document_id}")
+                bits.append(f"type={entry.file_type}")
                 if entry.page_count:
                     bits.append(f"pages={entry.page_count}")
                 if entry.status != "completed":
@@ -72,10 +84,17 @@ class SourceManifest(BaseModel):
                     tbl_descs = []
                     for tbl in entry.tables[:4]:
                         cols = ", ".join(tbl.columns[:10])
-                        label = tbl.sheet_name or tbl.table_title or tbl.duckdb_table_name
-                        tbl_descs.append(
-                            f"{label} -> `{tbl.duckdb_table_name}` ({tbl.row_count} rows; cols: {cols})"
+                        label = tbl.sheet_name or tbl.table_title or (
+                            tbl.duckdb_table_name if include_internal_ids else "Table"
                         )
+                        if include_internal_ids:
+                            tbl_descs.append(
+                                f"{label} -> `{tbl.duckdb_table_name}` ({tbl.row_count} rows; cols: {cols})"
+                            )
+                        else:
+                            tbl_descs.append(
+                                f"{label} ({tbl.row_count} rows; cols: {cols})"
+                            )
                     line += "\n  Tables: " + " | ".join(tbl_descs)
                 lines.append(line)
             if len(self.documents) > max_docs:
@@ -85,10 +104,15 @@ class SourceManifest(BaseModel):
         if self.cowork_drafts:
             draft_lines: list[str] = ["### Active CoWorkspace Drafts (This Conversation)"]
             for draft in self.cowork_drafts[:8]:
-                draft_lines.append(
-                    f"- **{draft.title}** (document_id={draft.document_id}, "
-                    f"version=v{draft.current_version}, status={draft.status})"
-                )
+                if include_internal_ids:
+                    draft_lines.append(
+                        f"- **{draft.title}** (document_id={draft.document_id}, "
+                        f"version=v{draft.current_version}, status={draft.status})"
+                    )
+                else:
+                    draft_lines.append(
+                        f"- **{draft.title}** (version=v{draft.current_version}, status={draft.status})"
+                    )
             if len(self.cowork_drafts) > 8:
                 draft_lines.append(
                     f"- (+{len(self.cowork_drafts) - 8} more draft(s))"

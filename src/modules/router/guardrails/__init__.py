@@ -6,6 +6,7 @@ from modules.router.guardrails.end_goal import (
 )
 from modules.router.guardrails.loop_guard import (
     COMPLETION_FIRST_STOPPING_RULE,
+    INTERNAL_NON_DISCLOSURE_RULE,
     SOURCE_PRIORITY_RULE,
     StreamToolCallAccumulator,
     ToolLoopDirective,
@@ -33,6 +34,7 @@ __all__ = [
     "END_GOAL_CONVERGENCE_RULE",
     "EndGoalContract",
     "EndGoalCriterion",
+    "INTERNAL_NON_DISCLOSURE_RULE",
     "SOURCE_PRIORITY_RULE",
     "StagnationStatus",
     "StagnationTracker",

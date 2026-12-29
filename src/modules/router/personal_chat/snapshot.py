@@ -1,4 +1,5 @@
 from collections.abc import AsyncIterator
+import re
 import time
 from typing import Any
 
@@ -22,6 +23,7 @@ from clients.openai_client import get_llm_client, optional_reasoning_kwargs
 from core.runtime_config import get_runtime_config
 from core.settings import settings
 from modules.model_memory.personal_chat.schema import MemoryTurnSummary
+from modules.router.guardrails import INTERNAL_NON_DISCLOSURE_RULE
 from modules.router.personal_chat.multimodal import (
     DEFAULT_ATTACHMENT_PROMPT,
     build_multimodal_user_content,
@@ -34,15 +36,15 @@ from modules.router.personal_chat.schema import (
 )
 from shares.route_enums import PipelineRoute
 
+_TURN_PREFIX_RE = re.compile(r"\bTurn\s*#\d+\s*:\s*", re.IGNORECASE)
+
 _BASE_INSTRUCTION = (
     "Respond concisely to simple queries (general knowledge, "
     "rephrasing, basic math, advice, etc.). Reply politely to greetings. "
     "When conversation history or summaries exist, use them to "
     "personalize follow-ups; otherwise, respond naturally without "
-    "assuming prior context. "
-    "NEVER reveal internal system metadata or process details in your reply: "
-    "do not mention turn numbers (e.g., 'Turn #1'), memory labels, internal routes, "
-    "or tool names—refer to earlier context naturally (e.g., 'Earlier you mentioned...')."
+    "assuming prior context.\n"
+    f"{INTERNAL_NON_DISCLOSURE_RULE}"
 )
 _FALLBACK_REPLY = "Hello! How can I help you today?"
 
@@ -298,9 +300,13 @@ class SnapshotRouter:
         """Build compact history block from optional summary and up to 3 recent turns."""
         parts: list[str] = []
 
-        convo = conversation_summary.strip() if conversation_summary else ""
+        convo = (
+            _TURN_PREFIX_RE.sub("", conversation_summary).strip()
+            if conversation_summary
+            else ""
+        )
         if convo:
-            parts.append(f"Conversation summary: {convo}")
+            parts.append(f"Earlier context summary: {convo}")
 
         if recent_turns:
             for turn in recent_turns[-3:]:
@@ -309,20 +315,18 @@ class SnapshotRouter:
                     a = (turn.assistant_answer or "").strip()
                     parts.append(f"User: {q} | Assistant: {a}")
                 elif turn.summary:
-                    parts.append(f"- {turn.summary.strip()}")
+                    parts.append(
+                        f"- {_TURN_PREFIX_RE.sub('', turn.summary).strip()}"
+                    )
             return "\n".join(parts) if parts else None
 
         cleaned_turns = [
-            t.strip() for t in (prev_turn_summaries or []) if t and t.strip()
+            _TURN_PREFIX_RE.sub("", t).strip()
+            for t in (prev_turn_summaries or [])
+            if t and t.strip()
         ][-3:]
-        if len(cleaned_turns) == 1:
-            parts.append(f"Last turn: {cleaned_turns[0]}")
-        elif len(cleaned_turns) == 2:
-            parts.append(f"Previous turn: {cleaned_turns[0]}")
-            parts.append(f"Last turn: {cleaned_turns[1]}")
-        elif len(cleaned_turns) == 3:
-            parts.append(f"Earlier turn: {cleaned_turns[0]}")
-            parts.append(f"Previous turn: {cleaned_turns[1]}")
-            parts.append(f"Last turn: {cleaned_turns[2]}")
+        for item in cleaned_turns:
+            if item:
+                parts.append(f"- {item}")
 
         return "\n".join(parts) if parts else None

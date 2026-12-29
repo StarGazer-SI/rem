@@ -418,7 +418,7 @@ class HILApprovalService:
                         "status": MessageStatus.FAILED,
                         "content": (
                             f"Approval blocked: your access to {friendly_tool_label} "
-                            "was revoked or its MCP server is no longer active."
+                            "was revoked or the connected integration is no longer active."
                         ),
                     },
                 )

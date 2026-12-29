@@ -28,6 +28,7 @@ from clients.openai_client import get_llm_client, parse_structured_completion
 from core.settings import settings
 from modules.mcp_server.context import tool_request_scope
 from modules.mcp_server.dispatcher import MultiServerMCPClient
+from modules.mcp_server.registry.service import humanize_tool_name
 from modules.mcp_server.schema import ToolRequestScope
 from modules.mcp_server.tool_retrieval.retriever import (
     AdaptiveToolRetriever,
@@ -64,6 +65,7 @@ from modules.router.personal_chat.single_step import (
 from modules.router.guardrails import (
     END_GOAL_CONVERGENCE_RULE,
     EndGoalContract,
+    INTERNAL_NON_DISCLOSURE_RULE,
     SOURCE_PRIORITY_RULE,
     StagnationStatus,
     StagnationTracker,
@@ -107,7 +109,8 @@ _SUPERVISOR_PLAN_PROMPT = (
     "- Inspect all completed/failed/blocked worker outputs carefully. If a worker failed or "
     "returned a gap, adapt your plan rather than repeating the exact same failed task.\n"
     "- If a STAGNATION ALERT, CONVERGENCE WARNING, or VERIFICATION FEEDBACK is present, you MUST "
-    "converge cleanly, pivot strategy, or report a structured blocker."
+    "converge cleanly, pivot strategy, or report a structured blocker.\n"
+    f"- For user-facing fields (`clarification_question` and `blocker_reason`), strictly obey:\n{INTERNAL_NON_DISCLOSURE_RULE}"
 )
 
 _SUPERVISOR_VERIFY_PROMPT = (
@@ -116,23 +119,21 @@ _SUPERVISOR_VERIFY_PROMPT = (
     "to chase subjective extra polish or out-of-scope perfectionism on open-ended tasks.\n"
     "Return passed=true as soon as the completed `ChildLabourer` outputs accurately and "
     "substantively satisfy the locked end-goal criteria; return passed=false with one concrete "
-    "`corrective_instruction` ONLY if a verifiable locked criterion is clearly unmet or wrong."
+    "`corrective_instruction` ONLY if a verifiable locked criterion is clearly unmet or wrong, "
+    "or if worker outputs leak internal backend IDs, turn numbers, raw tool names, or system details."
 )
 
 _SYNTHESIS_SYSTEM_PROMPT = (
     "You are an office AI assistant delivering a clear, complete final response.\n"
     f"{SOURCE_PRIORITY_RULE}\n"
     "Rules:\n"
-    "- Combine all verified findings cleanly and cite document chunks inline as [1], [2].\n"
+    "- Combine all verified findings cleanly and cite document excerpts inline as [1], [2].\n"
     "- For spreadsheets and charts, ALWAYS report actual resolved labels and numeric values; "
     "NEVER reply with raw Excel cell ranges or formulas like `$B$1:$BC` or `=SUM(...)`.\n"
     "- If any action was rejected by the user, blocked, or failed, acknowledge it transparently "
-    "without fabricating completion.\n"
-    "- Honor any Custom Instructions and Conversation Memory constraints.\n"
-    "- INTERNAL NON-DISCLOSURE: Never mention internal turn numbers (e.g., 'Turn #1'), turn UUIDs, "
-    "memory labels, route names, internal worker/supervisor names, raw tool names (e.g., "
-    "`run_duckdb_sql`, `search_document_chunks`, `inspect_image`), or internal storage URIs. "
-    "Refer to earlier context and actions naturally."
+    "in plain user-friendly language without fabricating completion.\n"
+    "- Honor any Custom Instructions and earlier conversation context constraints.\n"
+    f"- {INTERNAL_NON_DISCLOSURE_RULE}"
 )
 
 
@@ -246,6 +247,7 @@ def _format_worker_results_summary(
     worker_results: dict[str, ChildLabourerOutput],
     *,
     max_chars_each: int = 2000,
+    include_internal_ids: bool = True,
 ) -> str:
     if not worker_results:
         return "(none yet)"
@@ -256,11 +258,14 @@ def _format_worker_results_summary(
             if res.output
             else (f"Blocker/Error: {res.blocker_reason}" if res.blocker_reason else "(empty)")
         )
-        blocks.append(
-            f"### {res.title} ({res.task_id}) "
-            f"[status={res.status}, verified={res.verification_passed}, cycles={res.cycles_used}]\n"
-            f"{body}"
-        )
+        if include_internal_ids:
+            blocks.append(
+                f"### {res.title} ({res.task_id}) "
+                f"[status={res.status}, verified={res.verification_passed}, cycles={res.cycles_used}]\n"
+                f"{body}"
+            )
+        else:
+            blocks.append(f"### {res.title}\n{body}")
     return "\n\n".join(blocks)
 
 
@@ -959,26 +964,40 @@ class AgenticRouter:
                 query=req.query or (plan.goal if plan else "Complete request"),
                 memory_context=req.memory_context,
             )
-            mem_block = SingleStepRouter._format_memory_section(proxy_req)
+            mem_block = SingleStepRouter._format_memory_section(
+                proxy_req,
+                include_internal_ids=False,
+            )
             if mem_block:
-                sys_sections.append(f"## Conversation Memory\n{mem_block}")
+                sys_sections.append(f"## Earlier Conversation Context\n{mem_block}")
             manifest_obj = state.get("source_manifest")
             if manifest_obj is not None and not manifest_obj.is_empty():
-                sys_sections.append(manifest_obj.to_prompt_block())
+                sys_sections.append(
+                    manifest_obj.to_prompt_block(include_internal_ids=False)
+                )
             inline_docs_block = format_inline_documents_section(req.inline_documents)
             if inline_docs_block:
                 sys_sections.append(inline_docs_block)
-            chunks_block = SingleStepRouter._format_chunks_section(chunks)
+            chunks_block = SingleStepRouter._format_chunks_section(
+                chunks,
+                include_internal_ids=False,
+            )
             if chunks_block:
                 sys_sections.append(chunks_block)
 
-            results_block = _format_worker_results_summary(worker_results)
+            results_block = _format_worker_results_summary(
+                worker_results,
+                include_internal_ids=False,
+            )
             user_content = (
                 f"Goal: {plan.goal if plan else req.query}\n\n"
-                f"Worker Outputs:\n{results_block}"
+                f"Findings:\n{results_block}"
             )
             if blocker_reason:
-                user_content += f"\n\nBlocker Reason:\n{blocker_reason}"
+                user_content += (
+                    "\n\nInternal Blocker Context (paraphrase naturally for the user—NEVER quote "
+                    f"internal IDs, actor names, or raw tool names):\n{blocker_reason}"
+                )
 
             answer_parts: list[str] = []
             try:
@@ -1040,9 +1059,8 @@ class AgenticRouter:
             final_answer = "".join(answer_parts).strip()
             if not final_answer:
                 final_answer = (
-                    blocker_reason
-                    or (results_block[:1500] if worker_results else None)
-                    or "The agentic workflow finished with no output."
+                    (results_block[:1500] if worker_results else None)
+                    or "I couldn't complete this request with the available information. Please try rephrasing or providing more details."
                 )
                 writer(
                     RouterStreamEvent(
@@ -1232,17 +1250,17 @@ class AgenticRouter:
                         }
                         is_hil = int_payload.get("type") == "hil_approval"
                         if is_hil:
-                            tool_name = int_payload.get("tool_name") or "tool"
-                            summary = int_payload.get("action_summary") or tool_name
+                            tool_name = int_payload.get("tool_name") or ""
+                            friendly_tool = humanize_tool_name(tool_name)
+                            summary = int_payload.get("action_summary") or friendly_tool
                             prompt = (
-                                f"Approval required before running `{tool_name}`: "
+                                f"Approval required before running {friendly_tool}: "
                                 f"{summary}. Please approve or reject to continue."
                             )
                             status_val: Literal["waiting_hil", "paused_checkpoint"] = "waiting_hil"
                         else:
-                            prompt = str(
-                                int_payload.get("message")
-                                or "Workflow paused at a resumable checkpoint."
+                            prompt = (
+                                "I've paused here so you can review progress before continuing."
                             )
                             status_val = "paused_checkpoint"
 
@@ -1277,7 +1295,7 @@ class AgenticRouter:
             return AgenticResponse(
                 route=PipelineRoute.AGENTIC,
                 status="completed",
-                model_answer="The agentic workflow did not produce a final response.",
+                model_answer="I couldn't complete this request with the available information. Please try again.",
                 model_name=self.model_name,
                 latency_ms=0.0,
             )

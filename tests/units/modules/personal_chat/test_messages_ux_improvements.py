@@ -217,3 +217,178 @@ def test_chat_request_schemas_remove_max_tool_calls_and_max_steps_but_ignore_leg
         {"stream": False, "maxToolCalls": 2, "maxSteps": 4}
     )
     assert parsed_regen.stream is False
+
+
+def test_all_user_facing_prompts_enforce_strict_non_disclosure_and_strip_internal_ids_in_synthesis() -> None:
+    from modules.coworkspace.coauthor_agent import _COAUTHOR_SYSTEM_PROMPT
+    from modules.model_memory.personal_chat.schema import (
+        MemoryReadContext,
+        MemoryTurnPointer,
+        TopicBrief,
+    )
+    from modules.rag.corrective_retrieval.schema import (
+        CoWorkDraftSummary,
+        DocumentManifestEntry,
+        SourceManifest,
+        SourceTableSummary,
+    )
+    from modules.rag.chunkings.schema import AssetMetadata, TabularTableMeta
+    from modules.rag.retriever.schema import RetrievedChunk
+    from modules.router.guardrails import INTERNAL_NON_DISCLOSURE_RULE
+    from modules.router.personal_chat.schema import ChildLabourerOutput, SingleStepRequest
+    from shares.route_enums import PipelineRoute
+
+    # 1. Every user-facing prompt embeds the canonical INTERNAL_NON_DISCLOSURE_RULE
+    for prompt in (
+        snapshot._BASE_INSTRUCTION,
+        single_step._GROUNDED_SYSTEM_DIRECTIVE,
+        multi_step._MULTI_STEP_SYNTHESIS_PROMPT,
+        agentic._SYNTHESIS_SYSTEM_PROMPT,
+        agentic._SUPERVISOR_PLAN_PROMPT,
+        child_labourer._PLAN_STEP_SYSTEM_PROMPT,
+        child_labourer._ACT_SYSTEM_PROMPT,
+        _COAUTHOR_SYSTEM_PROMPT,
+    ):
+        assert INTERNAL_NON_DISCLOSURE_RULE in prompt
+
+    # ChildLabourer must NEVER instruct the model to preserve raw system IDs in draft_answer
+    assert "preserving exact numbers, dates, IDs" not in child_labourer._PLAN_STEP_SYSTEM_PROMPT
+    # Verify prompts explicitly reject internal leaks
+    assert "document_id" in child_labourer._VERIFY_SYSTEM_PROMPT
+    assert "leak internal backend IDs" in agentic._SUPERVISOR_VERIFY_PROMPT
+
+    # 2. Snapshot history strips 'Turn #N:' prefixes and turn labels from summaries
+    snap_hist = snapshot.SnapshotRouter._build_history(
+        prev_turn_summaries=["Turn #2: User prefers bullet points."],
+        conversation_summary="Turn #1: Budget is $50k. Turn #2: Approved by CFO.",
+        recent_turns=None,
+    )
+    assert snap_hist is not None
+    assert "Turn #1" not in snap_hist
+    assert "Turn #2" not in snap_hist
+    assert "Last turn:" not in snap_hist
+    assert "Budget is $50k." in snap_hist
+
+    # 3. SourceManifest strips document_id and raw duckdb_table_name when include_internal_ids=False
+    doc_id = uuid4()
+    draft_id = uuid4()
+    manifest = SourceManifest(
+        documents=[
+            DocumentManifestEntry(
+                document_id=doc_id,
+                filename="Q4_Budget.xlsx",
+                file_type="xlsx",
+                tables=[
+                    SourceTableSummary(
+                        sheet_name="Revenue",
+                        duckdb_table_name="tbl_q4_secret_123",
+                        row_count=42,
+                        columns=["region", "amount"],
+                    )
+                ],
+            )
+        ],
+        cowork_drafts=[
+            CoWorkDraftSummary(
+                document_id=draft_id,
+                title="Executive Summary",
+                status="draft",
+                current_version=2,
+            )
+        ],
+    )
+    public_manifest = manifest.to_prompt_block(include_internal_ids=False)
+    assert "Q4_Budget.xlsx" in public_manifest
+    assert "Revenue" in public_manifest
+    assert "Executive Summary" in public_manifest
+    assert str(doc_id) not in public_manifest
+    assert str(draft_id) not in public_manifest
+    assert "document_id=" not in public_manifest
+    assert "tbl_q4_secret_123" not in public_manifest
+
+    # 4. SingleStep memory & chunk formatters omit Turn #N, UUIDs, duckdb_table, s3_asset_key when include_internal_ids=False
+    turn_uuid = str(uuid4())
+    chunk_uuid = uuid4()
+    req = SingleStepRequest(
+        query="Summarize budget",
+        memory_context=MemoryReadContext(
+            route=PipelineRoute.SINGLE_STEP,
+            topic_briefs=[
+                TopicBrief(
+                    id=uuid4(),
+                    conversation_id=uuid4(),
+                    title="Budget",
+                    summary_brief="Turn #1: Target is $1M.",
+                )
+            ],
+            recent_turns=[
+                MemoryTurnSummary(
+                    turn_id=turn_uuid,
+                    turn_index=3,
+                    summary="Turn #3: Confirmed target.",
+                    user_query="Confirm target",
+                    assistant_answer="Confirmed $1M.",
+                )
+            ],
+            relevant_turns=[
+                MemoryTurnPointer(
+                    turn_id=turn_uuid,
+                    turn_index=1,
+                    summary="Turn #1: Initial target set.",
+                )
+            ],
+        ),
+    )
+    public_mem = single_step.SingleStepRouter._format_memory_section(
+        req, include_internal_ids=False
+    )
+    assert turn_uuid not in public_mem
+    assert "Turn #1" not in public_mem
+    assert "Turn #3" not in public_mem
+    assert "inspect_prev_turns" not in public_mem
+    assert "Target is $1M." in public_mem
+
+    chunk = RetrievedChunk(
+        chunk_id=chunk_uuid,
+        document_id=doc_id,
+        score=0.92,
+        content="Revenue reached $1.2M.",
+        embed_text="Revenue reached $1.2M.",
+        chunk_type="table",
+        source="Q4_Budget.xlsx",
+        page=1,
+        tabular_schema=TabularTableMeta(
+            duckdb_table_name="tbl_q4_secret_123",
+            columns_schema=[{"name": "region"}, {"name": "amount"}],
+        ),
+        asset_metadata=AssetMetadata(
+            asset_id="chart_1",
+            asset_key="s3://bucket/private/chart_1.png",
+        ),
+    )
+    public_chunks = single_step.SingleStepRouter._format_chunks_section(
+        [chunk], include_internal_ids=False
+    )
+    assert str(chunk_uuid) not in public_chunks
+    assert "chunk_id=" not in public_chunks
+    assert "tbl_q4_secret_123" not in public_chunks
+    assert "s3://bucket/private/chart_1.png" not in public_chunks
+    assert "Revenue reached $1.2M." in public_chunks
+
+    # 5. Agentic worker summary strips task_id / status / cycles when include_internal_ids=False
+    worker_out = ChildLabourerOutput(
+        task_id="t1_research_secret",
+        title="Financial Analysis",
+        status="succeeded",
+        output="Revenue rose 18%.",
+        cycles_used=3,
+        verification_passed=True,
+    )
+    public_workers = agentic._format_worker_results_summary(
+        {"t1_research_secret": worker_out},
+        include_internal_ids=False,
+    )
+    assert "t1_research_secret" not in public_workers
+    assert "cycles=" not in public_workers
+    assert "Financial Analysis" in public_workers
+    assert "Revenue rose 18%." in public_workers

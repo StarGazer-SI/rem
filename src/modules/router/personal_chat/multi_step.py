@@ -44,6 +44,7 @@ from modules.rag.retriever.document_retriever import DocumentRetriever
 from modules.rag.retriever.schema import RetrievedChunk
 from modules.router.guardrails import (
     END_GOAL_CONVERGENCE_RULE,
+    INTERNAL_NON_DISCLOSURE_RULE,
     SOURCE_PRIORITY_RULE,
 )
 from modules.router.personal_chat.child_labourer import ChildLabourer
@@ -90,15 +91,13 @@ _MULTI_STEP_SYNTHESIS_PROMPT = (
     f"{END_GOAL_CONVERGENCE_RULE}\n"
     "Rules:\n"
     "- Present the verified findings clearly, concisely, and completely.\n"
-    "- Cite retrieved document chunks inline with bracket numbers like [1], [2].\n"
+    "- Cite retrieved document excerpts inline with bracket numbers like [1], [2].\n"
     "- For spreadsheets and charts, ALWAYS report actual resolved labels and numeric values; "
     "NEVER reply with raw Excel cell ranges or formulas like `$B$1:$BC` or `=SUM(...)`.\n"
-    "- If the investigation hit a blocker or partial evidence gap, report it transparently without fabricating facts.\n"
-    "- Honor any Custom Instructions and Conversation Memory constraints.\n"
-    "- INTERNAL NON-DISCLOSURE: Never mention internal turn numbers (e.g., 'Turn #1'), turn UUIDs, "
-    "memory labels, route names, worker names, raw tool names (e.g., `run_duckdb_sql`, "
-    "`search_document_chunks`), or internal storage URIs in your reply. Refer to prior context "
-    "and sources naturally (e.g., 'Earlier you mentioned...' or 'In the spreadsheet...')."
+    "- If the investigation hit a blocker or partial evidence gap, report it transparently in plain "
+    "user-friendly language without fabricating facts.\n"
+    "- Honor any Custom Instructions and earlier conversation context constraints.\n"
+    f"- {INTERNAL_NON_DISCLOSURE_RULE}"
 )
 
 
@@ -726,28 +725,40 @@ class MultiStepRouter:
                 query=req.query or "Answer",
                 memory_context=req.memory_context,
             )
-            mem_block = SingleStepRouter._format_memory_section(proxy_req)
+            mem_block = SingleStepRouter._format_memory_section(
+                proxy_req,
+                include_internal_ids=False,
+            )
             if mem_block:
-                sys_sections.append(f"## Conversation Memory\n{mem_block}")
+                sys_sections.append(f"## Earlier Conversation Context\n{mem_block}")
             manifest_obj = state.get("source_manifest")
-            manifest_block = manifest_obj.to_prompt_block() if manifest_obj is not None else ""
+            manifest_block = (
+                manifest_obj.to_prompt_block(include_internal_ids=False)
+                if manifest_obj is not None
+                else ""
+            )
             if manifest_block:
                 sys_sections.append(manifest_block)
             inline_docs_block = format_inline_documents_section(req.inline_documents)
             if inline_docs_block:
                 sys_sections.append(inline_docs_block)
-            chunks_block = SingleStepRouter._format_chunks_section(chunks)
+            chunks_block = SingleStepRouter._format_chunks_section(
+                chunks,
+                include_internal_ids=False,
+            )
             if chunks_block:
                 sys_sections.append(chunks_block)
 
             verified_body = labourer_out.output or _NO_EVIDENCE_FALLBACK_ANSWER
             user_prompt = (
                 f"User Query: {req.query}\n\n"
-                f"Verified Investigation Outcome (status={labourer_out.status}):\n"
-                f"{verified_body}"
+                f"Verified Findings:\n{verified_body}"
             )
             if labourer_out.blocker_reason:
-                user_prompt += f"\n\nBlocker Reason:\n{labourer_out.blocker_reason}"
+                user_prompt += (
+                    "\n\nInternal Blocker Context (paraphrase naturally for the user—NEVER quote "
+                    f"internal IDs, actor names, or raw tool names):\n{labourer_out.blocker_reason}"
+                )
 
             answer_parts: list[str] = []
             try:
@@ -924,9 +935,8 @@ class MultiStepRouter:
                     snapshot = await self.graph.aget_state(cfg, subgraphs=True)
                     int_payload = _extract_interrupt_payload(snapshot)
                     if int_payload is not None:
-                        pause_msg = str(
-                            int_payload.get("message")
-                            or "Execution paused at a resumable checkpoint."
+                        pause_msg = (
+                            "I've paused here so you can review progress before continuing."
                         )
                         paused_resp = MultiStepResponse(
                             route=PipelineRoute.MULTI_STEP,

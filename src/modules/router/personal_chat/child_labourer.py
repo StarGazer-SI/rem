@@ -24,6 +24,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from clients.openai_client import get_llm_client, parse_structured_completion
 from core.runtime_config import get_runtime_config
 from core.settings import settings
+from modules.mcp_server.registry.service import humanize_tool_name
 from modules.mcp_server.schema import ToolRequestScope
 from modules.mcp_server.tool_retrieval.retriever import (
     AdaptiveToolRetriever,
@@ -50,6 +51,7 @@ from modules.router.personal_chat.single_step import (
 from modules.router.guardrails import (
     END_GOAL_CONVERGENCE_RULE,
     EndGoalContract,
+    INTERNAL_NON_DISCLOSURE_RULE,
     SOURCE_PRIORITY_RULE,
     StagnationStatus,
     StagnationTracker,
@@ -79,20 +81,20 @@ _PLAN_STEP_SYSTEM_PROMPT = (
     "(e.g., 'c1', 'c2') already fulfilled by observed evidence in `satisfied_criteria_ids` (or "
     "`blocked_criteria_ids` if unrecoverably blocked), and check what remains PENDING.\n"
     "- Set decision='act' ONLY while at least one locked criterion is still PENDING and needs "
-    "one or more MCP tools. Provide 1-3 short, action-oriented `tool_thoughts` describing the "
-    "exact tool capability needed right now.\n"
+    "one or more tools. Provide 1-3 short, action-oriented `tool_thoughts` describing the "
+    "exact capability needed right now.\n"
     "- Set decision='verify' IMMEDIATELY once all locked end-goal criteria are satisfied (or "
     "gathered evidence is sufficient); provide your complete, grounded `draft_answer` preserving "
-    "exact numbers, dates, IDs, and inline [1]/[2] citations, written naturally for the end user "
-    "(never mention internal turn numbers like 'Turn #1', raw tool names like `run_duckdb_sql`, "
-    "internal route/worker names, or storage URIs). For open-ended tasks, briefly mention 1-2 "
-    "optional follow-up directions the user can request next.\n"
+    "exact domain numbers, dates, and business figures from the user's sources along with inline "
+    "[1]/[2] citations, written naturally for the end user. For open-ended tasks, briefly mention "
+    "1-2 optional follow-up directions the user can request next.\n"
     "- Set decision='blocked' ONLY if an unrecoverable blocker prevents completion (e.g., "
-    "missing permissions, rejected HIL approval with no alternative, or missing required "
-    "source data); provide a clear `blocker_reason`.\n"
+    "missing permissions, rejected approval with no alternative, or missing required "
+    "source data); provide a clear, user-friendly `blocker_reason` with no internal jargon.\n"
     "- If a STAGNATION ALERT, CONVERGENCE WARNING, or VERIFICATION FEEDBACK is present, you MUST "
     "either converge immediately to `verify` (if the end-goal is met) or pivot strategy. NEVER "
-    "repeat the same failing or redundant write/read call."
+    "repeat the same failing or redundant write/read call.\n"
+    f"- For `draft_answer` and `blocker_reason`, strictly obey:\n{INTERNAL_NON_DISCLOSURE_RULE}"
 )
 
 _ACT_SYSTEM_PROMPT = (
@@ -102,7 +104,8 @@ _ACT_SYSTEM_PROMPT = (
     "- Use the provided authorized tools to execute the current reasoning step precisely.\n"
     "- You may call multiple independent tools in parallel when appropriate.\n"
     "- Follow each tool's JSON schema strictly and honor any STAGNATION ALERT.\n"
-    "- If no tool is needed for this step, provide a concise factual finding directly."
+    "- If no tool is needed for this step, provide a concise factual finding directly.\n"
+    f"- For any user-facing text output, strictly obey:\n{INTERNAL_NON_DISCLOSURE_RULE}"
 )
 
 _VERIFY_SYSTEM_PROMPT = (
@@ -110,10 +113,14 @@ _VERIFY_SYSTEM_PROMPT = (
     "Rules:\n"
     "- Judge STRICTLY against the locked `end_goal` criteria and factual grounding—NEVER invent "
     "new out-of-scope perfectionist requirements or ask for endless extra polish on open-ended tasks.\n"
+    "- Set passed=false if `draft_answer` leaks ANY internal backend details to the user (such as "
+    "document_id, chunk_id, turn_id, asset_id, UUIDs, 'Turn #N', raw tool names, DuckDB table names, "
+    "S3 keys, pipeline/worker names, or backend infrastructure), instructing it to remove them.\n"
     "- Set passed=true as soon as `draft_answer` and observed evidence accurately, substantively, "
-    "and honestly fulfill the locked end-goal criteria.\n"
+    "and honestly fulfill the locked end-goal criteria without leaking internal details.\n"
     "- Set passed=false ONLY when a concrete, verifiable locked criterion is clearly unmet, "
-    "factually wrong, or missing required evidence, and provide one concrete `adjustment_instruction`."
+    "factually wrong, missing required evidence, or leaking internal details, and provide one "
+    "concrete `adjustment_instruction`."
 )
 
 
@@ -683,6 +690,7 @@ class ChildLabourer:
                 if not needs_hil:
                     continue
 
+                friendly_tool = humanize_tool_name(tool_name)
                 hil_payload = {
                     "type": "hil_approval",
                     "action_type": "mcp_tool_call",
@@ -691,7 +699,7 @@ class ChildLabourer:
                     "tool_call_id": tc["id"],
                     "tool_name": tool_name,
                     "proposed_payload": tc.get("arguments") or {},
-                    "action_summary": f"{task.title}: invoke `{tool_name}`",
+                    "action_summary": f"{task.title}: {friendly_tool}",
                 }
                 _emit_event(
                     RouterStreamEvent(

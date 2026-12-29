@@ -33,6 +33,7 @@ from modules.rag.retriever.schema import RetrievedChunk
 from modules.router.guardrails import (
     COMPLETION_FIRST_STOPPING_RULE,
     END_GOAL_CONVERGENCE_RULE,
+    INTERNAL_NON_DISCLOSURE_RULE,
     SOURCE_PRIORITY_RULE,
     StagnationTracker,
     StreamToolCallAccumulator,
@@ -64,7 +65,7 @@ _COAUTHOR_SYSTEM_PROMPT = (
     "compute the real numbers first (e.g., via SQL or retrieved chunks) and call `generate_chart_image`.\n"
     "- When the user is only asking a question, requesting feedback, or mode is 'chat', reply clearly "
     "WITHOUT editing the document.\n"
-    "- Never expose raw internal tool names, storage keys, or pipeline jargon in your user-facing reply."
+    f"- {INTERNAL_NON_DISCLOSURE_RULE}"
 )
 
 _COWORK_TOOL_LABELS: dict[str, tuple[str, str]] = {
@@ -361,6 +362,8 @@ class CoAuthorAgent:
         req: CoAuthorRunInput,
         manifest: SourceManifest,
         chunks: list[RetrievedChunk],
+        *,
+        include_internal_ids: bool = True,
     ) -> str:
         sections: list[str] = [_COAUTHOR_SYSTEM_PROMPT]
 
@@ -375,12 +378,14 @@ class CoAuthorAgent:
                 "Apply the user's requested changes directly using `apply_document_edit`."
             )
 
-        manifest_block = manifest.to_prompt_block()
+        manifest_block = manifest.to_prompt_block(
+            include_internal_ids=include_internal_ids
+        )
         if manifest_block:
             sections.append(manifest_block)
 
-        if req.embeddable_images:
-            img_lines = ["### Available Embeddable Images (use `embed_existing_image` with `asset_id`)"]
+        if req.embeddable_images and include_internal_ids:
+            img_lines = ["### Available Embeddable Images (internal tool parameter only — never echo asset_id in chat)"]
             for img in req.embeddable_images[:12]:
                 img_lines.append(
                     f"- asset_id={img['asset_id']} ({img.get('source_kind', 'image')}): "
@@ -391,16 +396,20 @@ class CoAuthorAgent:
         if chunks:
             chunk_lines = ["### Retrieved Source Context"]
             for idx, ch in enumerate(chunks, start=1):
-                meta_bits = [f"chunk_id={ch.chunk_id}", f"type={ch.chunk_type}"]
+                meta_bits: list[str] = []
+                if include_internal_ids:
+                    meta_bits.append(f"chunk_id={ch.chunk_id}")
+                    meta_bits.append(f"type={ch.chunk_type}")
                 if ch.page is not None:
                     meta_bits.append(f"page={ch.page}")
                 if ch.path:
                     meta_bits.append(f"path={ch.path}")
-                if ch.tabular_schema is not None:
+                if include_internal_ids and ch.tabular_schema is not None:
                     cols = ", ".join(ch.tabular_schema.columns[:15])
                     meta_bits.append(f"duckdb_table={ch.tabular_schema.table_name}({cols})")
                 body = (ch.content or ch.embed_text or "").strip()
-                chunk_lines.append(f"[{idx}] ({', '.join(meta_bits)})\n{body}")
+                header = f"[{idx}] ({', '.join(meta_bits)})" if meta_bits else f"[{idx}]"
+                chunk_lines.append(f"{header}\n{body}")
             sections.append("\n\n".join(chunk_lines))
 
         doc_body = req.current_content.strip() or "(empty document)"
@@ -499,7 +508,12 @@ class CoAuthorAgent:
             cowork_tools = [] if req.mode == "chat" else list(_LOCAL_COWORK_OPENAI_TOOLS)
             openai_tools = [*cowork_tools, *research_tools]
 
-            system_prompt = agent._build_system_prompt(req, manifest, chunks)
+            system_prompt = agent._build_system_prompt(
+                req,
+                manifest,
+                chunks,
+                include_internal_ids=bool(openai_tools),
+            )
             messages: list[dict[str, Any]] = [{"role": "system", "content": system_prompt}]
             for prev in (req.prior_messages or [])[-8:]:
                 role = prev.get("role")

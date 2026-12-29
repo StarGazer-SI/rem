@@ -184,13 +184,15 @@ async def test_single_step_streams_retrieval_tokens_citations_and_done(
     assert len(done["citations"]) == 1
     assert done["citations"][0]["chunk_id"] == str(chunk_id)
 
-    # Verify MemoryReadContext + custom_instructions + chunks were injected
+    # Verify MemoryReadContext + custom_instructions + chunks were injected (without leaking internal Turn #/IDs when tool-less)
     sys_msg = openai_client.chat.completions.create.await_args.kwargs["messages"][0][
         "content"
     ]
     assert "Respond in crisp bullet points." in sys_msg
     assert "HR Policy Review" in sys_msg
-    assert "Turn #2: User asked about hybrid work rules." in sys_msg
+    assert "User asked about hybrid work rules." in sys_msg
+    assert "Turn #2:" not in sys_msg
+    assert str(chunk_id) not in sys_msg
     assert "Remote work is permitted up to 3 days per week." in sys_msg
     assert _ZERO_CHUNK_HONESTY_ADDENDUM not in sys_msg
 
