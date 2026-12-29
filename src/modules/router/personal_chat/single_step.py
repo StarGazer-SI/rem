@@ -58,6 +58,7 @@ from modules.router.guardrails import (
 from modules.router.personal_chat.multimodal import (
     build_multimodal_user_content,
     format_inline_documents_section,
+    resolve_retrieved_chunk_images,
 )
 from modules.router.personal_chat.schema import (
     Citation,
@@ -87,8 +88,10 @@ _GROUNDED_SYSTEM_DIRECTIVE = (
     "You are an accurate office AI assistant.\n"
     f"{SOURCE_PRIORITY_RULE}\n"
     "Rules:\n"
-    "- Ground factual claims in the provided document excerpts and earlier conversation context.\n"
-    "- Cite document excerpts using bracket numbers like [1], [2] when answering from documents.\n"
+    "- Ground factual claims in the provided document excerpts, figure transcripts/images, and earlier conversation context.\n"
+    "- Cite document excerpts and figures using bracket numbers like [1], [2] when answering from documents; "
+    "citing a document figure with its bracket number [N] automatically displays that figure image to the user "
+    "(do NOT fabricate or paste raw image URLs or storage keys).\n"
     "- Use read-only precision tools only when needed (exact calculations on listed tables, "
     "visual inspection of listed document figures, browsing document outlines/sections when search misses, "
     "expanding neighboring passages, targeted follow-up search, recalling exact earlier wording when needed, "
@@ -170,10 +173,18 @@ def _chunks_to_citations(chunks: list[RetrievedChunk]) -> list[Citation]:
             if (chunk.asset_metadata is not None and chunk.asset_metadata.bbox)
             else None
         )
+        if chunk.chunk_type == "image":
+            cit_type = "image_asset"
+        elif chunk.chunk_type == "table" and chunk.tabular_schema is not None:
+            cit_type = "tabular_sql"
+        else:
+            cit_type = "text_chunk"
         citations.append(
             Citation(
                 citation_index=len(citations) + 1,
+                citation_type=cit_type,
                 chunk_id=chunk.chunk_id,
+                image_url=chunk.image_url,
                 document_id=chunk.document_id,
                 source=chunk.source,
                 page=chunk.page,
@@ -384,9 +395,10 @@ class SingleStepRouter:
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None,
         has_images: bool = False,
+        model_name: str | None = None,
     ) -> Any:
         kwargs: dict[str, Any] = {
-            "model": self.model_name,
+            "model": model_name or self.model_name,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "timeout": self.timeout,
@@ -526,6 +538,10 @@ class SingleStepRouter:
             if include_internal_ids:
                 meta_bits.append(f"chunk_id={chunk.chunk_id}")
                 meta_bits.append(f"type={chunk.chunk_type}")
+            elif chunk.chunk_type == "image":
+                meta_bits.append("Figure/Image transcript")
+            elif chunk.chunk_type == "table":
+                meta_bits.append("Table")
             if chunk.source:
                 meta_bits.append(f"source={chunk.source}")
             if chunk.page is not None:
@@ -547,6 +563,8 @@ class SingleStepRouter:
 
             header = f"[{idx}] ({', '.join(meta_bits)})" if meta_bits else f"[{idx}]"
             body = (chunk.content or chunk.embed_text or "").strip()
+            if chunk.chunk_type == "image" and body:
+                body = f"[Transcribed text & visual description of figure]\n{body}"
             blocks.append(f"{header}\n{body}")
         return "\n\n".join(blocks)
 
@@ -777,7 +795,20 @@ class SingleStepRouter:
                 manifest_block=manifest_block,
                 include_internal_ids=has_tools,
             )
-            user_content = build_multimodal_user_content(req.query, req.inline_images)
+            retrieved_images = await resolve_retrieved_chunk_images(
+                chunks,
+                existing_images=req.inline_images,
+            )
+            combined_images = [*req.inline_images, *retrieved_images]
+            if retrieved_images:
+                fig_labels = ", ".join(img.filename for img in retrieved_images)
+                system_prompt += (
+                    "\n\n### Retrieved Document Figure Image(s)\n"
+                    f"The following retrieved document figure(s) are also attached visually in your "
+                    f"current vision input ({fig_labels}). Read them directly alongside their "
+                    "transcribed text above, and cite their bracket numbers [N] when referencing them."
+                )
+            user_content = build_multimodal_user_content(req.query, combined_images)
             messages: list[dict[str, Any]] = [
                 {"role": "system", "content": system_prompt},
                 {"role": "user", "content": user_content},
@@ -825,7 +856,9 @@ class SingleStepRouter:
                 stream = await router._create_stream(
                     messages=messages,
                     tools=active_tools,
-                    has_images=bool(req.inline_images),
+                    has_images=bool(req.inline_images)
+                    or any(c.chunk_type == "image" for c in (state.get("chunks") or [])),
+                    model_name=req.model_name,
                 )
                 async for chunk in stream:
                     choices = getattr(chunk, "choices", None) or []
@@ -1117,7 +1150,7 @@ class SingleStepRouter:
                 grounded=bool(citations) or bool(req.inline_images and not generation_error),
                 citations=citations,
                 tool_calls=tool_traces,
-                model_name=router.model_name,
+                model_name=req.model_name or router.model_name,
                 latency_ms=(time.perf_counter() - route_start) * 1000,
             )
             writer(

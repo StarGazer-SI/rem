@@ -44,6 +44,7 @@ from modules.router.personal_chat.multi_step import _extract_interrupt_payload
 from modules.router.personal_chat.multimodal import (
     build_multimodal_user_content,
     format_inline_documents_section,
+    resolve_retrieved_chunk_images,
 )
 from modules.router.personal_chat.schema import (
     AgenticPlan,
@@ -372,6 +373,7 @@ class AgenticRouter:
         wire_cls: type[BaseModel],
         fallback_keys_hint: str,
         max_tokens: int = 1600,
+        model_name: str | None = None,
     ) -> Any:
         messages = [
             {"role": "system", "content": system_prompt},
@@ -379,7 +381,7 @@ class AgenticRouter:
         ]
         parsed, raw = await parse_structured_completion(
             self.client,
-            model=self.model_name,
+            model=model_name or self.model_name,
             messages=messages,
             response_format=wire_cls,
             fallback_system_instruction=(
@@ -398,9 +400,10 @@ class AgenticRouter:
         *,
         messages: list[dict[str, Any]],
         has_images: bool = False,
+        model_name: str | None = None,
     ) -> Any:
         return await self.client.chat.completions.create(
-            model=self.model_name,
+            model=model_name or self.model_name,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,
@@ -500,6 +503,7 @@ class AgenticRouter:
                     "satisfied_criteria_ids, blocked_criteria_ids"
                 ),
                 max_tokens=900,
+                model_name=req.model_name,
             )
 
             # Lock EndGoalContract on Cycle 1; later cycles only update checklist statuses
@@ -647,6 +651,9 @@ class AgenticRouter:
                     memory_context=req.memory_context,
                     custom_instructions=req.custom_instructions,
                     initial_chunks=chunks,
+                    inline_images=list(req.inline_images),
+                    inline_documents=list(req.inline_documents),
+                    model_name=req.model_name,
                     enable_hil=True,
                     approval_required_tools=set(req.approval_required_tools),
                     per_step_timeout_sec=req.per_step_timeout_sec,
@@ -830,6 +837,7 @@ class AgenticRouter:
                 wire_cls=_SupervisorVerifyWire,
                 fallback_keys_hint="passed, feedback, corrective_instruction",
                 max_tokens=1024,
+                model_name=req.model_name,
             )
 
             writer(
@@ -999,6 +1007,19 @@ class AgenticRouter:
                     f"internal IDs, actor names, or raw tool names):\n{blocker_reason}"
                 )
 
+            retrieved_images = await resolve_retrieved_chunk_images(
+                chunks,
+                existing_images=req.inline_images,
+            )
+            combined_images = [*req.inline_images, *retrieved_images]
+            if retrieved_images:
+                fig_labels = ", ".join(img.filename for img in retrieved_images)
+                sys_sections.append(
+                    "### Retrieved Document Figure Image(s)\n"
+                    f"The retrieved document figure(s) ({fig_labels}) are attached visually. "
+                    "Cite their bracket numbers [N] to display them to the user."
+                )
+
             answer_parts: list[str] = []
             try:
                 stream = await router._synthesis_stream(
@@ -1007,11 +1028,12 @@ class AgenticRouter:
                         {
                             "role": "user",
                             "content": build_multimodal_user_content(
-                                user_content, req.inline_images
+                                user_content, combined_images
                             ),
                         },
                     ],
-                    has_images=bool(req.inline_images),
+                    has_images=bool(combined_images),
+                    model_name=req.model_name,
                 )
                 async for chunk in stream:
                     choices = getattr(chunk, "choices", None) or []
@@ -1095,7 +1117,7 @@ class AgenticRouter:
                 tool_calls=tool_traces,
                 validation_passed=bool(state.get("verification_passed", terminal_status == "completed")),
                 validation_retries=int(state.get("verification_retries") or 0),
-                model_name=router.model_name,
+                model_name=req.model_name or router.model_name,
                 latency_ms=(time.perf_counter() - route_start) * 1000,
             )
             writer(

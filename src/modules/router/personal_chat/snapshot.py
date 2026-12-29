@@ -89,9 +89,10 @@ class SnapshotRouter:
         instruction: str,
         temperature: float = 0.3,
         has_images: bool = False,
+        model_name: str | None = None,
     ) -> ChatCompletion:
         return await self.client.chat.completions.create(
-            model=self.model_name,
+            model=model_name or self.model_name,
             temperature=temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,
@@ -121,9 +122,10 @@ class SnapshotRouter:
         instruction: str,
         temperature: float = 0.3,
         has_images: bool = False,
+        model_name: str | None = None,
     ) -> Any:
         return await self.client.chat.completions.create(
-            model=self.model_name,
+            model=model_name or self.model_name,
             temperature=temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,
@@ -175,7 +177,7 @@ class SnapshotRouter:
             request.query or DEFAULT_ATTACHMENT_PROMPT,
             request.inline_images,
         )
-        active_model = self.model_name
+        active_model = request.model_name or self.model_name
 
         try:
             response = await self._chat(
@@ -183,6 +185,7 @@ class SnapshotRouter:
                 instruction=instruction,
                 temperature=self.temperature,
                 has_images=has_images,
+                model_name=active_model,
             )
             answer = (
                 (response.choices[0].message.content or "").strip()
@@ -236,7 +239,7 @@ class SnapshotRouter:
             request.query or DEFAULT_ATTACHMENT_PROMPT,
             request.inline_images,
         )
-        active_model = self.model_name
+        active_model = request.model_name or self.model_name
         parts: list[str] = []
 
         try:
@@ -245,6 +248,7 @@ class SnapshotRouter:
                 instruction=instruction,
                 temperature=self.temperature,
                 has_images=has_images,
+                model_name=active_model,
             )
             async for chunk in stream:
                 choices = getattr(chunk, "choices", None) or []

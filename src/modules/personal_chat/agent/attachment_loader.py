@@ -178,13 +178,17 @@ def _extract_pdf_sync(
             return {"content_text": "", "truncated": False, "note": "Empty PDF.", "page_images": []}
 
         page_texts: list[str] = []
+        image_page_indices: list[int] = []
         total_chars = 0
         used_tokens = 0
         truncated = False
         pages_included = 0
 
         for idx in range(total_pages):
-            txt = (doc[idx].get_text("text") or "").strip()
+            page = doc[idx]
+            if page.get_images(full=True) and len(image_page_indices) < _SCANNED_PDF_MAX_PREVIEW_PAGES:
+                image_page_indices.append(idx)
+            txt = (page.get_text("text") or "").strip()
             total_chars += len(txt)
             if not txt:
                 continue
@@ -232,6 +236,23 @@ def _extract_pdf_sync(
                 "page_images": rendered_pages,
             }
 
+        # Digital PDF containing embedded images: also render up to 3 image-bearing pages
+        # so the model can read charts/figures immediately while full ingestion is in flight.
+        rendered_image_pages: list[dict[str, str]] = []
+        if image_page_indices:
+            matrix = pymupdf.Matrix(1.5, 1.5)
+            for idx in image_page_indices:
+                pix = doc[idx].get_pixmap(matrix=matrix, alpha=False)
+                jpeg_bytes = pix.tobytes("jpeg")
+                mime, data_uri = _resize_and_encode_image(jpeg_bytes, "image/jpeg")
+                rendered_image_pages.append(
+                    {
+                        "filename": f"{filename} (Page {idx + 1} of {total_pages})",
+                        "mime_type": mime,
+                        "image_url": data_uri,
+                    }
+                )
+
         note = (
             f"Showing {pages_included} of {total_pages} pages (remaining pages are still being indexed)."
             if truncated or pages_included < total_pages
@@ -241,7 +262,7 @@ def _extract_pdf_sync(
             "content_text": "\n\n".join(page_texts),
             "truncated": truncated,
             "note": note,
-            "page_images": [],
+            "page_images": rendered_image_pages,
         }
     finally:
         doc.close()

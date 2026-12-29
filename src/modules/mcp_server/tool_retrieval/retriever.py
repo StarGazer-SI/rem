@@ -608,19 +608,45 @@ async def select_route_tools(
     if len(cleaned) <= 1:
         base_query = cleaned[0] if cleaned else ""
         enriched_query = f"{base_query}{cue_suffix}".strip()
-        return await retriever.select_tools(
+        result = await retriever.select_tools(
             thought_query=enriched_query,
             authorized_tools=ordered,
             max_k=max_total,
         )
+    else:
+        enriched_thoughts = [f"{cleaned[0]}{cue_suffix}", *cleaned[1:]]
+        result = await retriever.select_tools_for_thoughts(
+            thoughts=enriched_thoughts,
+            authorized_tools=ordered,
+            max_per_thought=max_per_thought,
+            max_total=max_total,
+        )
 
-    enriched_thoughts = [f"{cleaned[0]}{cue_suffix}", *cleaned[1:]]
-    return await retriever.select_tools_for_thoughts(
-        thoughts=enriched_thoughts,
-        authorized_tools=ordered,
-        max_per_thought=max_per_thought,
-        max_total=max_total,
+    # Guarantee `inspect_image` is available whenever retrieved chunks include S3 image assets
+    # so the model can always visually inspect document figures without being pruned by Top-K.
+    has_s3_image_chunk = any(
+        getattr(c, "chunk_type", None) == "image"
+        and getattr(c, "asset_metadata", None) is not None
+        and str(getattr(c.asset_metadata, "asset_key", "") or "").startswith("s3://")
+        for c in chunks
     )
+    if has_s3_image_chunk:
+        selected_names = {t.tool_name for t in result.tools}
+        if "inspect_image" not in selected_names:
+            inspect_tool = next(
+                (t for t in ordered if t.tool_name == "inspect_image"),
+                None,
+            )
+            if inspect_tool is not None:
+                updated_tools = list(result.tools)
+                cap = max_total if max_total is not None else retriever.max_k
+                if cap and len(updated_tools) >= cap:
+                    updated_tools[-1] = inspect_tool
+                else:
+                    updated_tools.append(inspect_tool)
+                result = result.model_copy(update={"tools": updated_tools})
+
+    return result
 
 
 __all__ = [

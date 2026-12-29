@@ -18,7 +18,7 @@ from modules.personal_chat.chat.model import (
     MessageCitation,
     MessageRole,
 )
-from modules.rag.ingestion_pipeline.model import Document
+from modules.rag.ingestion_pipeline.model import ChunkAsset, Document
 
 
 class ChatRepository:
@@ -596,6 +596,30 @@ class ChatRepository:
         stmt = select(Document).where(
             Document.id.in_(unique_ids),
             Document.user_id == owner_user_id,
+        )
+        result = await self.db.execute(stmt)
+        return list(result.scalars().all())
+
+    async def get_owned_chunk_assets_by_chunk_ids(
+        self,
+        *,
+        owner_user_id: UUID,
+        chunk_ids: Sequence[UUID],
+    ) -> list[ChunkAsset]:
+        """Batch-fetch user-owned ChunkAsset records matching Qdrant chunk UUIDs."""
+        unique_ids = list(dict.fromkeys(chunk_ids))
+        if not unique_ids:
+            return []
+        stmt = (
+            select(ChunkAsset)
+            .join(Document, ChunkAsset.document_id == Document.id)
+            .where(
+                ChunkAsset.chunk_id.in_(unique_ids),
+                or_(
+                    ChunkAsset.user_id == owner_user_id,
+                    Document.user_id == owner_user_id,
+                ),
+            )
         )
         result = await self.db.execute(stmt)
         return list(result.scalars().all())

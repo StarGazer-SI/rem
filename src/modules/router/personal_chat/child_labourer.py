@@ -32,6 +32,11 @@ from modules.mcp_server.tool_retrieval.retriever import (
 )
 from modules.mcp_server.tool_retrieval.schema import ToolCatalogItem
 from modules.rag.retriever.schema import RetrievedChunk
+from modules.router.personal_chat.multimodal import (
+    build_multimodal_user_content,
+    format_inline_documents_section,
+    resolve_retrieved_chunk_images,
+)
 from modules.router.personal_chat.schema import (
     ChildLabourerInput,
     ChildLabourerObservation,
@@ -317,6 +322,7 @@ class ChildLabourer:
         wire_cls: type[BaseModel],
         fallback_keys_hint: str,
         max_tokens: int = 1600,
+        model_name: str | None = None,
     ) -> Any:
         messages = [
             {"role": "system", "content": system_prompt},
@@ -324,7 +330,7 @@ class ChildLabourer:
         ]
         parsed, raw = await parse_structured_completion(
             self.client,
-            model=self.model_name,
+            model=model_name or self.model_name,
             messages=messages,
             response_format=wire_cls,
             fallback_system_instruction=(
@@ -343,9 +349,10 @@ class ChildLabourer:
         *,
         messages: list[dict[str, Any]],
         openai_tools: list[dict[str, Any]],
+        model_name: str | None = None,
     ) -> Any:
         kwargs: dict[str, Any] = {
-            "model": self.model_name,
+            "model": model_name or self.model_name,
             "temperature": self.temperature,
             "max_tokens": self.max_tokens,
             "timeout": self.timeout,
@@ -364,6 +371,16 @@ class ChildLabourer:
         sections: list[str] = []
         if task.custom_instructions and task.custom_instructions.strip():
             sections.append(f"### Custom Instructions\n{task.custom_instructions.strip()}")
+        if task.inline_images:
+            img_names = ", ".join(img.filename for img in task.inline_images[:5])
+            sections.append(
+                "### Directly Attached Image(s)\n"
+                f"The user attached image(s) directly ({img_names}). They are attached visually "
+                "during action execution—inspect them directly without calling image inspection tools on them."
+            )
+        inline_docs_block = format_inline_documents_section(task.inline_documents)
+        if inline_docs_block:
+            sections.append(inline_docs_block)
         if task.prior_context and task.prior_context.strip():
             sections.append(f"### Upstream Context\n{task.prior_context.strip()[:3000]}")
         proxy_req = SingleStepRequest(
@@ -449,6 +466,7 @@ class ChildLabourer:
                     "end_goal_criteria, satisfied_criteria_ids, blocked_criteria_ids"
                 ),
                 max_tokens=900,
+                model_name=task.model_name,
             )
 
             # Lock the EndGoalContract once on Cycle 1; later cycles only update checklist statuses
@@ -626,12 +644,23 @@ class ChildLabourer:
                 f"Current Step Focus: {state.get('current_reasoning') or task.instruction}\n\n"
                 f"Prior Observations:\n{_format_observations_block(observations)}"
             )
+            retrieved_images = await resolve_retrieved_chunk_images(
+                chunks,
+                existing_images=task.inline_images,
+            )
+            combined_images = [*task.inline_images, *retrieved_images]
             comp = await worker._act_llm(
                 messages=[
                     {"role": "system", "content": "\n\n".join(sys_parts)},
-                    {"role": "user", "content": user_prompt},
+                    {
+                        "role": "user",
+                        "content": build_multimodal_user_content(
+                            user_prompt, combined_images
+                        ),
+                    },
                 ],
                 openai_tools=openai_tools if mcp_client is not None else [],
+                model_name=task.model_name,
             )
 
             choices = getattr(comp, "choices", None) or []
@@ -1156,6 +1185,7 @@ class ChildLabourer:
                 wire_cls=_VerifyWorkWire,
                 fallback_keys_hint="passed, feedback, adjustment_instruction",
                 max_tokens=1024,
+                model_name=task.model_name,
             )
 
             _emit_event(

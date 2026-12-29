@@ -498,6 +498,7 @@ class HILApprovalService:
             custom_instructions=effective_ctx.custom_instructions,
             document_ids=effective_ctx.pinned_document_ids or None,
             allowed_tool_names=allowed_tool_names,
+            model_name=model_name,
             resolved_tools=resolved_tools,
             server_credentials=server_creds,
             approval_required_tools=hil_tools,

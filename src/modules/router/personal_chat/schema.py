@@ -199,6 +199,10 @@ class SnapshotRequest(BaseModel):
         default_factory=list,
         description="Optional fast-extracted inline document context.",
     )
+    model_name: str | None = Field(
+        default=None,
+        description="Optional per-request multimodal LLM model override.",
+    )
 
     @field_validator("query")
     @classmethod
@@ -244,6 +248,14 @@ class Citation(BaseModel):
     chunk_id: UUID | None = Field(
         default=None,
         description="Chunk ID that supported the answer (None for external_url web citations).",
+    )
+    chunk_asset_id: UUID | None = Field(
+        default=None,
+        description="Optional ChunkAsset UUID for extracted image/figure citations.",
+    )
+    image_url: str | None = Field(
+        default=None,
+        description="Optional presigned image URL for extracted document figure citations.",
     )
     document_id: UUID | None = Field(default=None, description="Parent document ID.")
     source: str | None = Field(default=None, description="Document source URI, filename, or URL.")
@@ -336,6 +348,10 @@ class SingleStepRequest(BaseModel):
     allowed_tool_names: set[str] | None = Field(
         default=None,
         description="Optional user policy allowlist intersecting single_step MCP tools.",
+    )
+    model_name: str | None = Field(
+        default=None,
+        description="Optional per-request multimodal LLM model override.",
     )
     resolved_tools: list[ToolCatalogItem | ResolvedToolEntry] | None = Field(
         default=None,
@@ -462,6 +478,10 @@ class MultiStepRequest(BaseModel):
     allowed_tool_names: set[str] | None = Field(
         default=None,
         description="Optional user policy allowlist intersecting multi_step MCP tools.",
+    )
+    model_name: str | None = Field(
+        default=None,
+        description="Optional per-request multimodal LLM model override.",
     )
     resolved_tools: list[ToolCatalogItem | ResolvedToolEntry] | None = Field(
         default=None,
@@ -612,6 +632,10 @@ class RouterDispatchRequest(BaseModel):
     allowed_tool_names: set[str] | None = Field(
         default=None,
         description="Optional user MCP tool policy allowlist.",
+    )
+    model_name: str | None = Field(
+        default=None,
+        description="Optional per-request multimodal LLM model override (forwarded to execution routes).",
     )
     resolved_tools: list[ToolCatalogItem | ResolvedToolEntry] | None = Field(
         default=None,
@@ -778,6 +802,10 @@ class AgenticRequest(BaseModel):
         default=None,
         description="Optional user MCP tool policy allowlist.",
     )
+    model_name: str | None = Field(
+        default=None,
+        description="Optional per-request multimodal LLM model override (forwarded to execution routes).",
+    )
     resolved_tools: list[ToolCatalogItem | ResolvedToolEntry] | None = Field(
         default=None,
         description="Optional post-RBAC tool catalog resolved via MCPRegistryService.resolve_user_tools().",
@@ -810,6 +838,10 @@ class AgenticRequest(BaseModel):
         ge=1.0,
         le=120.0,
         description="Timeout in seconds for a single worker tool call.",
+    )
+    model_name: str | None = Field(
+        default=None,
+        description="Optional per-request multimodal LLM model override.",
     )
     raise_on_connection_error: bool = Field(
         default=True,
@@ -967,6 +999,18 @@ class ChildLabourerInput(BaseModel):
     initial_chunks: list[RetrievedChunk] = Field(
         default_factory=list,
         description="Optional pre-hydrated document chunks seeding this worker.",
+    )
+    inline_images: list[InlineImageAttachment] = Field(
+        default_factory=list,
+        description="Optional direct multimodal images attached to this turn.",
+    )
+    inline_documents: list[InlineDocumentAttachment] = Field(
+        default_factory=list,
+        description="Optional fast-extracted inline document previews attached to this turn.",
+    )
+    model_name: str | None = Field(
+        default=None,
+        description="Optional per-request multimodal LLM model override.",
     )
     enable_hil: bool = Field(
         default=True,

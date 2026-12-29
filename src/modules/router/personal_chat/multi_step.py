@@ -51,6 +51,7 @@ from modules.router.personal_chat.child_labourer import ChildLabourer
 from modules.router.personal_chat.multimodal import (
     build_multimodal_user_content,
     format_inline_documents_section,
+    resolve_retrieved_chunk_images,
 )
 from modules.router.personal_chat.schema import (
     ChildLabourerInput,
@@ -282,6 +283,7 @@ class MultiStepRouter:
         query: str,
         *,
         manifest_block: str = "",
+        model_name: str | None = None,
     ) -> list[str]:
         user_msg = (
             f"{query}\n\n{manifest_block}" if manifest_block else query
@@ -296,7 +298,7 @@ class MultiStepRouter:
         )
         parsed, raw = await parse_structured_completion(
             self.client,
-            model=self.model_name,
+            model=model_name or self.model_name,
             messages=messages,
             response_format=_SubQueryPlanWire,
             fallback_system_instruction=fallback_prompt,
@@ -322,9 +324,10 @@ class MultiStepRouter:
         *,
         messages: list[dict[str, Any]],
         has_images: bool = False,
+        model_name: str | None = None,
     ) -> Any:
         return await self.client.chat.completions.create(
-            model=self.model_name,
+            model=model_name or self.model_name,
             temperature=self.temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,
@@ -439,6 +442,7 @@ class MultiStepRouter:
                 raw_queries = await router._plan_subqueries_llm(
                     req.query,
                     manifest_block=manifest.to_prompt_block(),
+                    model_name=req.model_name,
                 )
                 cleaned = list(
                     dict.fromkeys(
@@ -673,6 +677,9 @@ class MultiStepRouter:
                 memory_context=req.memory_context,
                 custom_instructions=req.custom_instructions,
                 initial_chunks=chunks,
+                inline_images=list(req.inline_images),
+                inline_documents=list(req.inline_documents),
+                model_name=req.model_name,
                 enable_hil=False,  # Multi-step never requires HIL or spawns sub-workers
                 per_step_timeout_sec=req.per_step_timeout_sec,
                 soft_cycle_checkpoint=req.soft_cycle_checkpoint,
@@ -760,6 +767,19 @@ class MultiStepRouter:
                     f"internal IDs, actor names, or raw tool names):\n{labourer_out.blocker_reason}"
                 )
 
+            retrieved_images = await resolve_retrieved_chunk_images(
+                chunks,
+                existing_images=req.inline_images,
+            )
+            combined_images = [*req.inline_images, *retrieved_images]
+            if retrieved_images:
+                fig_labels = ", ".join(img.filename for img in retrieved_images)
+                sys_sections.append(
+                    "### Retrieved Document Figure Image(s)\n"
+                    f"The retrieved document figure(s) ({fig_labels}) are attached visually. "
+                    "Cite their bracket numbers [N] to display them to the user."
+                )
+
             answer_parts: list[str] = []
             try:
                 stream = await router._stream_synthesis_llm(
@@ -768,11 +788,12 @@ class MultiStepRouter:
                         {
                             "role": "user",
                             "content": build_multimodal_user_content(
-                                user_prompt, req.inline_images
+                                user_prompt, combined_images
                             ),
                         },
                     ],
-                    has_images=bool(req.inline_images),
+                    has_images=bool(combined_images),
+                    model_name=req.model_name,
                 )
                 async for chunk in stream:
                     choices = getattr(chunk, "choices", None) or []
@@ -832,7 +853,7 @@ class MultiStepRouter:
                 steps=step_logs,
                 citations=citations,
                 tool_calls=labourer_out.tool_calls,
-                model_name=router.model_name,
+                model_name=req.model_name or router.model_name,
                 latency_ms=(time.perf_counter() - route_start) * 1000,
             )
             writer(

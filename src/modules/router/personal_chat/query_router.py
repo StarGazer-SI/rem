@@ -152,6 +152,7 @@ class QueryRouter:
     def __init__(
         self,
         model_name: str | None = None,
+        execution_model_name: str | None = None,
         temperature: float | None = None,
         max_tokens: int | None = None,
         timeout: float | None = None,
@@ -166,7 +167,14 @@ class QueryRouter:
     ):
         cfg = get_runtime_config()
         qr_cfg = cfg.router_execution.query_router
+        # Classifier uses the fast router model; downstream execution routes MUST use
+        # the primary multimodal LLM (unless explicitly overridden).
         self.model_name = model_name or cfg.models_active.resolved_router_model
+        self.execution_model_name = (
+            execution_model_name
+            or model_name
+            or cfg.models_active.main_llm_model
+        )
         self.temperature = temperature if temperature is not None else qr_cfg.temperature
         self.max_tokens = max_tokens if max_tokens is not None else qr_cfg.max_tokens
         self.timeout = timeout if timeout is not None else qr_cfg.timeout_sec
@@ -188,7 +196,7 @@ class QueryRouter:
     def _get_snapshot_router(self) -> SnapshotRouter:
         if self._snapshot_router is None:
             self._snapshot_router = SnapshotRouter(
-                model_name=self.model_name,
+                model_name=self.execution_model_name,
                 client=self.client,
             )
         return self._snapshot_router
@@ -196,7 +204,7 @@ class QueryRouter:
     def _get_single_step_router(self) -> SingleStepRouter:
         if self._single_step_router is None:
             self._single_step_router = SingleStepRouter(
-                model_name=self.model_name,
+                model_name=self.execution_model_name,
                 client=self.client,
             )
         return self._single_step_router
@@ -204,7 +212,7 @@ class QueryRouter:
     def _get_multi_step_router(self) -> MultiStepRouter:
         if self._multi_step_router is None:
             self._multi_step_router = MultiStepRouter(
-                model_name=self.model_name,
+                model_name=self.execution_model_name,
                 client=self.client,
                 checkpointer=self._checkpointer,
             )
@@ -213,7 +221,7 @@ class QueryRouter:
     def _get_agentic_router(self) -> AgenticRouter:
         if self._agentic_router is None:
             self._agentic_router = AgenticRouter(
-                model_name=self.model_name,
+                model_name=self.execution_model_name,
                 client=self.client,
                 checkpointer=self._checkpointer,
             )
@@ -480,6 +488,7 @@ class QueryRouter:
                 custom_instructions=req.custom_instructions,
                 inline_images=req.inline_images,
                 inline_documents=req.inline_documents,
+                model_name=req.model_name,
             )
 
             done_payload: dict[str, Any] | None = None
@@ -505,6 +514,7 @@ class QueryRouter:
                 allowed_tool_names=req.allowed_tool_names,
                 resolved_tools=req.resolved_tools,
                 server_credentials=req.server_credentials,
+                model_name=req.model_name,
             )
 
             done_payload: dict[str, Any] | None = None
@@ -534,6 +544,7 @@ class QueryRouter:
                 resolved_tools=req.resolved_tools,
                 server_credentials=req.server_credentials,
                 per_step_timeout_sec=req.per_step_timeout_sec,
+                model_name=req.model_name,
             )
 
             done_payload: dict[str, Any] | None = None
@@ -566,6 +577,7 @@ class QueryRouter:
                 checkpoint_state=req.checkpoint_state,
                 hil_decision=req.hil_decision,
                 per_step_timeout_sec=req.per_step_timeout_sec,
+                model_name=req.model_name,
             )
 
             done_payload: dict[str, Any] | None = None
@@ -666,6 +678,7 @@ class QueryRouter:
                 resolved_tools=request.resolved_tools,
                 server_credentials=request.server_credentials,
                 per_step_timeout_sec=request.per_step_timeout_sec,
+                model_name=request.model_name,
             )
             async for event in self._get_multi_step_router().stream(ms_req):
                 yield event
@@ -690,6 +703,7 @@ class QueryRouter:
                 checkpoint_state=request.checkpoint_state,
                 hil_decision=request.hil_decision,
                 per_step_timeout_sec=request.per_step_timeout_sec,
+                model_name=request.model_name,
             )
             async for event in self._get_agentic_router().stream(ag_req):
                 yield event

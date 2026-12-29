@@ -724,6 +724,7 @@ class ChatOrchestratorService:
             resolved_tools=resolved_tools,
             server_credentials=server_creds,
             approval_required_tools=hil_tools,
+            model_name=model_name,
         )
 
         handle = self.run_manager.start_run(
@@ -956,6 +957,7 @@ class ChatOrchestratorService:
             resolved_tools=resolved_tools,
             server_credentials=server_creds,
             approval_required_tools=hil_tools,
+            model_name=model_name,
         )
 
         handle = self.run_manager.start_run(
@@ -1119,6 +1121,7 @@ class ChatOrchestratorService:
             resolved_tools=resolved_tools,
             server_credentials=server_creds,
             approval_required_tools=hil_tools,
+            model_name=model_name,
         )
 
         handle = self.run_manager.start_run(
@@ -1287,6 +1290,7 @@ class ChatOrchestratorService:
             server_credentials=server_creds,
             approval_required_tools=hil_tools,
             checkpoint_state=cp,
+            model_name=model_name,
         )
 
         handle = self.run_manager.start_run(
@@ -1322,15 +1326,16 @@ class ChatOrchestratorService:
         raw_citations: list[dict[str, Any]],
         answer_text: str,
     ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-        """Enrich raw router citations with human filenames, verbatim excerpts, and client SSE dicts.
+        """Enrich raw router citations with human filenames, ChunkAsset links, image URLs, and SSE dicts.
 
         Returns ``(enriched_internal_citations, client_sse_citations)`` using a short-lived DB
-        lookup for Document metadata without holding any session across streaming.
+        lookup for Document & ChunkAsset metadata without holding any session across streaming.
         """
         if not raw_citations:
             return [], []
 
         doc_ids: list[UUID] = []
+        image_chunk_ids: list[UUID] = []
         for c in raw_citations:
             raw_did = c.get("document_id")
             if raw_did:
@@ -1338,22 +1343,83 @@ class ChatOrchestratorService:
                     doc_ids.append(UUID(str(raw_did)))
                 except (ValueError, TypeError):
                     pass
+            raw_type = str(c.get("citation_type") or c.get("chunk_type") or "").lower()
+            raw_cid = c.get("chunk_id") or c.get("qdrant_chunk_id")
+            if raw_cid and raw_type in ("image", "image_asset"):
+                try:
+                    image_chunk_ids.append(UUID(str(raw_cid)))
+                except (ValueError, TypeError):
+                    pass
 
         docs_by_id: dict[UUID, Any] = {}
-        if doc_ids:
+        assets_by_chunk_id: dict[UUID, Any] = {}
+        if doc_ids or image_chunk_ids:
             try:
                 session_factory = self._require_session_factory()
                 async with session_factory() as db:
                     chat_repo = ChatRepository(db=db)
-                    if hasattr(chat_repo, "get_owned_documents_by_ids"):
+                    if doc_ids and hasattr(chat_repo, "get_owned_documents_by_ids"):
                         docs = await chat_repo.get_owned_documents_by_ids(
                             owner_user_id=owner_user_id,
                             document_ids=doc_ids,
                         )
                         docs_by_id = {d.id: d for d in docs}
+                    if image_chunk_ids and hasattr(
+                        chat_repo, "get_owned_chunk_assets_by_chunk_ids"
+                    ):
+                        assets = await chat_repo.get_owned_chunk_assets_by_chunk_ids(
+                            owner_user_id=owner_user_id,
+                            chunk_ids=image_chunk_ids,
+                        )
+                        assets_by_chunk_id = {a.chunk_id: a for a in assets}
             except Exception as exc:
                 logger.warning(
-                    "Citation document metadata hydration skipped ({}: {}).",
+                    "Citation metadata hydration skipped ({}: {}).",
+                    type(exc).__name__,
+                    exc,
+                )
+
+        # Sign presigned download URLs for any image citations missing a hydrated image_url
+        signed_urls_by_chunk_id: dict[UUID, str] = {}
+        to_sign: list[tuple[UUID, str]] = []
+        for c in raw_citations:
+            if c.get("image_url"):
+                continue
+            raw_cid = c.get("chunk_id") or c.get("qdrant_chunk_id")
+            if not raw_cid:
+                continue
+            try:
+                cid_uuid = UUID(str(raw_cid))
+            except (ValueError, TypeError):
+                continue
+            asset = assets_by_chunk_id.get(cid_uuid)
+            storage_key = getattr(asset, "storage_key", None) if asset is not None else None
+            if storage_key:
+                to_sign.append((cid_uuid, storage_key))
+
+        if to_sign:
+            try:
+                s3_svc = getattr(self._attachment_loader, "s3", None)
+                if s3_svc is None:
+                    from database.s3_service import S3StorageService
+
+                    s3_svc = S3StorageService()
+
+                async def _sign_one(cid: UUID, key: str) -> tuple[UUID, str | None]:
+                    try:
+                        url = await s3_svc.generate_download_url(
+                            object_key=key,
+                            expires_in=settings.EXPIRES_IN,
+                        )
+                        return cid, url
+                    except Exception:
+                        return cid, None
+
+                signed = await asyncio.gather(*(_sign_one(cid, key) for cid, key in to_sign))
+                signed_urls_by_chunk_id = {cid: url for cid, url in signed if url}
+            except Exception as exc:
+                logger.warning(
+                    "Citation image URL signing skipped ({}: {}).",
                     type(exc).__name__,
                     exc,
                 )
@@ -1376,6 +1442,38 @@ class ChatOrchestratorService:
                     doc_uuid = None
             doc = docs_by_id.get(doc_uuid) if doc_uuid is not None else None
 
+            chunk_id_val = entry.get("chunk_id") or entry.get("qdrant_chunk_id")
+            chunk_uuid: UUID | None = None
+            if chunk_id_val is not None:
+                try:
+                    chunk_uuid = UUID(str(chunk_id_val))
+                except (ValueError, TypeError):
+                    chunk_uuid = None
+            chunk_asset = (
+                assets_by_chunk_id.get(chunk_uuid) if chunk_uuid is not None else None
+            )
+
+            raw_type = str(
+                entry.get("citation_type") or entry.get("chunk_type") or "text_chunk"
+            ).lower()
+            if raw_type in ("image", "image_asset") or chunk_asset is not None:
+                normalized_type = "image_asset"
+            elif raw_type in ("table", "tabular_sql", "duckdb_sql", "sql"):
+                normalized_type = "tabular_sql"
+            elif raw_type in ("url", "external_url", "web"):
+                normalized_type = "external_url"
+            else:
+                normalized_type = raw_type or "text_chunk"
+
+            chunk_asset_id = (
+                getattr(chunk_asset, "id", None)
+                if chunk_asset is not None
+                else entry.get("chunk_asset_id")
+            )
+            image_url = entry.get("image_url") or (
+                signed_urls_by_chunk_id.get(chunk_uuid) if chunk_uuid is not None else None
+            )
+
             doc_filename = (
                 getattr(doc, "filename", None)
                 if doc is not None
@@ -1387,8 +1485,15 @@ class ChatOrchestratorService:
             excerpt = str(entry.get("excerpt") or "").strip()[:2000] or None
             page_num = entry.get("page") if entry.get("page") is not None else entry.get("page_number")
             bbox = entry.get("bbox") if isinstance(entry.get("bbox"), list) else None
+            if bbox is None and chunk_asset is not None:
+                raw_bbox = getattr(chunk_asset, "bbox", None)
+                if raw_bbox:
+                    bbox = list(raw_bbox)
             cited_in_answer = (cit_idx in cited_indices) if cited_indices else True
 
+            entry["citation_type"] = normalized_type
+            entry["chunk_asset_id"] = chunk_asset_id
+            entry["image_url"] = image_url
             entry["document_filename"] = doc_filename
             entry["file_type"] = file_type
             entry["mime_type"] = mime_type
@@ -1398,11 +1503,9 @@ class ChatOrchestratorService:
             entry["cited_in_answer"] = cited_in_answer
             enriched_internal.append(entry)
 
-            chunk_id_val = entry.get("chunk_id") or entry.get("qdrant_chunk_id")
             external_url = entry.get("external_url") or (
                 entry.get("source")
-                if str(entry.get("citation_type") or entry.get("chunk_type") or "").lower()
-                in ("external_url", "url", "web")
+                if normalized_type == "external_url"
                 else None
             )
             source_title = entry.get("source_title")
@@ -1411,11 +1514,12 @@ class ChatOrchestratorService:
             client_sse.append(
                 {
                     "citationIndex": cit_idx,
-                    "citationType": str(entry.get("citation_type") or entry.get("chunk_type") or "text_chunk"),
+                    "citationType": normalized_type,
                     "documentId": str(doc_uuid) if doc_uuid is not None else None,
                     "documentFilename": doc_filename,
                     "fileType": file_type,
                     "mimeType": mime_type,
+                    "chunkAssetId": str(chunk_asset_id) if chunk_asset_id is not None else None,
                     "qdrantChunkId": str(chunk_id_val) if chunk_id_val is not None else None,
                     "pageNumber": page_num,
                     "sectionPath": section_path,
@@ -1424,6 +1528,7 @@ class ChatOrchestratorService:
                     "bbox": bbox,
                     "citedInAnswer": cited_in_answer,
                     "relevanceScore": entry.get("score") if entry.get("score") is not None else entry.get("relevance_score"),
+                    "imageUrl": image_url,
                     "externalUrl": external_url,
                     "sourceTitle": source_title,
                 }

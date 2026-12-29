@@ -212,24 +212,16 @@ class BaseChunker(ABC):
                 context_hint += f"\nCaption: {caption}"
                 
             image_prompt = (
-                            f"{context_hint}\n\n"
-                            "Write a retrieval description of this figure; it will be embedded for semantic search. "
-                            "Transcribe the visible title, axis/column labels, legend entries, entities, and key values with units exactly as shown, and end with the main takeaway. "
-                            "Use 3-5 sentences of plain text, dense with specific keywords. "
-                            "Describe only what is visible: never guess or invent text, numbers or content, and skip anything unreadable. "
-                            "Output only the description: no preamble, no closing remarks, no markdown, no bullets, and never begin with 'This figure/image/chart shows'. "
-                            "Bad: 'This figure is a system architecture flowchart describing a ...'"
-                            "Good: 'Schema-Aware Chunking pipeline for processing unstructured...'"
-                        ) if image_from_pdf else (
-                            f"{context_hint}\n\n"
-                            "Write a retrieval description of this figure; it will be embedded for semantic search. "
-                            "Transcribe the visible title, axis/column labels, legend entries, entities, and key values with units exactly as shown, and end with the main takeaway. "
-                            "Use 3-5 sentences of plain text, dense with specific keywords. "
-                            "Describe only what is visible: never guess or invent text or numbers, and skip anything unreadable. "
-                            "Output only the description: no preamble, no closing remarks, no markdown, no bullets, and never begin with 'This figure/image/chart shows'. "
-                            "Bad: 'This figure is a chart that statistically the distribution...' "
-                            "Good: 'The statistical distribution of funds...'"
-                        )
+                f"{context_hint}\n\n"
+                "Create a high-precision retrieval transcription and description of this figure for semantic and keyword search.\n"
+                "1. Transcribe ALL legible text visible inside the image verbatim (titles, headings, subtitles, "
+                "axis labels, tick values, legend entries, table headers and cells, diagram box/node labels, "
+                "arrow/connector labels, code snippets, callouts, footnotes, and numeric values with units).\n"
+                "2. Briefly explain the visual layout, relationships, flow, or main takeaway.\n"
+                "Rules: Output plain text only (no markdown code fences, no preamble, no closing remarks, "
+                "never begin with 'This figure/image/chart shows'). Describe only what is strictly visible—"
+                "never invent or guess unreadable text or numbers."
+            )
 
             async with sem:
                 try:
@@ -275,6 +267,18 @@ class BaseChunker(ABC):
                         exc,
                     )
                     raise
+                except Exception as exc:
+                    logger.warning(
+                        "Image transcription failed for asset '{}', falling back to caption ({}: {}).",
+                        chunk.asset_metadata.asset_id if chunk.asset_metadata else chunk.id,
+                        type(exc).__name__,
+                        exc,
+                    )
+                    if caption:
+                        chunk.content = caption
+                        parts = [p for p in (chunk.metadata.path, caption) if p]
+                        chunk.embed_text = "\n".join(parts)
+                    return chunk, img
 
         try:
             res = await asyncio.gather(*(_enrich(task) for task in image_tasks))

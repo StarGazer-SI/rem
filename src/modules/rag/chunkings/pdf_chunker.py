@@ -182,12 +182,18 @@ class PDFChunker(BaseChunker):
                 source=doc_source,
                 asset_counter=asset_counter,
                 content_hash=content_hash,
+                existing_chunks=chunks,
             )
             if image_tasks:
                 image_pairs = self.run_async(
                     self.describe_image_chunks(image_tasks, image_from_pdf=True)
                 )
-                chunks.extend(img_chunk for img_chunk, _ in image_pairs)
+                # Remove duplicate un-transcribed placeholder image chunks emitted by HybridChunker
+                # so the VLM-transcribed chunks (with S3 asset_key & full text) are never displaced.
+                chunks = self._merge_described_image_chunks(
+                    base_chunks=chunks,
+                    described_image_chunks=[img_chunk for img_chunk, _ in image_pairs],
+                )
 
         return ChunkResult(chunks=chunks, image_assets=image_pairs)
 
@@ -275,9 +281,36 @@ class PDFChunker(BaseChunker):
         source: str,
         asset_counter: int,
         content_hash: str | None = None,
+        existing_chunks: list[DocumentChunk] | None = None,
     ) -> tuple[list[ImageTask], int]:
-        """Extract meaningful cropped PIL images from Docling JSON docs into ImageTasks."""
+        """Extract meaningful cropped PIL images from Docling JSON docs into ImageTasks.
+
+        Enriches each extracted picture chunk with surrounding section heading path,
+        page-level context hint, and neighbor links from ``existing_chunks`` so retrieval,
+        manifests, and ``expand_chunk_context`` seamlessly reach image transcriptions.
+        """
         image_tasks: list[ImageTask] = []
+        base_chunks = list(existing_chunks or [])
+
+        # Index nearest heading/text context per page from parsed text/table chunks
+        page_paths: dict[int, str] = {}
+        page_snippets: dict[int, str] = {}
+        placeholder_by_page: dict[int, list[DocumentChunk]] = {}
+        for ch in base_chunks:
+            pg = ch.metadata.page
+            if ch.type == "image":
+                if pg is not None:
+                    placeholder_by_page.setdefault(pg, []).append(ch)
+                continue
+            if pg is not None:
+                if ch.metadata.path and pg not in page_paths:
+                    page_paths[pg] = ch.metadata.path
+                snippet = (ch.content or "").strip()
+                if snippet and pg not in page_snippets:
+                    page_snippets[pg] = snippet[:300]
+
+        consumed_placeholders: set[UUID] = set()
+        page_fig_counter: dict[int | None, int] = {}
 
         for li_doc in docs:
             dl_doc = DoclingDocument.model_validate_json(li_doc.get_content())
@@ -308,18 +341,59 @@ class PDFChunker(BaseChunker):
                         ]
 
                 caption = pic.caption_text(dl_doc).strip() or None
+                page_fig_counter[page] = page_fig_counter.get(page, 0) + 1
+                fig_num = page_fig_counter[page]
+
+                matched_placeholder = self._match_placeholder_image_chunk(
+                    page=page,
+                    bbox=bbox,
+                    placeholders=placeholder_by_page.get(page, []) if page is not None else [],
+                    consumed=consumed_placeholders,
+                )
+
+                inherited_path: str | None = None
+                prev_id: UUID | None = None
+                next_id: UUID | None = None
+                chunk_id = uuid4()
+                if matched_placeholder is not None:
+                    consumed_placeholders.add(matched_placeholder.id)
+                    chunk_id = matched_placeholder.id
+                    inherited_path = matched_placeholder.metadata.path
+                    prev_id = matched_placeholder.metadata.prev_id
+                    next_id = matched_placeholder.metadata.next_id
+                    if not caption and matched_placeholder.content:
+                        caption = matched_placeholder.content.strip() or None
+
+                if not inherited_path:
+                    page_heading = page_paths.get(page) if page is not None else None
+                    if page_heading:
+                        inherited_path = f"{page_heading} > Figure {fig_num}"
+                    elif page is not None:
+                        inherited_path = f"Page {page} > Figure {fig_num}"
+                    else:
+                        inherited_path = f"Figure {fig_num}"
+
+                context_parts = [f"Section: {inherited_path}"]
+                if page is not None:
+                    context_parts.append(f"Page: {page}")
+                    if page in page_snippets:
+                        context_parts.append(f"Surrounding page text: {page_snippets[page]}")
+                context_hint = "\n".join(context_parts)
+
                 asset_counter += 1
                 img_chunk = DocumentChunk(
                     document_id=document_id,
-                    id=uuid4(),
+                    id=chunk_id,
                     type="image",
-                    embed_text=caption,
+                    embed_text="\n".join(p for p in (inherited_path, caption) if p) or None,
                     content=caption,
                     metadata=DocumentMetadata(
                         source=source,
                         page=page,
-                        path=None,
+                        path=inherited_path,
                         parent_id=parent_id,
+                        prev_id=prev_id,
+                        next_id=next_id,
                         content_hash=doc_hash,
                     ),
                     asset_metadata=AssetMetadata(
@@ -337,10 +411,85 @@ class PDFChunker(BaseChunker):
                         chunk=img_chunk,
                         image=pil_img,
                         caption=caption,
+                        context_hint=context_hint,
                     )
                 )
 
         return image_tasks, asset_counter
+
+    @staticmethod
+    def _match_placeholder_image_chunk(
+        *,
+        page: int | None,
+        bbox: list[int],
+        placeholders: list[DocumentChunk],
+        consumed: set[UUID],
+    ) -> DocumentChunk | None:
+        """Match an extracted Docling picture to its HybridChunker placeholder chunk on the same page."""
+        available = [ch for ch in placeholders if ch.id not in consumed]
+        if not available:
+            return None
+        if len(bbox) == 4:
+            best: DocumentChunk | None = None
+            best_dist: float | None = None
+            for ch in available:
+                ch_bbox = ch.asset_metadata.bbox if ch.asset_metadata else []
+                if len(ch_bbox) == 4:
+                    dist = sum(abs(a - b) for a, b in zip(bbox, ch_bbox))
+                    if best_dist is None or dist < best_dist:
+                        best_dist = dist
+                        best = ch
+            if best is not None and (best_dist is None or best_dist <= 40):
+                return best
+        return available[0]
+
+    @staticmethod
+    def _merge_described_image_chunks(
+        *,
+        base_chunks: list[DocumentChunk],
+        described_image_chunks: list[DocumentChunk],
+    ) -> list[DocumentChunk]:
+        """Replace HybridChunker placeholder image chunks with VLM-transcribed chunks and link neighbors."""
+        if not described_image_chunks:
+            return base_chunks
+
+        described_by_id = {ch.id: ch for ch in described_image_chunks}
+        described_pages = {ch.metadata.page for ch in described_image_chunks if ch.metadata.page is not None}
+        merged: list[DocumentChunk] = []
+        placed_ids: set[UUID] = set()
+
+        for ch in base_chunks:
+            if ch.id in described_by_id:
+                merged.append(described_by_id[ch.id])
+                placed_ids.add(ch.id)
+                continue
+            # Drop un-transcribed HybridChunker image placeholders on pages where we extracted VLM images
+            if (
+                ch.type == "image"
+                and (ch.asset_metadata is None or not ch.asset_metadata.asset_key)
+                and (ch.metadata.page in described_pages or not (ch.content or "").strip())
+            ):
+                continue
+            merged.append(ch)
+
+        # Append any remaining described image chunks and link them to nearest same-page text chunk
+        last_chunk_by_page: dict[int, DocumentChunk] = {}
+        for ch in merged:
+            if ch.metadata.page is not None and ch.type != "image":
+                last_chunk_by_page[ch.metadata.page] = ch
+
+        for img_ch in described_image_chunks:
+            if img_ch.id in placed_ids:
+                continue
+            pg = img_ch.metadata.page
+            if img_ch.metadata.prev_id is None and pg is not None and pg in last_chunk_by_page:
+                neighbor = last_chunk_by_page[pg]
+                img_ch.metadata.prev_id = neighbor.id
+                if neighbor.metadata.next_id is None:
+                    neighbor.metadata.next_id = img_ch.id
+            merged.append(img_ch)
+
+        return merged
 
 
     def _resolve_chunk_type(self, doc_items: list[dict[str, Any]]) -> str:
