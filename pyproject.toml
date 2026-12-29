@@ -48,6 +48,8 @@ dependencies = [
     "sqlalchemy[asyncio]>=2.1.9",
     "sqlglot>=30.39.0",
     "tabulate>=0.10.0",
+    "torch",
+    "torchvision",
     "tree-sitter-language-pack>=1.28.0",
     "uuid6>=2025.0.1",
     "uvicorn[standard]>=0.55.0",
@@ -57,6 +59,19 @@ dependencies = [
 dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cpu", marker = "sys_platform == 'linux'" },
+]
+torchvision = [
+    { index = "pytorch-cpu", marker = "sys_platform == 'linux'" },
 ]
 
 [tool.pytest.ini_options]

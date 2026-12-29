@@ -131,6 +131,7 @@ services:
       RUN_MIGRATIONS_ON_START: ${RUN_MIGRATIONS_ON_START:-true}
     volumes:
       - p6_duckdb_data:/app/data
+      - p6_model_cache:/app/.cache
     ports:
       - "${API_PORT:-8000}:8000"
     depends_on:
@@ -190,6 +191,7 @@ volumes:
   p6_qdrant_data:
   p6_minio_data:
   p6_duckdb_data:
+  p6_model_cache:
   p6_ollama_data:
 
 networks:

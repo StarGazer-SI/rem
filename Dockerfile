@@ -44,6 +44,11 @@ RUN groupadd --system appgroup \
         /app/.cache/fastembed \
         /app/.cache/tiktoken \
         /app/.cache/docling \
+        /app/.cache/xdg \
+        /app/.cache/torch \
+        /app/preloaded_models/fastembed \
+        /app/preloaded_models/tiktoken \
+        /app/preloaded_models/docling \
     && chown -R appuser:appgroup /app /workspace
 
 # Copy built virtualenv first (changes ONLY when pyproject.toml / uv.lock change)
@@ -59,7 +64,9 @@ ENV PATH="/app/.venv/bin:$PATH" \
     RUN_MIGRATIONS_ON_START="true" \
     HF_HOME="/app/.cache/huggingface" \
     FASTEMBED_CACHE_PATH="/app/.cache/fastembed" \
-    TIKTOKEN_CACHE_DIR="/app/.cache/tiktoken"
+    TIKTOKEN_CACHE_DIR="/app/.cache/tiktoken" \
+    XDG_CACHE_HOME="/app/.cache/xdg" \
+    TORCH_HOME="/app/.cache/torch"
 
 USER appuser
 
@@ -68,9 +75,11 @@ RUN if [ "$PRELOAD_DUCKDB_HTTPFS" = "true" ]; then \
         python -c "import duckdb; c = duckdb.connect(':memory:'); c.execute('INSTALL httpfs'); c.close()"; \
     fi
 
-# Optional air-gapped build hook: bake tiktoken + FastEmbed BM25 + Docling artifacts BEFORE copying app source
+# Optional air-gapped build hook: bake tiktoken + FastEmbed BM25 + Docling artifacts into /app/preloaded_models
+# so mounting a persistent volume on /app/.cache never shadows baked offline artifacts (entrypoint.sh seeds missing files).
 RUN if [ "$PRELOAD_MODELS" = "true" ]; then \
-        python -c "from pathlib import Path; import tiktoken; tiktoken.get_encoding('cl100k_base'); from fastembed.sparse.sparse_text_embedding import SparseTextEmbedding; SparseTextEmbedding(model_name='Qdrant/bm25', cache_dir='/app/.cache/fastembed'); from docling.utils.model_downloader import download_models; download_models(output_dir=Path('/app/.cache/docling'))"; \
+        TIKTOKEN_CACHE_DIR="/app/preloaded_models/tiktoken" \
+        python -c "from pathlib import Path; import tiktoken; tiktoken.get_encoding('cl100k_base'); from fastembed.sparse.sparse_text_embedding import SparseTextEmbedding; SparseTextEmbedding(model_name='Qdrant/bm25', cache_dir='/app/preloaded_models/fastembed'); from docling.utils.model_downloader import download_models; download_models(output_dir=Path('/app/preloaded_models/docling'))"; \
     fi
 
 # Copy frequently-changing application files LAST so edits only invalidate tiny layers

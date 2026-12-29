@@ -6,6 +6,16 @@ HOST="${HOST:-0.0.0.0}"
 PORT="${PORT:-8000}"
 WORKERS="${WORKERS:-1}"
 
+# Ensure persistent runtime cache subdirectories exist and seed any offline-baked models without overwriting cached downloads
+mkdir -p /app/.cache/huggingface /app/.cache/fastembed /app/.cache/tiktoken /app/.cache/docling /app/.cache/xdg /app/.cache/torch
+if [ -d /app/preloaded_models ]; then
+    for sub in docling fastembed tiktoken; do
+        if [ -d "/app/preloaded_models/$sub" ] && [ -n "$(ls -A "/app/preloaded_models/$sub" 2>/dev/null)" ]; then
+            cp -rn "/app/preloaded_models/$sub/." "/app/.cache/$sub/" 2>/dev/null || true
+        fi
+    done
+fi
+
 if [ "$RUN_MIGRATIONS_ON_START" = "true" ] || [ "$RUN_MIGRATIONS_ON_START" = "1" ]; then
     echo "Running Alembic database migrations..."
     alembic upgrade head
