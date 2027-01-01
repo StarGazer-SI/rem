@@ -11,7 +11,9 @@ import pytest
 
 from exceptions.app_exception import ForbiddenException
 from modules.workspace.model import (
+    ALL_WORKSPACE_PERMISSIONS,
     ChannelAIMode,
+    ChannelType,
     ChannelVisibility,
     WorkspaceHILStatus,
     WorkspaceRole,
@@ -130,6 +132,7 @@ async def test_hil_decision_enforces_assigned_user_or_admin_only() -> None:
     svc.repo.get_membership = AsyncMock(  # type: ignore[method-assign]
         return_value=SimpleNamespace(user_id=other_member, role=WorkspaceRole.MEMBER)
     )
+    svc.repo.resolve_effective_permissions = AsyncMock(return_value=(set(), []))  # type: ignore[method-assign]
     svc.repo.get_hil_approval = AsyncMock(return_value=_make_approval())  # type: ignore[method-assign]
 
     with pytest.raises(ForbiddenException) as exc_info:
@@ -147,6 +150,7 @@ async def test_hil_decision_enforces_assigned_user_or_admin_only() -> None:
     svc.repo.get_membership = AsyncMock(  # type: ignore[method-assign]
         return_value=SimpleNamespace(user_id=assigned_user, role=WorkspaceRole.MEMBER)
     )
+    svc.repo.resolve_effective_permissions = AsyncMock(return_value=(set(), []))  # type: ignore[method-assign]
     svc.repo.get_hil_approval = AsyncMock(return_value=approval_for_assignee)  # type: ignore[method-assign]
     svc.repo.get_agent_run = AsyncMock(return_value=None)  # type: ignore[method-assign]
     svc.repo.get_channel = AsyncMock(return_value=None)  # type: ignore[method-assign]
@@ -165,6 +169,9 @@ async def test_hil_decision_enforces_assigned_user_or_admin_only() -> None:
     approval_for_admin = _make_approval()
     svc.repo.get_membership = AsyncMock(  # type: ignore[method-assign]
         return_value=SimpleNamespace(user_id=admin_user, role=WorkspaceRole.ADMIN)
+    )
+    svc.repo.resolve_effective_permissions = AsyncMock(  # type: ignore[method-assign]
+        return_value=(set(ALL_WORKSPACE_PERMISSIONS), [])
     )
     svc.repo.get_hil_approval = AsyncMock(return_value=approval_for_admin)  # type: ignore[method-assign]
 
@@ -190,6 +197,7 @@ async def test_private_channel_access_control() -> None:
         id=channel_id,
         workspace_id=ws_id,
         name="exec-ops",
+        channel_type=ChannelType.TEXT,
         visibility=ChannelVisibility.PRIVATE,
         ai_mode=ChannelAIMode.MENTION_ONLY,
     )
@@ -197,6 +205,8 @@ async def test_private_channel_access_control() -> None:
     fake_db = SimpleNamespace(commit=AsyncMock(), refresh=AsyncMock())
     svc = WorkspaceService(db=fake_db)  # type: ignore[arg-type]
     svc.repo.get_channel = AsyncMock(return_value=private_channel)  # type: ignore[method-assign]
+    svc.repo.resolve_effective_permissions = AsyncMock(return_value=(set(), []))  # type: ignore[method-assign]
+    svc.repo.has_channel_role_access = AsyncMock(return_value=False)  # type: ignore[method-assign]
 
     # Non-invited regular member is denied
     svc.repo.get_membership = AsyncMock(  # type: ignore[method-assign]

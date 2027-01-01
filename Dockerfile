@@ -25,6 +25,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 FROM python:3.13-slim AS runtime
 
 ARG PRELOAD_MODELS=false
+ARG PRELOAD_CLASSIFIER_MODEL=true
+ARG WORKSPACE_CLASSIFIER_MODEL_NAME="MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli"
 ARG PRELOAD_DUCKDB_HTTPFS=true
 
 WORKDIR /app
@@ -47,6 +49,7 @@ RUN groupadd --system appgroup \
         /app/.cache/xdg \
         /app/.cache/torch \
         /app/preloaded_models/fastembed \
+        /app/preloaded_models/huggingface \
         /app/preloaded_models/tiktoken \
         /app/preloaded_models/docling \
     && chown -R appuser:appgroup /app /workspace
@@ -66,13 +69,21 @@ ENV PATH="/app/.venv/bin:$PATH" \
     FASTEMBED_CACHE_PATH="/app/.cache/fastembed" \
     TIKTOKEN_CACHE_DIR="/app/.cache/tiktoken" \
     XDG_CACHE_HOME="/app/.cache/xdg" \
-    TORCH_HOME="/app/.cache/torch"
+    TORCH_HOME="/app/.cache/torch" \
+    WORKSPACE_CLASSIFIER_MODEL_NAME="${WORKSPACE_CLASSIFIER_MODEL_NAME}"
 
 USER appuser
 
 # Preload DuckDB httpfs extension BEFORE copying app source so src/ edits keep this layer cached
 RUN if [ "$PRELOAD_DUCKDB_HTTPFS" = "true" ]; then \
         python -c "import duckdb; c = duckdb.connect(':memory:'); c.execute('INSTALL httpfs'); c.close()"; \
+    fi
+
+# Bake the local Workspace zero-shot NLI classifier model (DeBERTa-v3) into /app/preloaded_models/huggingface
+# so the container runs locally with zero runtime download latency (entrypoint.sh seeds it into /app/.cache/huggingface).
+RUN if [ "$PRELOAD_CLASSIFIER_MODEL" = "true" ] || [ "$PRELOAD_MODELS" = "true" ]; then \
+        HF_HOME="/app/preloaded_models/huggingface" \
+        python -c "import os; from transformers import AutoModelForSequenceClassification, AutoTokenizer; m = os.environ['WORKSPACE_CLASSIFIER_MODEL_NAME']; AutoTokenizer.from_pretrained(m); AutoModelForSequenceClassification.from_pretrained(m)"; \
     fi
 
 # Optional air-gapped build hook: bake tiktoken + FastEmbed BM25 + Docling artifacts into /app/preloaded_models

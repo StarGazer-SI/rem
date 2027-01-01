@@ -109,16 +109,25 @@ def _load_zero_shot_pipeline(
             return None, device_label
 
         try:
-            from transformers import pipeline
+            from transformers import (
+                AutoModelForSequenceClassification,
+                AutoTokenizer,
+                pipeline,
+            )
 
-            kwargs: dict[str, Any] = {
-                "task": "zero-shot-classification",
-                "model": model_name,
-                "device": device_idx,
-            }
-            if settings.WORKSPACE_CLASSIFIER_LOCAL_FILES_ONLY:
-                kwargs["model_kwargs"] = {"local_files_only": True}
-            clf = pipeline(**kwargs)
+            local_only = bool(settings.WORKSPACE_CLASSIFIER_LOCAL_FILES_ONLY)
+            tokenizer = AutoTokenizer.from_pretrained(
+                model_name, local_files_only=local_only
+            )
+            model = AutoModelForSequenceClassification.from_pretrained(
+                model_name, local_files_only=local_only
+            )
+            clf = pipeline(
+                task="zero-shot-classification",
+                model=model,
+                tokenizer=tokenizer,
+                device=device_idx,
+            )
             _pipeline_cache[cache_key] = clf
             logger.info(
                 "Loaded zero-shot classifier model='{}' on device='{}'.",

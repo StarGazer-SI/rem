@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from datetime import datetime, timedelta, timezone
+import re
 import time
 from typing import Any
 from uuid import UUID
@@ -12,9 +13,12 @@ from fastapi import Depends
 from loguru import logger
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from base.postgres_base import generate_uuid
 from clients.langgraph_checkpointer import get_langgraph_checkpointer
 from clients.postgres_client import postgres_session
+from clients.s3_client import s3_client, s3_presigner_client
 from core.runtime_config import get_runtime_config
+from core.settings import settings
 from database.db_session import get_async_db
 from exceptions.app_exception import (
     BadRequestException,
@@ -24,6 +28,7 @@ from exceptions.app_exception import (
 from modules.model_memory.workspace_chat.memory_control import (
     build_workspace_zone1_memory_prefix,
 )
+from modules.model_memory.workspace_chat.model import WorkspaceMemory
 from modules.model_memory.workspace_chat.service import (
     WorkspaceMemoryService,
     get_workspace_memory_service,
@@ -40,15 +45,17 @@ from modules.router.workspace_chat.engagement_gate import (
 from modules.router.workspace_chat.query_router import WorkspaceQueryRouter
 from modules.workspace.model import (
     ChannelAIMode,
+    ChannelType,
     ChannelVisibility,
-    Workspace,
     WorkspaceChannel,
-    WorkspaceHILApproval,
     WorkspaceHILStatus,
     WorkspaceMember,
     WorkspaceMessage,
+    WorkspaceMessageAttachment,
+    WorkspaceMessageReaction,
     WorkspaceMessageSenderType,
     WorkspaceMessageStatus,
+    WorkspacePermission,
     WorkspaceRole,
     WorkspaceRunStatus,
     WorkspaceThread,
@@ -57,21 +64,31 @@ from modules.workspace.realtime import (
     WorkspaceRealtimeHub,
     workspace_realtime_hub,
 )
-from modules.workspace.repository import WorkspaceRepository
+from modules.workspace.repository import WorkspaceRepository, build_dm_key
 from modules.workspace.schema import (
     AddChannelMemberRequest,
     AddWorkspaceMemberRequest,
+    ChannelReadStateResponse,
     CreateChannelRequest,
+    CreateDMChannelRequest,
     CreateThreadRequest,
     CreateWorkspaceRequest,
     DecideWorkspaceHILRequest,
+    EditWorkspaceMessageRequest,
+    MarkChannelReadRequest,
+    MessageReactionSummaryItem,
     SendWorkspaceMessageRequest,
+    ToggleReactionRequest,
+    ToggleReactionResponse,
     UpdateChannelRequest,
+    UpdateThreadRequest,
     UpdateWorkspaceMemberRoleRequest,
     UpdateWorkspaceRequest,
+    WorkspaceChannelCategoryItem,
     WorkspaceChannelDetailResponse,
     WorkspaceChannelItem,
     WorkspaceChannelListResponse,
+    WorkspaceCustomRoleItem,
     WorkspaceDetailResponse,
     WorkspaceHILApprovalItem,
     WorkspaceHILDetailResponse,
@@ -80,17 +97,26 @@ from modules.workspace.schema import (
     WorkspaceListResponse,
     WorkspaceMemberItem,
     WorkspaceMemberListResponse,
+    WorkspaceMessageAttachmentItem,
+    WorkspaceMessageAttachmentResponse,
+    WorkspaceMessageDetailResponse,
     WorkspaceMessageItem,
     WorkspaceMessageListResponse,
+    WorkspacePinnedMessageListResponse,
     WorkspaceSendMessageResponse,
     WorkspaceThreadDetailResponse,
     WorkspaceThreadItem,
     WorkspaceThreadListResponse,
+    WorkspaceUserSidebarPreferenceItem,
 )
 from shares.route_enums import PipelineRoute
 from utils.schema_response import SchemaResponseDetails
+from utils.tokenizer import count_tokens
 
 SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
+
+_SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
 
 
 def _is_admin_or_owner(role: WorkspaceRole) -> bool:
@@ -98,7 +124,7 @@ def _is_admin_or_owner(role: WorkspaceRole) -> bool:
 
 
 class WorkspaceService:
-    """Core service for Discord-style Workspaces, channels, threads, WS broadcasts, and serialized AI runs."""
+    """Core service for Rem Workspaces: channels, DMs, threads, social chat, WS broadcasts, and serialized AI runs."""
 
     def __init__(
         self,
@@ -115,7 +141,6 @@ class WorkspaceService:
         self._query_router = query_router
         self._realtime_hub = realtime_hub or workspace_realtime_hub
         self._session_factory = session_factory
-        self._background_tasks: set[asyncio.Task[Any]] = set()
 
     def _get_memory_service(self) -> WorkspaceMemoryService:
         if self._memory_service is None:
@@ -138,8 +163,8 @@ class WorkspaceService:
 
     def _spawn_background(self, coro: Any) -> asyncio.Task[Any]:
         task = asyncio.create_task(coro)
-        self._background_tasks.add(task)
-        task.add_done_callback(self._background_tasks.discard)
+        _BACKGROUND_TASKS.add(task)
+        task.add_done_callback(_BACKGROUND_TASKS.discard)
         return task
 
     # ------------------------------------------------------------------
@@ -152,6 +177,7 @@ class WorkspaceService:
         workspace_id: UUID,
         user_id: UUID,
         require_admin: bool = False,
+        required_permission: WorkspacePermission | None = None,
     ) -> WorkspaceMember:
         member = await self.repo.get_membership(workspace_id, user_id)
         if member is None:
@@ -164,6 +190,15 @@ class WorkspaceService:
                 message="Workspace admin or owner privileges are required.",
                 error_code="WORKSPACE_ADMIN_REQUIRED",
             )
+        if required_permission is not None:
+            perms, _ = await self.repo.resolve_effective_permissions(
+                workspace_id=workspace_id, member=member
+            )
+            if required_permission.value not in perms:
+                raise ForbiddenException(
+                    message=f"Missing required workspace permission: '{required_permission.value}'.",
+                    error_code="WORKSPACE_PERMISSION_DENIED",
+                )
         return member
 
     async def require_channel_access(
@@ -180,15 +215,28 @@ class WorkspaceService:
                 message="Workspace channel not found.",
                 error_code="WORKSPACE_CHANNEL_NOT_FOUND",
             )
-        if (
-            channel.visibility == ChannelVisibility.PRIVATE
-            and not _is_admin_or_owner(member.role)
-            and not await self.repo.is_channel_member(channel.id, user_id)
-        ):
-            raise ForbiddenException(
-                message="You do not have access to this private channel.",
-                error_code="WORKSPACE_CHANNEL_FORBIDDEN",
-            )
+
+        # DMs are strictly participant-scoped (even Workspace Admins/Owners cannot snoop)
+        if channel.channel_type == ChannelType.DM:
+            if not await self.repo.is_channel_member(channel.id, user_id):
+                raise ForbiddenException(
+                    message="You are not a participant in this direct message.",
+                    error_code="WORKSPACE_DM_FORBIDDEN",
+                )
+            return member, channel
+
+        if channel.visibility == ChannelVisibility.PRIVATE and not _is_admin_or_owner(member.role):
+            is_explicit_member = await self.repo.is_channel_member(channel.id, user_id)
+            if not is_explicit_member:
+                _, role_ids = await self.repo.resolve_effective_permissions(
+                    workspace_id=workspace_id, member=member
+                )
+                has_role_grant = await self.repo.has_channel_role_access(channel.id, role_ids)
+                if not has_role_grant:
+                    raise ForbiddenException(
+                        message="You do not have access to this private channel.",
+                        error_code="WORKSPACE_CHANNEL_FORBIDDEN",
+                    )
         return member, channel
 
     # ------------------------------------------------------------------
@@ -208,7 +256,7 @@ class WorkspaceService:
             default_model=payload.default_model,
             created_by_user_id=user_id,
         )
-        # Provision default #general channel (Discord-style)
+        # Provision default #general channel
         await self.repo.create_channel(
             workspace_id=ws.id,
             name="general",
@@ -218,10 +266,15 @@ class WorkspaceService:
             ai_mode=ChannelAIMode.AUTO_ASSIST,
             created_by_user_id=user_id,
         )
+        perms, _ = await self.repo.resolve_effective_permissions(
+            workspace_id=ws.id, member=owner
+        )
         await self.db.commit()
         await self.db.refresh(ws)
 
-        item = WorkspaceItem.model_validate(ws).model_copy(update={"my_role": owner.role})
+        item = WorkspaceItem.model_validate(ws).model_copy(
+            update={"my_role": owner.role, "my_permissions": sorted(perms)}
+        )
         return WorkspaceDetailResponse(
             workspace=item,
             response_details=SchemaResponseDetails(
@@ -240,10 +293,19 @@ class WorkspaceService:
         rows = await self.repo.list_workspaces_for_user(
             user_id, include_archived=include_archived
         )
-        items = [
-            WorkspaceItem.model_validate(ws).model_copy(update={"my_role": role})
-            for ws, role in rows
-        ]
+        items: list[WorkspaceItem] = []
+        for ws, role in rows:
+            member = await self.repo.get_membership(ws.id, user_id)
+            perms: set[str] = set()
+            if member is not None:
+                perms, _ = await self.repo.resolve_effective_permissions(
+                    workspace_id=ws.id, member=member
+                )
+            items.append(
+                WorkspaceItem.model_validate(ws).model_copy(
+                    update={"my_role": role, "my_permissions": sorted(perms)}
+                )
+            )
         return WorkspaceListResponse(
             items=items,
             response_details=SchemaResponseDetails(
@@ -266,7 +328,12 @@ class WorkspaceService:
                 message="Workspace not found.",
                 error_code="WORKSPACE_NOT_FOUND",
             )
-        item = WorkspaceItem.model_validate(ws).model_copy(update={"my_role": member.role})
+        perms, _ = await self.repo.resolve_effective_permissions(
+            workspace_id=workspace_id, member=member
+        )
+        item = WorkspaceItem.model_validate(ws).model_copy(
+            update={"my_role": member.role, "my_permissions": sorted(perms)}
+        )
         return WorkspaceDetailResponse(
             workspace=item,
             response_details=SchemaResponseDetails(
@@ -286,7 +353,7 @@ class WorkspaceService:
         member = await self.require_membership(
             workspace_id=workspace_id,
             user_id=user_id,
-            require_admin=True,
+            required_permission=WorkspacePermission.MANAGE_WORKSPACE,
         )
         ws = await self.repo.get_workspace_by_id(workspace_id)
         if ws is None:
@@ -302,10 +369,15 @@ class WorkspaceService:
             ws.default_model = payload.default_model
         if payload.is_archived is not None:
             ws.is_archived = payload.is_archived
+        perms, _ = await self.repo.resolve_effective_permissions(
+            workspace_id=workspace_id, member=member
+        )
         await self.db.commit()
         await self.db.refresh(ws)
 
-        item = WorkspaceItem.model_validate(ws).model_copy(update={"my_role": member.role})
+        item = WorkspaceItem.model_validate(ws).model_copy(
+            update={"my_role": member.role, "my_permissions": sorted(perms)}
+        )
         return WorkspaceDetailResponse(
             workspace=item,
             response_details=SchemaResponseDetails(
@@ -324,17 +396,29 @@ class WorkspaceService:
         await self.require_membership(workspace_id=workspace_id, user_id=user_id)
         members = await self.repo.list_members(workspace_id)
         names = await self.repo.resolve_display_names([m.user_id for m in members])
-        items = [
-            WorkspaceMemberItem(
-                id=m.id,
-                workspace_id=m.workspace_id,
-                user_id=m.user_id,
-                role=m.role,
-                display_name=names.get(m.user_id),
-                joined_at=m.joined_at,
+        roles_map = await self.repo.get_member_custom_roles_map(
+            workspace_id, [m.id for m in members]
+        )
+        items: list[WorkspaceMemberItem] = []
+        for m in members:
+            eff_perms, _ = await self.repo.resolve_effective_permissions(
+                workspace_id=workspace_id, member=m
             )
-            for m in members
-        ]
+            items.append(
+                WorkspaceMemberItem(
+                    id=m.id,
+                    workspace_id=m.workspace_id,
+                    user_id=m.user_id,
+                    role=m.role,
+                    display_name=names.get(m.user_id),
+                    custom_roles=[
+                        WorkspaceCustomRoleItem.model_validate(r)
+                        for r in roles_map.get(m.id, [])
+                    ],
+                    effective_permissions=sorted(eff_perms),
+                    joined_at=m.joined_at,
+                )
+            )
         return WorkspaceMemberListResponse(
             workspace_id=workspace_id,
             items=items,
@@ -355,13 +439,19 @@ class WorkspaceService:
         await self.require_membership(
             workspace_id=workspace_id,
             user_id=actor_user_id,
-            require_admin=True,
+            required_permission=WorkspacePermission.MANAGE_INVITES,
         )
-        await self.repo.upsert_member(
+        member = await self.repo.upsert_member(
             workspace_id=workspace_id,
             user_id=payload.user_id,
             role=payload.role,
         )
+        if payload.custom_role_ids:
+            await self.repo.set_member_custom_roles(
+                workspace_id=workspace_id,
+                member_id=member.id,
+                role_ids=payload.custom_role_ids,
+            )
         await self.db.commit()
         return await self.list_members(workspace_id=workspace_id, user_id=actor_user_id)
 
@@ -418,7 +508,7 @@ class WorkspaceService:
         return await self.list_members(workspace_id=workspace_id, user_id=actor_user_id)
 
     # ------------------------------------------------------------------
-    # Channels & Threads CRUD
+    # Channels, DMs & Threads CRUD
     # ------------------------------------------------------------------
 
     async def create_channel(
@@ -428,24 +518,120 @@ class WorkspaceService:
         user_id: UUID,
         payload: CreateChannelRequest,
     ) -> WorkspaceChannelDetailResponse:
-        await self.require_membership(workspace_id=workspace_id, user_id=user_id)
+        if payload.channel_type == ChannelType.DM:
+            raise BadRequestException(
+                message="Use the DM endpoint to start direct messages.",
+                error_code="USE_DM_ENDPOINT",
+            )
+        if payload.channel_type == ChannelType.ANNOUNCEMENT:
+            await self.require_membership(
+                workspace_id=workspace_id,
+                user_id=user_id,
+                required_permission=WorkspacePermission.MANAGE_CHANNELS,
+            )
+        else:
+            await self.require_membership(workspace_id=workspace_id, user_id=user_id)
+
+        if payload.category_id is not None:
+            cat = await self.repo.get_category(workspace_id, payload.category_id)
+            if cat is None:
+                raise NotFoundException(
+                    message="Channel category not found.",
+                    error_code="WORKSPACE_CATEGORY_NOT_FOUND",
+                )
+
         channel = await self.repo.create_channel(
             workspace_id=workspace_id,
             name=payload.name,
             description=payload.description,
             custom_instructions=payload.custom_instructions,
+            category_id=payload.category_id,
+            channel_type=payload.channel_type,
             visibility=payload.visibility,
             ai_mode=payload.ai_mode,
+            sort_order=payload.sort_order,
+            available_tags=[t.model_dump() for t in payload.available_tags],
             created_by_user_id=user_id,
             member_user_ids=payload.member_user_ids,
+            allowed_role_ids=payload.allowed_role_ids,
         )
         await self.db.commit()
         await self.db.refresh(channel)
+        role_map = await self.repo.get_channel_role_access_map([channel.id])
+        item = WorkspaceChannelItem.model_validate(channel).model_copy(
+            update={"allowed_role_ids": role_map.get(channel.id, [])}
+        )
         return WorkspaceChannelDetailResponse(
-            channel=WorkspaceChannelItem.model_validate(channel),
+            channel=item,
             response_details=SchemaResponseDetails(
                 status=True,
                 description="Channel created successfully.",
+                count=1,
+            ),
+        )
+
+    async def create_or_get_dm_channel(
+        self,
+        *,
+        workspace_id: UUID,
+        user_id: UUID,
+        payload: CreateDMChannelRequest,
+    ) -> WorkspaceChannelDetailResponse:
+        """Create or reopen a 1-on-1 or Group DM inside a Workspace (AI defaults to mention_only)."""
+        await self.require_membership(workspace_id=workspace_id, user_id=user_id)
+        participants = list(dict.fromkeys([user_id, *payload.participant_user_ids]))
+        if len(participants) < 2:
+            raise BadRequestException(
+                message="A direct message requires at least one other workspace member.",
+                error_code="DM_NEEDS_OTHER_PARTICIPANT",
+            )
+        for pid in participants:
+            if await self.repo.get_membership(workspace_id, pid) is None:
+                raise BadRequestException(
+                    message="All DM participants must be members of this workspace.",
+                    error_code="TARGET_NOT_WORKSPACE_MEMBER",
+                )
+
+        dm_key = build_dm_key(participants)
+        existing = await self.repo.get_dm_channel_by_key(workspace_id, dm_key)
+        names = await self.repo.resolve_display_names(participants)
+
+        if existing is not None:
+            channel = existing
+        else:
+            other_names = [names.get(pid, "Teammate") for pid in participants if pid != user_id]
+            auto_label = (
+                payload.name.strip()[:80]
+                if payload.name and payload.name.strip()
+                else f"dm-{generate_uuid().hex[:8]}"
+            )
+            desc = ", ".join(other_names)[:500] if other_names else "Direct message"
+            channel = await self.repo.create_channel(
+                workspace_id=workspace_id,
+                name=auto_label,
+                description=desc,
+                custom_instructions=None,
+                channel_type=ChannelType.DM,
+                visibility=ChannelVisibility.PRIVATE,
+                ai_mode=ChannelAIMode.MENTION_ONLY,
+                dm_key=dm_key,
+                created_by_user_id=user_id,
+                member_user_ids=participants,
+            )
+            await self.db.commit()
+            await self.db.refresh(channel)
+
+        item = WorkspaceChannelItem.model_validate(channel).model_copy(
+            update={
+                "dm_participant_ids": participants,
+                "dm_participant_names": [names.get(pid, "Teammate") for pid in participants],
+            }
+        )
+        return WorkspaceChannelDetailResponse(
+            channel=item,
+            response_details=SchemaResponseDetails(
+                status=True,
+                description="Direct message channel ready.",
                 count=1,
             ),
         )
@@ -458,20 +644,82 @@ class WorkspaceService:
         include_archived: bool = False,
     ) -> WorkspaceChannelListResponse:
         member = await self.require_membership(workspace_id=workspace_id, user_id=user_id)
+        _, role_ids = await self.repo.resolve_effective_permissions(
+            workspace_id=workspace_id, member=member
+        )
         rows = await self.repo.list_visible_channels(
             workspace_id=workspace_id,
             user_id=user_id,
             is_admin_or_owner=_is_admin_or_owner(member.role),
+            user_role_ids=role_ids,
             include_archived=include_archived,
         )
-        items = [WorkspaceChannelItem.model_validate(c) for c in rows]
+        categories = await self.repo.list_categories(workspace_id)
+        read_map = await self.repo.get_channel_read_states_map(
+            workspace_id=workspace_id, user_id=user_id
+        )
+        role_access_map = await self.repo.get_channel_role_access_map([c.id for c in rows])
+        dm_channels = [c for c in rows if c.channel_type == ChannelType.DM]
+        dm_members_map = await self.repo.get_channel_member_ids_map([c.id for c in dm_channels])
+        all_dm_uids = [uid for uids in dm_members_map.values() for uid in uids]
+        dm_names_map = await self.repo.resolve_display_names(all_dm_uids)
+
+        pref = await self.repo.get_user_sidebar_preference(workspace_id, user_id)
+        pref_item = (
+            WorkspaceUserSidebarPreferenceItem(
+                workspace_id=workspace_id,
+                user_id=user_id,
+                category_order=list(pref.category_order or []),
+                channel_orders=dict(pref.channel_orders or {}),
+                dm_order=list(pref.dm_order or []),
+                collapsed_category_ids=list(pref.collapsed_category_ids or []),
+                has_custom_override=True,
+            )
+            if pref is not None
+            else WorkspaceUserSidebarPreferenceItem(
+                workspace_id=workspace_id,
+                user_id=user_id,
+                has_custom_override=False,
+            )
+        )
+
+        items: list[WorkspaceChannelItem] = []
+        dms: list[WorkspaceChannelItem] = []
+        for c in rows:
+            last_read = read_map.get(c.id, 0)
+            unread = max(0, int(c.turn_counter or 0) - last_read)
+            base_item = WorkspaceChannelItem.model_validate(c).model_copy(
+                update={
+                    "allowed_role_ids": role_access_map.get(c.id, []),
+                    "last_read_turn_index": last_read,
+                    "unread_count": unread,
+                }
+            )
+            if c.channel_type == ChannelType.DM:
+                p_ids = dm_members_map.get(c.id, [])
+                dms.append(
+                    base_item.model_copy(
+                        update={
+                            "dm_participant_ids": p_ids,
+                            "dm_participant_names": [
+                                dm_names_map.get(uid, "Teammate") for uid in p_ids
+                            ],
+                        }
+                    )
+                )
+            else:
+                items.append(base_item)
+
         return WorkspaceChannelListResponse(
             workspace_id=workspace_id,
+            categories=[WorkspaceChannelCategoryItem.model_validate(cat) for cat in categories],
             items=items,
+            dms=dms,
+            sidebar_preference=pref_item,
             response_details=SchemaResponseDetails(
                 status=True,
                 description="Channels retrieved successfully.",
-                count=len(items),
+                count=len(items) + len(dms),
             ),
         )
 
@@ -488,9 +736,16 @@ class WorkspaceService:
             channel_id=channel_id,
             user_id=user_id,
         )
-        if not _is_admin_or_owner(member.role) and channel.created_by_user_id != user_id:
+        perms, _ = await self.repo.resolve_effective_permissions(
+            workspace_id=workspace_id, member=member
+        )
+        can_manage = (
+            WorkspacePermission.MANAGE_CHANNELS.value in perms
+            or channel.created_by_user_id == user_id
+        )
+        if not can_manage:
             raise ForbiddenException(
-                message="Only workspace admins or the channel creator can update channel settings.",
+                message="Only members with manage_channels permission or the channel creator can update channel settings.",
                 error_code="WORKSPACE_CHANNEL_UPDATE_FORBIDDEN",
             )
         if payload.name is not None:
@@ -499,16 +754,30 @@ class WorkspaceService:
             channel.description = payload.description
         if payload.custom_instructions is not None:
             channel.custom_instructions = payload.custom_instructions
+        if payload.clear_category:
+            channel.category_id = None
+        elif payload.category_id is not None:
+            channel.category_id = payload.category_id
+        if payload.channel_type is not None and payload.channel_type != ChannelType.DM:
+            channel.channel_type = payload.channel_type
         if payload.visibility is not None:
             channel.visibility = payload.visibility
         if payload.ai_mode is not None:
             channel.ai_mode = payload.ai_mode
+        if payload.sort_order is not None:
+            channel.sort_order = payload.sort_order
+        if payload.available_tags is not None:
+            channel.available_tags = [t.model_dump() for t in payload.available_tags]
         if payload.is_archived is not None:
             channel.is_archived = payload.is_archived
         await self.db.commit()
         await self.db.refresh(channel)
+        role_map = await self.repo.get_channel_role_access_map([channel.id])
+        item = WorkspaceChannelItem.model_validate(channel).model_copy(
+            update={"allowed_role_ids": role_map.get(channel.id, [])}
+        )
         return WorkspaceChannelDetailResponse(
-            channel=WorkspaceChannelItem.model_validate(channel),
+            channel=item,
             response_details=SchemaResponseDetails(
                 status=True,
                 description="Channel updated successfully.",
@@ -529,9 +798,15 @@ class WorkspaceService:
             channel_id=channel_id,
             user_id=actor_user_id,
         )
-        if not _is_admin_or_owner(member.role) and channel.created_by_user_id != actor_user_id:
+        perms, _ = await self.repo.resolve_effective_permissions(
+            workspace_id=workspace_id, member=member
+        )
+        if (
+            WorkspacePermission.MANAGE_CHANNELS.value not in perms
+            and channel.created_by_user_id != actor_user_id
+        ):
             raise ForbiddenException(
-                message="Only admins or the channel creator can add private channel members.",
+                message="Only admins, manage_channels holders, or the channel creator can add private channel members.",
                 error_code="WORKSPACE_CHANNEL_ADMIN_REQUIRED",
             )
         target_ws_member = await self.repo.get_membership(workspace_id, payload.user_id)
@@ -568,56 +843,96 @@ class WorkspaceService:
             channel_id=channel_id,
             user_id=user_id,
         )
-        anchor_msg = await self.repo.get_message(workspace_id, payload.parent_message_id)
-        if anchor_msg is None or anchor_msg.channel_id != channel.id:
-            raise NotFoundException(
-                message="Parent message not found in this channel.",
-                error_code="WORKSPACE_PARENT_MESSAGE_NOT_FOUND",
+
+        anchor_msg: WorkspaceMessage | None = None
+        if payload.parent_message_id is not None:
+            anchor_msg = await self.repo.get_message(workspace_id, payload.parent_message_id)
+            if anchor_msg is None or anchor_msg.channel_id != channel.id:
+                raise NotFoundException(
+                    message="Parent message not found in this channel.",
+                    error_code="WORKSPACE_PARENT_MESSAGE_NOT_FOUND",
+                )
+        elif not (payload.title and payload.title.strip()):
+            raise BadRequestException(
+                message="Provide either parent_message_id or a thread title.",
+                error_code="WORKSPACE_THREAD_TITLE_REQUIRED",
             )
 
         derived_title = (
-            payload.title.strip()
+            payload.title.strip()[:160]
             if payload.title and payload.title.strip()
-            else " ".join(anchor_msg.content.split()[:8])[:120] or "Thread"
+            else (
+                " ".join(anchor_msg.content.split()[:8])[:120]
+                if anchor_msg is not None
+                else "Thread"
+            )
+            or "Thread"
         )
         thread = await self.repo.create_thread(
             workspace_id=workspace_id,
             channel_id=channel.id,
-            parent_message_id=anchor_msg.id,
+            parent_message_id=anchor_msg.id if anchor_msg is not None else None,
             title=derived_title,
             created_by_user_id=user_id,
             ai_mode=payload.ai_mode or channel.ai_mode,
+            tags=payload.tags,
+            source_document_id=payload.source_document_id,
+            source_document_quote=payload.source_document_quote,
         )
-        names = (
-            await self.repo.resolve_display_names([anchor_msg.sender_user_id])
-            if anchor_msg.sender_user_id
-            else {}
-        )
-        anchor_sender_name = (
-            "Assistant"
-            if anchor_msg.sender_type == WorkspaceMessageSenderType.ASSISTANT
-            else names.get(anchor_msg.sender_user_id) if anchor_msg.sender_user_id else None
-        )
-        await self.db.commit()
-        await self.db.refresh(thread)
 
-        # Seed thread Topic Bucket from parent anchor message + parent Topic Brief snapshot
-        try:
-            await self._get_memory_service().seed_thread_memory(
+        # For Forum posts / standalone threads, persist optional opening message inside the thread
+        if payload.initial_content and payload.initial_content.strip():
+            await self.repo.create_message(
                 workspace_id=workspace_id,
                 channel_id=channel.id,
                 thread_id=thread.id,
-                thread_title=thread.title,
-                anchor_message_text=anchor_msg.content,
-                anchor_sender_name=anchor_sender_name,
+                sender_type=WorkspaceMessageSenderType.HUMAN,
+                sender_user_id=user_id,
+                reply_to_message_id=None,
+                content=payload.initial_content.strip(),
+                status=WorkspaceMessageStatus.COMPLETED,
+                mentions_ai=detect_ai_mention(payload.initial_content),
             )
-        except Exception as exc:
-            logger.warning(
-                "Thread memory seed skipped for thread={} ({}: {}).",
-                thread.id,
-                type(exc).__name__,
-                exc,
+
+        anchor_sender_name: str | None = None
+        anchor_text = ""
+        if anchor_msg is not None:
+            names = (
+                await self.repo.resolve_display_names([anchor_msg.sender_user_id])
+                if anchor_msg.sender_user_id
+                else {}
             )
+            anchor_sender_name = (
+                "Rem"
+                if anchor_msg.sender_type == WorkspaceMessageSenderType.ASSISTANT
+                else names.get(anchor_msg.sender_user_id) if anchor_msg.sender_user_id else None
+            )
+            anchor_text = anchor_msg.content
+        elif payload.initial_content and payload.initial_content.strip():
+            names = await self.repo.resolve_display_names([user_id])
+            anchor_sender_name = names.get(user_id)
+            anchor_text = payload.initial_content.strip()
+
+        await self.db.commit()
+        await self.db.refresh(thread)
+
+        if anchor_text:
+            try:
+                await self._get_memory_service().seed_thread_memory(
+                    workspace_id=workspace_id,
+                    channel_id=channel.id,
+                    thread_id=thread.id,
+                    thread_title=thread.title,
+                    anchor_message_text=anchor_text,
+                    anchor_sender_name=anchor_sender_name,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Thread memory seed skipped for thread={} ({}: {}).",
+                    thread.id,
+                    type(exc).__name__,
+                    exc,
+                )
 
         thread_item = WorkspaceThreadItem.model_validate(thread)
         await self._realtime_hub.broadcast_json(
@@ -635,6 +950,95 @@ class WorkspaceService:
             response_details=SchemaResponseDetails(
                 status=True,
                 description="Thread created successfully.",
+                count=1,
+            ),
+        )
+
+    async def update_thread(
+        self,
+        *,
+        workspace_id: UUID,
+        channel_id: UUID,
+        thread_id: UUID,
+        user_id: UUID,
+        payload: UpdateThreadRequest,
+    ) -> WorkspaceThreadDetailResponse:
+        """Update Forum/channel thread title, tags, archive state, or mark a message as Solved (+ optional pin to Workspace Memory)."""
+        member, channel = await self.require_channel_access(
+            workspace_id=workspace_id,
+            channel_id=channel_id,
+            user_id=user_id,
+        )
+        thread = await self.repo.get_thread(workspace_id, channel.id, thread_id)
+        if thread is None:
+            raise NotFoundException(
+                message="Workspace thread not found.",
+                error_code="WORKSPACE_THREAD_NOT_FOUND",
+            )
+        perms, _ = await self.repo.resolve_effective_permissions(
+            workspace_id=workspace_id, member=member
+        )
+        if (
+            thread.created_by_user_id != user_id
+            and WorkspacePermission.MANAGE_CHANNELS.value not in perms
+        ):
+            raise ForbiddenException(
+                message="Only the thread author or channel managers can update this thread.",
+                error_code="WORKSPACE_THREAD_UPDATE_FORBIDDEN",
+            )
+
+        if payload.title is not None:
+            thread.title = payload.title.strip()[:160]
+        if payload.tags is not None:
+            thread.tags = list(dict.fromkeys(t.strip() for t in payload.tags if t.strip()))
+        if payload.is_archived is not None:
+            thread.is_archived = payload.is_archived
+
+        solved_msg: WorkspaceMessage | None = None
+        if payload.clear_solved:
+            thread.solved_message_id = None
+        elif payload.solved_message_id is not None:
+            solved_msg = await self.repo.get_message(workspace_id, payload.solved_message_id)
+            if solved_msg is None or solved_msg.thread_id != thread.id:
+                raise NotFoundException(
+                    message="Solved message not found inside this thread.",
+                    error_code="WORKSPACE_MESSAGE_NOT_FOUND",
+                )
+            thread.solved_message_id = solved_msg.id
+
+            if payload.pin_solved_to_workspace_memory and (solved_msg.content or "").strip():
+                content = f"[Solved: {thread.title}] {solved_msg.content.strip()}"[:600]
+                self.db.add(
+                    WorkspaceMemory(
+                        id=generate_uuid(),
+                        workspace_id=workspace_id,
+                        created_by_user_id=user_id,
+                        source_channel_id=channel.id,
+                        category="fact",
+                        content=content,
+                        token_count=max(1, count_tokens(content)),
+                        is_pinned=True,
+                    )
+                )
+
+        await self.db.commit()
+        await self.db.refresh(thread)
+        thread_item = WorkspaceThreadItem.model_validate(thread)
+        await self._realtime_hub.broadcast_json(
+            channel.id,
+            {
+                "type": "thread_updated",
+                "workspaceId": str(workspace_id),
+                "channelId": str(channel.id),
+                "threadId": str(thread.id),
+                "payload": thread_item.model_dump(mode="json", by_alias=True),
+            },
+        )
+        return WorkspaceThreadDetailResponse(
+            thread=thread_item,
+            response_details=SchemaResponseDetails(
+                status=True,
+                description="Thread updated successfully.",
                 count=1,
             ),
         )
@@ -664,6 +1068,123 @@ class WorkspaceService:
         )
 
     # ------------------------------------------------------------------
+    # Message Hydration Helpers
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _summarize_reactions(
+        rows: list[WorkspaceMessageReaction],
+        *,
+        viewer_user_id: UUID,
+    ) -> list[MessageReactionSummaryItem]:
+        grouped: dict[str, list[UUID]] = {}
+        for r in rows:
+            grouped.setdefault(r.emoji, []).append(r.user_id)
+        return [
+            MessageReactionSummaryItem(
+                emoji=emoji,
+                count=len(uids),
+                reacted_by_me=viewer_user_id in uids,
+                user_ids=uids,
+            )
+            for emoji, uids in grouped.items()
+        ]
+
+    @staticmethod
+    def _attachment_to_item(att: WorkspaceMessageAttachment) -> WorkspaceMessageAttachmentItem:
+        return WorkspaceMessageAttachmentItem(
+            id=att.id,
+            message_id=att.message_id,
+            filename=att.filename,
+            mime_type=att.mime_type,
+            file_size_bytes=att.file_size_bytes,
+            storage_key=att.storage_key,
+            download_url=None,
+            ingestion_document_id=att.ingestion_document_id,
+            created_at=att.created_at,
+        )
+
+    @classmethod
+    def _message_to_item(
+        cls,
+        msg: WorkspaceMessage,
+        display_names: dict[UUID, str],
+        *,
+        viewer_user_id: UUID | None = None,
+        reactions: list[WorkspaceMessageReaction] | None = None,
+        attachments: list[WorkspaceMessageAttachment] | None = None,
+        is_pinned: bool = False,
+    ) -> WorkspaceMessageItem:
+        if msg.sender_type == WorkspaceMessageSenderType.ASSISTANT:
+            sender_name = "Rem"
+        elif msg.sender_user_id is not None:
+            sender_name = display_names.get(msg.sender_user_id)
+        else:
+            sender_name = None
+
+        reaction_items = (
+            cls._summarize_reactions(reactions, viewer_user_id=viewer_user_id)
+            if reactions and viewer_user_id is not None
+            else []
+        )
+        attachment_items = [cls._attachment_to_item(a) for a in (attachments or [])]
+
+        return WorkspaceMessageItem(
+            id=msg.id,
+            workspace_id=msg.workspace_id,
+            channel_id=msg.channel_id,
+            thread_id=msg.thread_id,
+            sender_type=msg.sender_type,
+            sender_user_id=msg.sender_user_id,
+            sender_name=sender_name,
+            reply_to_message_id=msg.reply_to_message_id,
+            content="" if msg.is_deleted else msg.content,
+            status=msg.status,
+            turn_index=msg.turn_index,
+            mentions_ai=msg.mentions_ai,
+            mentioned_user_ids=list(msg.mentioned_user_ids or []),
+            mentioned_role_ids=list(msg.mentioned_role_ids or []),
+            edited_at=msg.edited_at,
+            is_deleted=msg.is_deleted,
+            deleted_at=msg.deleted_at,
+            reactions=reaction_items,
+            attachments=attachment_items,
+            is_pinned=is_pinned,
+            citations_json=list(msg.citations_json or []),
+            metadata_json=dict(msg.metadata_json or {}),
+            created_at=msg.created_at,
+            updated_at=msg.updated_at,
+        )
+
+    async def _hydrate_messages(
+        self,
+        *,
+        channel_id: UUID,
+        messages: list[WorkspaceMessage],
+        viewer_user_id: UUID,
+    ) -> list[WorkspaceMessageItem]:
+        if not messages:
+            return []
+        msg_ids = [m.id for m in messages]
+        names = await self.repo.resolve_display_names(
+            [m.sender_user_id for m in messages if m.sender_user_id is not None]
+        )
+        reactions_map = await self.repo.get_reactions_for_messages(msg_ids)
+        attachments_map = await self.repo.get_attachments_for_messages(msg_ids)
+        pinned_ids = await self.repo.get_pinned_message_ids(channel_id, msg_ids)
+        return [
+            self._message_to_item(
+                m,
+                names,
+                viewer_user_id=viewer_user_id,
+                reactions=reactions_map.get(m.id, []),
+                attachments=attachments_map.get(m.id, []),
+                is_pinned=m.id in pinned_ids,
+            )
+            for m in messages
+        ]
+
+    # ------------------------------------------------------------------
     # Messages, Topic Bucket Memory Write & DeBERTa Engagement Gate
     # ------------------------------------------------------------------
 
@@ -689,13 +1210,9 @@ class WorkspaceService:
             limit=max(1, min(limit, 200)),
             before_turn_index=before_turn_index,
         )
-        names = await self.repo.resolve_display_names(
-            [m.sender_user_id for m in rows if m.sender_user_id is not None]
+        items = await self._hydrate_messages(
+            channel_id=channel_id, messages=rows, viewer_user_id=user_id
         )
-        items = [
-            self._message_to_item(m, names)
-            for m in rows
-        ]
         return WorkspaceMessageListResponse(
             channel_id=channel_id,
             thread_id=thread_id,
@@ -705,37 +1222,6 @@ class WorkspaceService:
                 description="Messages retrieved successfully.",
                 count=len(items),
             ),
-        )
-
-    @staticmethod
-    def _message_to_item(
-        msg: WorkspaceMessage,
-        display_names: dict[UUID, str],
-    ) -> WorkspaceMessageItem:
-        if msg.sender_type == WorkspaceMessageSenderType.ASSISTANT:
-            sender_name = "Assistant"
-        elif msg.sender_user_id is not None:
-            sender_name = display_names.get(msg.sender_user_id)
-        else:
-            sender_name = None
-        return WorkspaceMessageItem(
-            id=msg.id,
-            workspace_id=msg.workspace_id,
-            channel_id=msg.channel_id,
-            thread_id=msg.thread_id,
-            sender_type=msg.sender_type,
-            sender_user_id=msg.sender_user_id,
-            sender_name=sender_name,
-            reply_to_message_id=msg.reply_to_message_id,
-            content=msg.content,
-            status=msg.status,
-            turn_index=msg.turn_index,
-            mentions_ai=msg.mentions_ai,
-            mentioned_user_ids=list(msg.mentioned_user_ids or []),
-            citations_json=list(msg.citations_json or []),
-            metadata_json=dict(msg.metadata_json or {}),
-            created_at=msg.created_at,
-            updated_at=msg.updated_at,
         )
 
     async def send_message(
@@ -752,6 +1238,20 @@ class WorkspaceService:
             channel_id=channel_id,
             user_id=user_id,
         )
+
+        # Announcement channel top-level posting restriction (replies inside threads remain open!)
+        if channel.channel_type == ChannelType.ANNOUNCEMENT and payload.thread_id is None:
+            perms, _ = await self.repo.resolve_effective_permissions(
+                workspace_id=workspace_id, member=member
+            )
+            if (
+                WorkspacePermission.POST_ANNOUNCEMENTS.value not in perms
+                and WorkspacePermission.MANAGE_CHANNELS.value not in perms
+            ):
+                raise ForbiddenException(
+                    message="Only permitted roles can post top-level announcements. You can still react or reply in a thread.",
+                    error_code="WORKSPACE_ANNOUNCEMENT_POST_FORBIDDEN",
+                )
 
         thread: WorkspaceThread | None = None
         if payload.thread_id is not None:
@@ -789,11 +1289,14 @@ class WorkspaceService:
             channel_id=channel.id,
             thread_id=thread.id if thread else None,
         )
+        perms, _ = await self.repo.resolve_effective_permissions(
+            workspace_id=workspace_id, member=member
+        )
         has_pending_hil_for_sender = bool(
             pending_hil is not None
             and (
                 pending_hil.assigned_to_user_id == user_id
-                or _is_admin_or_owner(member.role)
+                or WorkspacePermission.APPROVE_HIL.value in perms
             )
         )
 
@@ -808,25 +1311,39 @@ class WorkspaceService:
             status=WorkspaceMessageStatus.COMPLETED,
             mentions_ai=explicit_ai_mention,
             mentioned_user_ids=payload.mentioned_user_ids,
+            mentioned_role_ids=payload.mentioned_role_ids,
+        )
+
+        # Advance sender's own read cursor so they don't count their own message as unread
+        await self.repo.upsert_read_state(
+            workspace_id=workspace_id,
+            channel_id=channel.id,
+            thread_id=thread.id if thread else None,
+            user_id=user_id,
+            last_read_turn_index=human_msg.turn_index,
         )
 
         all_uids = [user_id, *[m.sender_user_id for m in prior_msgs if m.sender_user_id]]
         display_names = await self.repo.resolve_display_names(all_uids)
         sender_name = display_names.get(user_id)
-        human_item = self._message_to_item(human_msg, display_names)
+        human_item = self._message_to_item(
+            human_msg, display_names, viewer_user_id=user_id
+        )
 
         # Stage-0 Engagement Gate (0ms overrides + DeBERTa zero-shot NLI)
+        # Note: @role mentions (e.g. @Finance) suppress unsolicited auto-engage just like @member mentions
         ctx_messages = [
             EngagementContextMessage(
                 speaker_type=m.sender_type.value,  # type: ignore[arg-type]
                 sender_name=(
-                    "Assistant"
+                    "Rem"
                     if m.sender_type == WorkspaceMessageSenderType.ASSISTANT
                     else (display_names.get(m.sender_user_id) if m.sender_user_id else None)
                 ),
                 content=m.content,
             )
             for m in prior_msgs[-3:]
+            if not m.is_deleted
         ]
         decision = await self._get_query_router().evaluate_engagement(
             EngagementRequest(
@@ -835,11 +1352,23 @@ class WorkspaceService:
                 sender_name=sender_name,
                 ai_mode=active_ai_mode.value,  # type: ignore[arg-type]
                 mentions_ai=explicit_ai_mention,
-                has_human_mentions=bool(payload.mentioned_user_ids) and not explicit_ai_mention,
+                has_human_mentions=bool(
+                    payload.mentioned_user_ids or payload.mentioned_role_ids
+                )
+                and not explicit_ai_mention,
                 reply_to_sender_type=reply_to_sender_type,  # type: ignore[arg-type]
                 has_pending_hil_for_sender=has_pending_hil_for_sender,
                 recent_messages=ctx_messages,
             )
+        )
+        logger.info(
+            "Workspace engagement gate channel={} stream={} engage={} source={} confidence={:.3f} reason={}",
+            channel.id,
+            stream_id,
+            decision.engage,
+            decision.source,
+            decision.confidence,
+            decision.reason,
         )
 
         run_id: UUID | None = None
@@ -884,7 +1413,6 @@ class WorkspaceService:
         )
 
         if schedule_background:
-            # Per-message async Topic Bucket write (serialized per-stream queue!)
             self._spawn_background(
                 self._get_memory_service().record_workspace_message(
                     workspace_id=workspace_id,
@@ -944,6 +1472,414 @@ class WorkspaceService:
                 status=True,
                 description="Message sent successfully.",
                 count=1,
+            ),
+        )
+
+    # ------------------------------------------------------------------
+    # Social Chat Actions: Edit, Soft-Delete, Reactions, Pins, Read State & Attachments
+    # ------------------------------------------------------------------
+
+    async def edit_message(
+        self,
+        *,
+        workspace_id: UUID,
+        channel_id: UUID,
+        message_id: UUID,
+        user_id: UUID,
+        payload: EditWorkspaceMessageRequest,
+    ) -> WorkspaceMessageDetailResponse:
+        await self.require_channel_access(
+            workspace_id=workspace_id, channel_id=channel_id, user_id=user_id
+        )
+        msg = await self.repo.get_message(workspace_id, message_id)
+        if msg is None or msg.channel_id != channel_id:
+            raise NotFoundException(
+                message="Workspace message not found.",
+                error_code="WORKSPACE_MESSAGE_NOT_FOUND",
+            )
+        if msg.is_deleted:
+            raise BadRequestException(
+                message="Cannot edit a deleted message.",
+                error_code="WORKSPACE_MESSAGE_DELETED",
+            )
+        if msg.sender_user_id != user_id or msg.sender_type != WorkspaceMessageSenderType.HUMAN:
+            raise ForbiddenException(
+                message="Only the original author can edit this message.",
+                error_code="WORKSPACE_MESSAGE_EDIT_FORBIDDEN",
+            )
+        await self.repo.update_message_content(
+            message_id=msg.id,
+            content=payload.content,
+            status=msg.status,
+            mark_edited=True,
+        )
+        await self.db.commit()
+        await self.db.refresh(msg)
+        hydrated = (
+            await self._hydrate_messages(
+                channel_id=channel_id, messages=[msg], viewer_user_id=user_id
+            )
+        )[0]
+        await self._realtime_hub.broadcast_json(
+            channel_id,
+            {
+                "type": "message_updated",
+                "workspaceId": str(workspace_id),
+                "channelId": str(channel_id),
+                "threadId": str(msg.thread_id) if msg.thread_id else None,
+                "payload": hydrated.model_dump(mode="json", by_alias=True),
+            },
+        )
+        return WorkspaceMessageDetailResponse(
+            message=hydrated,
+            response_details=SchemaResponseDetails(
+                status=True, description="Message edited successfully.", count=1
+            ),
+        )
+
+    async def delete_message(
+        self,
+        *,
+        workspace_id: UUID,
+        channel_id: UUID,
+        message_id: UUID,
+        user_id: UUID,
+    ) -> WorkspaceMessageDetailResponse:
+        member, _ = await self.require_channel_access(
+            workspace_id=workspace_id, channel_id=channel_id, user_id=user_id
+        )
+        msg = await self.repo.get_message(workspace_id, message_id)
+        if msg is None or msg.channel_id != channel_id:
+            raise NotFoundException(
+                message="Workspace message not found.",
+                error_code="WORKSPACE_MESSAGE_NOT_FOUND",
+            )
+        if msg.sender_user_id != user_id:
+            perms, _ = await self.repo.resolve_effective_permissions(
+                workspace_id=workspace_id, member=member
+            )
+            if WorkspacePermission.DELETE_ANY_MESSAGE.value not in perms:
+                raise ForbiddenException(
+                    message="You can only delete your own messages unless granted delete_any_message.",
+                    error_code="WORKSPACE_MESSAGE_DELETE_FORBIDDEN",
+                )
+        await self.repo.soft_delete_message(msg)
+        await self.db.commit()
+        await self.db.refresh(msg)
+        hydrated = (
+            await self._hydrate_messages(
+                channel_id=channel_id, messages=[msg], viewer_user_id=user_id
+            )
+        )[0]
+        await self._realtime_hub.broadcast_json(
+            channel_id,
+            {
+                "type": "message_deleted",
+                "workspaceId": str(workspace_id),
+                "channelId": str(channel_id),
+                "threadId": str(msg.thread_id) if msg.thread_id else None,
+                "payload": {
+                    "id": str(msg.id),
+                    "isDeleted": True,
+                    "deletedAt": msg.deleted_at.isoformat() if msg.deleted_at else None,
+                },
+            },
+        )
+        return WorkspaceMessageDetailResponse(
+            message=hydrated,
+            response_details=SchemaResponseDetails(
+                status=True, description="Message deleted.", count=1
+            ),
+        )
+
+    async def toggle_reaction(
+        self,
+        *,
+        workspace_id: UUID,
+        channel_id: UUID,
+        message_id: UUID,
+        user_id: UUID,
+        payload: ToggleReactionRequest,
+    ) -> ToggleReactionResponse:
+        await self.require_channel_access(
+            workspace_id=workspace_id, channel_id=channel_id, user_id=user_id
+        )
+        msg = await self.repo.get_message(workspace_id, message_id)
+        if msg is None or msg.channel_id != channel_id:
+            raise NotFoundException(
+                message="Workspace message not found.",
+                error_code="WORKSPACE_MESSAGE_NOT_FOUND",
+            )
+        emoji = payload.emoji.strip()[:32]
+        added = await self.repo.toggle_reaction(
+            workspace_id=workspace_id,
+            channel_id=channel_id,
+            message_id=msg.id,
+            user_id=user_id,
+            emoji=emoji,
+        )
+        rows = (await self.repo.get_reactions_for_messages([msg.id])).get(msg.id, [])
+        await self.db.commit()
+
+        summary = self._summarize_reactions(rows, viewer_user_id=user_id)
+        await self._realtime_hub.broadcast_json(
+            channel_id,
+            {
+                "type": "reaction_updated",
+                "workspaceId": str(workspace_id),
+                "channelId": str(channel_id),
+                "threadId": str(msg.thread_id) if msg.thread_id else None,
+                "payload": {
+                    "messageId": str(msg.id),
+                    "emoji": emoji,
+                    "added": added,
+                    "userId": str(user_id),
+                    "reactions": [s.model_dump(mode="json", by_alias=True) for s in summary],
+                },
+            },
+        )
+        return ToggleReactionResponse(
+            message_id=msg.id,
+            emoji=emoji,
+            added=added,
+            reactions=summary,
+            response_details=SchemaResponseDetails(
+                status=True,
+                description="Reaction added." if added else "Reaction removed.",
+                count=len(summary),
+            ),
+        )
+
+    async def pin_message(
+        self,
+        *,
+        workspace_id: UUID,
+        channel_id: UUID,
+        message_id: UUID,
+        user_id: UUID,
+    ) -> WorkspacePinnedMessageListResponse:
+        member, _ = await self.require_channel_access(
+            workspace_id=workspace_id, channel_id=channel_id, user_id=user_id
+        )
+        perms, _ = await self.repo.resolve_effective_permissions(
+            workspace_id=workspace_id, member=member
+        )
+        if WorkspacePermission.PIN_MESSAGES.value not in perms:
+            raise ForbiddenException(
+                message="Missing required workspace permission: 'pin_messages'.",
+                error_code="WORKSPACE_PERMISSION_DENIED",
+            )
+        msg = await self.repo.get_message(workspace_id, message_id)
+        if msg is None or msg.channel_id != channel_id:
+            raise NotFoundException(
+                message="Workspace message not found.",
+                error_code="WORKSPACE_MESSAGE_NOT_FOUND",
+            )
+        await self.repo.pin_message(
+            workspace_id=workspace_id,
+            channel_id=channel_id,
+            thread_id=msg.thread_id,
+            message_id=msg.id,
+            pinned_by_user_id=user_id,
+        )
+        await self.db.commit()
+        await self._realtime_hub.broadcast_json(
+            channel_id,
+            {
+                "type": "pin_updated",
+                "workspaceId": str(workspace_id),
+                "channelId": str(channel_id),
+                "threadId": str(msg.thread_id) if msg.thread_id else None,
+                "payload": {"messageId": str(msg.id), "isPinned": True},
+            },
+        )
+        return await self.list_pinned_messages(
+            workspace_id=workspace_id,
+            channel_id=channel_id,
+            user_id=user_id,
+            thread_id=msg.thread_id,
+        )
+
+    async def unpin_message(
+        self,
+        *,
+        workspace_id: UUID,
+        channel_id: UUID,
+        message_id: UUID,
+        user_id: UUID,
+    ) -> WorkspacePinnedMessageListResponse:
+        member, _ = await self.require_channel_access(
+            workspace_id=workspace_id, channel_id=channel_id, user_id=user_id
+        )
+        perms, _ = await self.repo.resolve_effective_permissions(
+            workspace_id=workspace_id, member=member
+        )
+        if WorkspacePermission.PIN_MESSAGES.value not in perms:
+            raise ForbiddenException(
+                message="Missing required workspace permission: 'pin_messages'.",
+                error_code="WORKSPACE_PERMISSION_DENIED",
+            )
+        msg = await self.repo.get_message(workspace_id, message_id)
+        thread_id = msg.thread_id if msg is not None else None
+        await self.repo.unpin_message(channel_id=channel_id, message_id=message_id)
+        await self.db.commit()
+        await self._realtime_hub.broadcast_json(
+            channel_id,
+            {
+                "type": "pin_updated",
+                "workspaceId": str(workspace_id),
+                "channelId": str(channel_id),
+                "threadId": str(thread_id) if thread_id else None,
+                "payload": {"messageId": str(message_id), "isPinned": False},
+            },
+        )
+        return await self.list_pinned_messages(
+            workspace_id=workspace_id,
+            channel_id=channel_id,
+            user_id=user_id,
+            thread_id=thread_id,
+        )
+
+    async def list_pinned_messages(
+        self,
+        *,
+        workspace_id: UUID,
+        channel_id: UUID,
+        user_id: UUID,
+        thread_id: UUID | None = None,
+    ) -> WorkspacePinnedMessageListResponse:
+        await self.require_channel_access(
+            workspace_id=workspace_id, channel_id=channel_id, user_id=user_id
+        )
+        rows = await self.repo.list_pinned_messages(
+            workspace_id=workspace_id, channel_id=channel_id, thread_id=thread_id
+        )
+        items = await self._hydrate_messages(
+            channel_id=channel_id, messages=rows, viewer_user_id=user_id
+        )
+        return WorkspacePinnedMessageListResponse(
+            channel_id=channel_id,
+            thread_id=thread_id,
+            items=items,
+            response_details=SchemaResponseDetails(
+                status=True, description="Pinned messages retrieved.", count=len(items)
+            ),
+        )
+
+    async def mark_channel_read(
+        self,
+        *,
+        workspace_id: UUID,
+        channel_id: UUID,
+        user_id: UUID,
+        payload: MarkChannelReadRequest,
+    ) -> ChannelReadStateResponse:
+        _, channel = await self.require_channel_access(
+            workspace_id=workspace_id, channel_id=channel_id, user_id=user_id
+        )
+        current_counter = int(channel.turn_counter or 0)
+        if payload.thread_id is not None:
+            thread = await self.repo.get_thread(workspace_id, channel.id, payload.thread_id)
+            if thread is None:
+                raise NotFoundException(
+                    message="Workspace thread not found.",
+                    error_code="WORKSPACE_THREAD_NOT_FOUND",
+                )
+            current_counter = int(thread.turn_counter or 0)
+
+        target_turn = (
+            payload.last_read_turn_index
+            if payload.last_read_turn_index is not None
+            else current_counter
+        )
+        row = await self.repo.upsert_read_state(
+            workspace_id=workspace_id,
+            channel_id=channel.id,
+            thread_id=payload.thread_id,
+            user_id=user_id,
+            last_read_turn_index=target_turn,
+        )
+        await self.db.commit()
+        unread = max(0, current_counter - int(row.last_read_turn_index or 0))
+        return ChannelReadStateResponse(
+            channel_id=channel.id,
+            thread_id=payload.thread_id,
+            last_read_turn_index=row.last_read_turn_index,
+            unread_count=unread,
+            response_details=SchemaResponseDetails(
+                status=True, description="Channel read state updated.", count=1
+            ),
+        )
+
+    async def upload_message_attachment(
+        self,
+        *,
+        workspace_id: UUID,
+        channel_id: UUID,
+        message_id: UUID,
+        user_id: UUID,
+        filename: str,
+        mime_type: str | None,
+        content_bytes: bytes,
+    ) -> WorkspaceMessageAttachmentResponse:
+        """Upload a file/image attachment onto a workspace message (S3 when configured)."""
+        await self.require_channel_access(
+            workspace_id=workspace_id, channel_id=channel_id, user_id=user_id
+        )
+        msg = await self.repo.get_message(workspace_id, message_id)
+        if msg is None or msg.channel_id != channel_id:
+            raise NotFoundException(
+                message="Workspace message not found.",
+                error_code="WORKSPACE_MESSAGE_NOT_FOUND",
+            )
+
+        safe_name = _SAFE_FILENAME_RE.sub("_", (filename or "attachment").strip())[:120] or "file"
+        storage_key = f"workspaces/{workspace_id}/channels/{channel_id}/attachments/{generate_uuid().hex}/{safe_name}"
+
+        download_url: str | None = None
+        client = s3_client()
+        if client is not None:
+            try:
+                await client.put_object(
+                    Bucket=settings.S3_BUCKET_NAME,
+                    Key=storage_key,
+                    Body=content_bytes,
+                    ContentType=mime_type or "application/octet-stream",
+                )
+                presigner = s3_presigner_client()
+                if presigner is not None:
+                    download_url = await presigner.generate_presigned_url(
+                        "get_object",
+                        Params={"Bucket": settings.S3_BUCKET_NAME, "Key": storage_key},
+                        ExpiresIn=3600,
+                    )
+            except Exception as exc:
+                logger.warning(
+                    "S3 upload failed for workspace attachment key={} ({}: {}); recording key only.",
+                    storage_key,
+                    type(exc).__name__,
+                    exc,
+                )
+
+        att = await self.repo.create_attachment(
+            workspace_id=workspace_id,
+            channel_id=channel_id,
+            message_id=msg.id,
+            uploaded_by_user_id=user_id,
+            filename=filename[:255] or safe_name,
+            mime_type=mime_type,
+            file_size_bytes=len(content_bytes),
+            storage_key=storage_key,
+        )
+        await self.db.commit()
+        await self.db.refresh(att)
+        item = self._attachment_to_item(att).model_copy(
+            update={"download_url": download_url}
+        )
+        return WorkspaceMessageAttachmentResponse(
+            attachment=item,
+            response_details=SchemaResponseDetails(
+                status=True, description="Attachment uploaded successfully.", count=1
             ),
         )
 
@@ -1178,12 +2114,12 @@ class WorkspaceService:
                 message_id=assistant_message_id,
                 speaker_type="assistant",
                 content=final_text,
-                sender_name="Assistant",
+                sender_name="Rem",
                 route_used=selected_route,
             )
 
     # ------------------------------------------------------------------
-    # Multi-User HIL Approvals (Assigned User OR Workspace Admin/Owner ONLY)
+    # Multi-User HIL Approvals (Assigned User OR `approve_hil` / Admin / Owner)
     # ------------------------------------------------------------------
 
     async def list_hil_approvals(
@@ -1228,13 +2164,16 @@ class WorkspaceService:
                 error_code="WORKSPACE_HIL_NOT_FOUND",
             )
 
-        # Strict governance rule: ONLY the assigned user or a Workspace Admin/Owner can decide!
+        # Strict governance: ONLY assigned user OR member with `approve_hil` (Owner, Admin, or custom role)
+        perms, _ = await self.repo.resolve_effective_permissions(
+            workspace_id=workspace_id, member=member
+        )
         if (
             approval.assigned_to_user_id != actor_user_id
-            and not _is_admin_or_owner(member.role)
+            and WorkspacePermission.APPROVE_HIL.value not in perms
         ):
             raise ForbiddenException(
-                message="Only the assigned user or a workspace admin/owner can approve or reject this action.",
+                message="Only the assigned user, a workspace admin/owner, or a role with approve_hil permission can decide this action.",
                 error_code="WORKSPACE_HIL_FORBIDDEN",
             )
 

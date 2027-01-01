@@ -108,6 +108,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
+      args:
+        PRELOAD_CLASSIFIER_MODEL: ${PRELOAD_CLASSIFIER_MODEL:-true}
+        WORKSPACE_CLASSIFIER_MODEL_NAME: ${WORKSPACE_CLASSIFIER_MODEL_NAME:-MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli}
     image: rem_ai:latest
     restart: unless-stopped
     env_file:
@@ -129,6 +132,9 @@ services:
       S3_REGION: ${S3_REGION:-local}
       DUCKDB_NAME: ${DUCKDB_NAME:-/app/data/tabular_store.duckdb}
       RUN_MIGRATIONS_ON_START: ${RUN_MIGRATIONS_ON_START:-true}
+      WORKSPACE_CLASSIFIER_MODEL_NAME: ${WORKSPACE_CLASSIFIER_MODEL_NAME:-MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli}
+      WORKSPACE_CLASSIFIER_DEVICE: ${WORKSPACE_CLASSIFIER_DEVICE:-auto}
+      WORKSPACE_CLASSIFIER_LOCAL_FILES_ONLY: ${WORKSPACE_CLASSIFIER_LOCAL_FILES_ONLY:-false}
     volumes:
       - p6_duckdb_data:/app/data
       - p6_model_cache:/app/.cache

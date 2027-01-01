@@ -300,21 +300,21 @@ class WorkspaceEngagementExecConfig(BaseModel):
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
-    auto_engage_threshold: float = Field(default=0.80, ge=0.0, le=1.0)
+    auto_engage_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
     context_window_messages: int = Field(default=3, ge=0, le=10)
     cooldown_sec: float = Field(default=15.0, ge=0.0, le=300.0)
     engage_label: str = Field(
-        default="a question or request directed to an AI assistant for help, lookup, or analysis",
+        default="asking for help, an explanation, code, or a summary",
         min_length=3,
         max_length=240,
     )
     silent_label: str = Field(
-        default="casual conversation or coordination solely between human teammates",
+        default="making casual conversation, a greeting, or a status update",
         min_length=3,
         max_length=240,
     )
     hypothesis_template: str = Field(
-        default="This message is {}.",
+        default="The speaker is {}.",
         min_length=3,
         max_length=160,
     )

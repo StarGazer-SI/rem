@@ -107,14 +107,78 @@ class CoWorkspaceRepository:
         document_id: UUID,
         include_current_revision: bool = True,
     ) -> WorkspaceDocument | None:
-        stmt = select(WorkspaceDocument).where(
-            WorkspaceDocument.id == document_id,
-            WorkspaceDocument.owner_user_id == owner_user_id,
-        )
+        stmt = select(WorkspaceDocument).where(WorkspaceDocument.id == document_id)
         if include_current_revision:
             stmt = stmt.options(selectinload(WorkspaceDocument.current_revision))
         stmt = stmt.limit(1)
-        return (await self.db.execute(stmt)).scalars().first()
+        doc = (await self.db.execute(stmt)).scalars().first()
+        if doc is None:
+            return None
+
+        # Personal CoWorkspace doc -> strict single-owner isolation
+        if doc.workspace_id is None:
+            return doc if doc.owner_user_id == owner_user_id else None
+
+        # Workspace-scoped CoWorkspace doc -> authorize via workspace & channel access
+        from modules.workspace.repository import WorkspaceRepository
+
+        ws_repo = WorkspaceRepository(self.db)
+        if await ws_repo.can_user_access_workspace_doc(
+            workspace_id=doc.workspace_id,
+            channel_id=doc.workspace_channel_id,
+            user_id=owner_user_id,
+        ):
+            return doc
+        return None
+
+    async def create_workspace_channel_document(
+        self,
+        *,
+        owner_user_id: UUID,
+        workspace_id: UUID,
+        channel_id: UUID,
+        thread_id: UUID | None,
+        title: str,
+        doc_type: WorkspaceDocType,
+        content_format: DocContentFormat,
+    ) -> WorkspaceDocument:
+        doc = WorkspaceDocument(
+            owner_user_id=owner_user_id,
+            folder_id=None,
+            conversation_id=None,
+            workspace_id=workspace_id,
+            workspace_channel_id=channel_id,
+            workspace_thread_id=thread_id,
+            title=title,
+            doc_type=doc_type,
+            content_format=content_format,
+            status=WorkspaceDocStatus.DRAFT,
+            current_version=1,
+            coauthor_messages_json=[],
+        )
+        self.db.add(doc)
+        await self.db.flush()
+        return doc
+
+    async def list_workspace_channel_documents(
+        self,
+        *,
+        workspace_id: UUID,
+        channel_id: UUID,
+        thread_id: UUID | None = None,
+    ) -> list[WorkspaceDocument]:
+        stmt = (
+            select(WorkspaceDocument)
+            .where(
+                WorkspaceDocument.workspace_id == workspace_id,
+                WorkspaceDocument.workspace_channel_id == channel_id,
+            )
+            .options(selectinload(WorkspaceDocument.current_revision))
+            .order_by(WorkspaceDocument.updated_at.desc())
+        )
+        if thread_id is not None:
+            stmt = stmt.where(WorkspaceDocument.workspace_thread_id == thread_id)
+        return list((await self.db.execute(stmt)).scalars().all())
 
     async def list_documents(
         self,

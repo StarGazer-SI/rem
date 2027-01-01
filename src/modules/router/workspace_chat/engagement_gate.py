@@ -155,7 +155,7 @@ class WorkspaceEngagementClassifier:
         if window_size > 0 and recent_messages:
             for msg in recent_messages[-window_size:]:
                 content = " ".join((msg.content or "").split())[:240]
-                if not content:
+                if not content or is_trivial_social_turn(content):
                     continue
                 if msg.speaker_type == "assistant":
                     label = "Assistant"
@@ -163,12 +163,12 @@ class WorkspaceEngagementClassifier:
                     label = (msg.sender_name or "Teammate").strip() or "Teammate"
                 lines.append(f"[{label}]: {content}")
 
-        cur_label = (sender_name or "Teammate").strip() or "Teammate"
         cur_clean = " ".join((current_text or "").split())[:600]
         if lines:
+            cur_label = (sender_name or "Teammate").strip() or "Teammate"
             lines.append(f"[Current message by {cur_label}]: {cur_clean}")
             return "\n".join(lines)
-        return f"[{cur_label}]: {cur_clean}"
+        return cur_clean
 
     async def evaluate(self, request: EngagementRequest) -> EngagementDecision:
         start = time.perf_counter()

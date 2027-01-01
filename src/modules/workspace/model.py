@@ -4,6 +4,7 @@ from typing import Any, TYPE_CHECKING
 from uuid import UUID
 
 from sqlalchemy import (
+    BigInteger,
     Boolean,
     CheckConstraint,
     DateTime,
@@ -45,6 +46,33 @@ class ChannelVisibility(str, PyEnum):
 
     PUBLIC = "public"
     PRIVATE = "private"
+
+
+class ChannelType(str, PyEnum):
+    """Functional type of a workspace channel."""
+
+    TEXT = "text"
+    ANNOUNCEMENT = "announcement"
+    FORUM = "forum"
+    DM = "dm"
+
+
+class WorkspacePermission(str, PyEnum):
+    """Granular permission flags assignable to Discord-style Workspace custom roles."""
+
+    MANAGE_WORKSPACE = "manage_workspace"
+    MANAGE_CHANNELS = "manage_channels"
+    MANAGE_ROLES = "manage_roles"
+    MANAGE_AI_RULES = "manage_ai_rules"
+    APPROVE_HIL = "approve_hil"
+    PIN_MESSAGES = "pin_messages"
+    DELETE_ANY_MESSAGE = "delete_any_message"
+    MANAGE_KNOWLEDGE = "manage_knowledge"
+    POST_ANNOUNCEMENTS = "post_announcements"
+    MANAGE_INVITES = "manage_invites"
+
+
+ALL_WORKSPACE_PERMISSIONS: tuple[str, ...] = tuple(p.value for p in WorkspacePermission)
 
 
 class ChannelAIMode(str, PyEnum):
@@ -101,6 +129,13 @@ WORKSPACE_ROLE_ENUM = SAEnum(
 CHANNEL_VISIBILITY_ENUM = SAEnum(
     ChannelVisibility,
     name="channel_visibility_enum",
+    schema=WORKSPACE_SCHEMA,
+    native_enum=True,
+    values_callable=lambda e: [m.value for m in e],
+)
+CHANNEL_TYPE_ENUM = SAEnum(
+    ChannelType,
+    name="channel_type_enum",
     schema=WORKSPACE_SCHEMA,
     native_enum=True,
     values_callable=lambda e: [m.value for m in e],
@@ -232,6 +267,14 @@ class WorkspaceChannel(Base, TimestampMixin):
         CheckConstraint("turn_counter >= 0", name="ws_channel_turn_counter_non_negative"),
         Index("ix_ws_channels_workspace_archived", "workspace_id", "is_archived"),
         Index("ix_ws_channels_last_msg", "workspace_id", desc("last_message_at")),
+        Index("ix_ws_channels_category_order", "workspace_id", "category_id", "sort_order"),
+        Index(
+            "ix_ws_channels_dm_key",
+            "workspace_id",
+            "dm_key",
+            unique=True,
+            postgresql_where=text("dm_key IS NOT NULL"),
+        ),
         {"schema": WORKSPACE_SCHEMA},
     )
 
@@ -241,9 +284,20 @@ class WorkspaceChannel(Base, TimestampMixin):
         ForeignKey(f"{WORKSPACE_SCHEMA}.workspaces.id", ondelete="CASCADE"),
         nullable=False,
     )
+    category_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.channel_categories.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     name: Mapped[str] = mapped_column(String(80), nullable=False)
     description: Mapped[str | None] = mapped_column(String(500), nullable=True)
     custom_instructions: Mapped[str | None] = mapped_column(Text, nullable=True)
+    channel_type: Mapped[ChannelType] = mapped_column(
+        CHANNEL_TYPE_ENUM,
+        default=ChannelType.TEXT,
+        server_default=text("'text'"),
+        nullable=False,
+    )
     visibility: Mapped[ChannelVisibility] = mapped_column(
         CHANNEL_VISIBILITY_ENUM,
         default=ChannelVisibility.PUBLIC,
@@ -254,6 +308,19 @@ class WorkspaceChannel(Base, TimestampMixin):
         CHANNEL_AI_MODE_ENUM,
         default=ChannelAIMode.AUTO_ASSIST,
         server_default=text("'auto_assist'"),
+        nullable=False,
+    )
+    sort_order: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+    dm_key: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    available_tags: Mapped[list[dict[str, Any]]] = mapped_column(
+        JSONB,
+        default=list,
+        server_default=text("'[]'::jsonb"),
         nullable=False,
     )
     created_by_user_id: Mapped[UUID] = mapped_column(
@@ -375,6 +442,28 @@ class WorkspaceThread(Base, TimestampMixin):
         server_default=text("0"),
         nullable=False,
     )
+    tags: Mapped[list[str]] = mapped_column(
+        JSONB,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+        nullable=False,
+    )
+    solved_message_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(
+            f"{WORKSPACE_SCHEMA}.messages.id",
+            ondelete="SET NULL",
+            use_alter=True,
+            name="fk_ws_threads_solved_message_id",
+        ),
+        nullable=True,
+    )
+    source_document_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("chat.workspace_documents.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    source_document_quote: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_archived: Mapped[bool] = mapped_column(
         Boolean,
         default=False,
@@ -463,6 +552,26 @@ class WorkspaceMessage(Base, TimestampMixin):
         default=list,
         server_default=text("'[]'::jsonb"),
         nullable=False,
+    )
+    mentioned_role_ids: Mapped[list[str]] = mapped_column(
+        JSONB,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+        nullable=False,
+    )
+    edited_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    is_deleted: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+    )
+    deleted_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
     )
     citations_json: Mapped[list[dict[str, Any]]] = mapped_column(
         JSONB,
@@ -635,11 +744,414 @@ class WorkspaceMCPConnection(Base, TimestampMixin):
     mcp_server: Mapped["MCPServer"] = relationship("MCPServer", viewonly=True)
 
 
+class WorkspaceCustomRole(Base, TimestampMixin):
+    """Discord-style custom named role with badge color, priority rank, and granular permissions."""
+
+    __tablename__ = "custom_roles"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "name", name="uq_ws_custom_roles_ws_name"),
+        Index("ix_ws_custom_roles_ws_pos", "workspace_id", desc("position")),
+        {"schema": WORKSPACE_SCHEMA},
+    )
+
+    id: Mapped[uuid_pk]
+    workspace_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(String(64), nullable=False)
+    color: Mapped[str] = mapped_column(
+        String(16),
+        default="#6366f1",
+        server_default=text("'#6366f1'"),
+        nullable=False,
+    )
+    position: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+    is_default: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+    )
+    is_mentionable: Mapped[bool] = mapped_column(
+        Boolean,
+        default=True,
+        server_default=text("true"),
+        nullable=False,
+    )
+    permissions: Mapped[list[str]] = mapped_column(
+        JSONB,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+        nullable=False,
+    )
+
+
+class WorkspaceMemberRole(Base, TimestampMixin):
+    """Many-to-many assignment linking WorkspaceMembers to custom roles."""
+
+    __tablename__ = "member_roles"
+    __table_args__ = (
+        UniqueConstraint("member_id", "role_id", name="uq_ws_member_roles_member_role"),
+        Index("ix_ws_member_roles_workspace", "workspace_id"),
+        Index("ix_ws_member_roles_role", "role_id"),
+        {"schema": WORKSPACE_SCHEMA},
+    )
+
+    id: Mapped[uuid_pk]
+    workspace_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    member_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.workspace_members.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    role_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.custom_roles.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+
+class WorkspaceChannelRoleAccess(Base, TimestampMixin):
+    """Role-based access grant for private channels (e.g. @Finance -> #finance-ops)."""
+
+    __tablename__ = "channel_role_access"
+    __table_args__ = (
+        UniqueConstraint("channel_id", "role_id", name="uq_ws_channel_role_access"),
+        Index("ix_ws_channel_role_access_role", "role_id"),
+        {"schema": WORKSPACE_SCHEMA},
+    )
+
+    id: Mapped[uuid_pk]
+    channel_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.channels.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    role_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.custom_roles.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+
+
+class WorkspaceInvite(Base, TimestampMixin):
+    """Shareable invite code with optional expiry, max-uses cap, and default custom role."""
+
+    __tablename__ = "invites"
+    __table_args__ = (
+        UniqueConstraint("code", name="uq_ws_invites_code"),
+        CheckConstraint("uses_count >= 0", name="ws_invite_uses_non_negative"),
+        Index("ix_ws_invites_workspace", "workspace_id", "is_revoked"),
+        {"schema": WORKSPACE_SCHEMA},
+    )
+
+    id: Mapped[uuid_pk]
+    workspace_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    code: Mapped[str] = mapped_column(String(32), nullable=False)
+    created_by_user_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("auth.users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    default_role_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.custom_roles.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    max_uses: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    uses_count: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+    expires_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True),
+        nullable=True,
+    )
+    is_revoked: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+    )
+
+
+class WorkspaceChannelCategory(Base, TimestampMixin):
+    """Collapsible channel folder/category with admin-controlled workspace default sort_order."""
+
+    __tablename__ = "channel_categories"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "name", name="uq_ws_categories_ws_name"),
+        Index("ix_ws_categories_ws_order", "workspace_id", "sort_order"),
+        {"schema": WORKSPACE_SCHEMA},
+    )
+
+    id: Mapped[uuid_pk]
+    workspace_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    name: Mapped[str] = mapped_column(String(80), nullable=False)
+    sort_order: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+    is_collapsed_default: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+    )
+
+
+class WorkspaceUserSidebarPreference(Base, TimestampMixin):
+    """Per-user drag-and-drop sidebar ordering override (strictly scoped to one user account)."""
+
+    __tablename__ = "user_sidebar_preferences"
+    __table_args__ = (
+        UniqueConstraint("workspace_id", "user_id", name="uq_ws_sidebar_pref_ws_user"),
+        Index("ix_ws_sidebar_pref_user", "user_id"),
+        {"schema": WORKSPACE_SCHEMA},
+    )
+
+    id: Mapped[uuid_pk]
+    workspace_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("auth.users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    category_order: Mapped[list[str]] = mapped_column(
+        JSONB,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+        nullable=False,
+    )
+    channel_orders: Mapped[dict[str, list[str]]] = mapped_column(
+        JSONB,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+        nullable=False,
+    )
+    dm_order: Mapped[list[str]] = mapped_column(
+        JSONB,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+        nullable=False,
+    )
+    collapsed_category_ids: Mapped[list[str]] = mapped_column(
+        JSONB,
+        default=list,
+        server_default=text("'[]'::jsonb"),
+        nullable=False,
+    )
+
+
+class WorkspaceMessageReaction(Base, TimestampMixin):
+    """Emoji reaction on a workspace message."""
+
+    __tablename__ = "message_reactions"
+    __table_args__ = (
+        UniqueConstraint("message_id", "user_id", "emoji", name="uq_ws_reaction_msg_user_emoji"),
+        Index("ix_ws_reactions_message", "message_id"),
+        Index("ix_ws_reactions_channel", "channel_id"),
+        {"schema": WORKSPACE_SCHEMA},
+    )
+
+    id: Mapped[uuid_pk]
+    workspace_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    channel_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.channels.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    message_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.messages.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("auth.users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    emoji: Mapped[str] = mapped_column(String(32), nullable=False)
+
+
+class WorkspacePinnedMessage(Base, TimestampMixin):
+    """Pinned message inside a workspace channel or thread."""
+
+    __tablename__ = "pinned_messages"
+    __table_args__ = (
+        UniqueConstraint("channel_id", "message_id", name="uq_ws_pinned_channel_msg"),
+        Index("ix_ws_pinned_channel_thread", "channel_id", "thread_id"),
+        {"schema": WORKSPACE_SCHEMA},
+    )
+
+    id: Mapped[uuid_pk]
+    workspace_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    channel_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.channels.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    thread_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.threads.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    message_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.messages.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    pinned_by_user_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("auth.users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+
+class WorkspaceChannelReadState(Base, TimestampMixin):
+    """Per-user last-read cursor for computing unread counts, mention badges, and Catch-Me-Up windows."""
+
+    __tablename__ = "channel_read_states"
+    __table_args__ = (
+        CheckConstraint("last_read_turn_index >= 0", name="ws_read_turn_non_negative"),
+        Index(
+            "ix_ws_read_state_channel_user",
+            "channel_id",
+            "user_id",
+            unique=True,
+            postgresql_where=text("thread_id IS NULL"),
+        ),
+        Index(
+            "ix_ws_read_state_thread_user",
+            "thread_id",
+            "user_id",
+            unique=True,
+            postgresql_where=text("thread_id IS NOT NULL"),
+        ),
+        Index("ix_ws_read_state_ws_user", "workspace_id", "user_id"),
+        {"schema": WORKSPACE_SCHEMA},
+    )
+
+    id: Mapped[uuid_pk]
+    workspace_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    channel_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.channels.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    thread_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.threads.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    user_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("auth.users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    last_read_turn_index: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+    last_read_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        default=lambda: datetime.now(timezone.utc),
+        server_default=func.now(),
+        nullable=False,
+    )
+
+
+class WorkspaceMessageAttachment(Base, TimestampMixin):
+    """S3-backed file/image attachment on a workspace message with optional Knowledge indexing hook."""
+
+    __tablename__ = "message_attachments"
+    __table_args__ = (
+        Index("ix_ws_attachments_message", "message_id"),
+        Index("ix_ws_attachments_workspace", "workspace_id"),
+        {"schema": WORKSPACE_SCHEMA},
+    )
+
+    id: Mapped[uuid_pk]
+    workspace_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.workspaces.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    channel_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.channels.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    message_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{WORKSPACE_SCHEMA}.messages.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    uploaded_by_user_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("auth.users.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    filename: Mapped[str] = mapped_column(String(255), nullable=False)
+    mime_type: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    file_size_bytes: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    storage_key: Mapped[str] = mapped_column(String(512), nullable=False)
+    ingestion_document_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("ingestion.documents.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+
 __all__ = [
     "WORKSPACE_SCHEMA",
     "WorkspaceRole",
     "ChannelVisibility",
+    "ChannelType",
     "ChannelAIMode",
+    "WorkspacePermission",
+    "ALL_WORKSPACE_PERMISSIONS",
     "WorkspaceMessageSenderType",
     "WorkspaceMessageStatus",
     "WorkspaceRunStatus",
@@ -653,4 +1165,14 @@ __all__ = [
     "WorkspaceAgentRun",
     "WorkspaceHILApproval",
     "WorkspaceMCPConnection",
+    "WorkspaceCustomRole",
+    "WorkspaceMemberRole",
+    "WorkspaceChannelRoleAccess",
+    "WorkspaceInvite",
+    "WorkspaceChannelCategory",
+    "WorkspaceUserSidebarPreference",
+    "WorkspaceMessageReaction",
+    "WorkspacePinnedMessage",
+    "WorkspaceChannelReadState",
+    "WorkspaceMessageAttachment",
 ]

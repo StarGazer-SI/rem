@@ -100,6 +100,8 @@ class WorkspaceDocument(Base, TimestampMixin):
         Index("ix_chat_ws_docs_pub_ing", "published_ingestion_document_id"),
         Index("ix_chat_ws_docs_curr_rev", "current_revision_id"),
         Index("ix_chat_ws_docs_lock_run", "locked_by_run_id"),
+        Index("ix_chat_ws_docs_ws_channel", "workspace_id", "workspace_channel_id"),
+        Index("ix_chat_ws_docs_ws_thread", "workspace_thread_id"),
         {"schema": CHAT_SCHEMA},
     )
 
@@ -117,6 +119,21 @@ class WorkspaceDocument(Base, TimestampMixin):
     conversation_id: Mapped[UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         ForeignKey(f"{CHAT_SCHEMA}.conversations.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    workspace_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("workspace.workspaces.id", ondelete="CASCADE"),
+        nullable=True,
+    )
+    workspace_channel_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("workspace.channels.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    workspace_thread_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("workspace.threads.id", ondelete="SET NULL"),
         nullable=True,
     )
     published_ingestion_document_id: Mapped[UUID | None] = mapped_column(
