@@ -22,7 +22,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from base.postgres_base import Base, TimestampMixin, uuid_pk
 
 if TYPE_CHECKING:
-    from modules.personal_chat.chat.model import Conversation, Message
+    from modules.personal_chat.chat.model import Conversation, Folder, Message
     from modules.system.authentication.auth_model import User
 
 MEMORY_SCHEMA = "memory"
@@ -305,9 +305,126 @@ class MemorySyncOutbox(Base, TimestampMixin):
     )
 
 
+class UserMemory(Base, TimestampMixin):
+    """Tier 2 private global user memory (standing preferences, rules, facts; never RAG-filtered)."""
+
+    __tablename__ = "user_memories"
+    __table_args__ = (
+        CheckConstraint("token_count >= 0", name="token_count_non_negative"),
+        Index(
+            "ix_mem_user_memories_owner_pinned",
+            "owner_user_id",
+            desc("is_pinned"),
+            desc("updated_at"),
+        ),
+        Index(
+            "ix_mem_user_memories_source_conv",
+            "source_conversation_id",
+            postgresql_where=text("source_conversation_id IS NOT NULL"),
+        ),
+        {"schema": MEMORY_SCHEMA},
+    )
+
+    id: Mapped[uuid_pk]
+    owner_user_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("auth.users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    category: Mapped[str] = mapped_column(
+        String(32),
+        default="preference",
+        server_default=text("'preference'"),
+        nullable=False,
+    )
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    token_count: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+    is_pinned: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+    )
+    source_conversation_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("chat.conversations.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    owner: Mapped["User"] = relationship("User", foreign_keys=[owner_user_id], viewonly=True)
+
+
+class FolderMemory(Base, TimestampMixin):
+    """Tier 3 private project/folder memory scoped to a user-owned folder (never RAG-filtered)."""
+
+    __tablename__ = "folder_memories"
+    __table_args__ = (
+        CheckConstraint("token_count >= 0", name="token_count_non_negative"),
+        Index(
+            "ix_mem_folder_memories_folder_pinned",
+            "folder_id",
+            desc("is_pinned"),
+            desc("updated_at"),
+        ),
+        Index("ix_mem_folder_memories_owner", "owner_user_id"),
+        Index(
+            "ix_mem_folder_memories_source_conv",
+            "source_conversation_id",
+            postgresql_where=text("source_conversation_id IS NOT NULL"),
+        ),
+        {"schema": MEMORY_SCHEMA},
+    )
+
+    id: Mapped[uuid_pk]
+    owner_user_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("auth.users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    folder_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("chat.folders.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    category: Mapped[str] = mapped_column(
+        String(32),
+        default="fact",
+        server_default=text("'fact'"),
+        nullable=False,
+    )
+    content: Mapped[str] = mapped_column(Text, nullable=False)
+    token_count: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+    is_pinned: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+    )
+    source_conversation_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey("chat.conversations.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+
+    owner: Mapped["User"] = relationship("User", foreign_keys=[owner_user_id], viewonly=True)
+    folder: Mapped["Folder"] = relationship("Folder", foreign_keys=[folder_id], viewonly=True)
+
+
 __all__ = [
     "MEMORY_SCHEMA",
     "ConversationTopic",
     "MemoryTurn",
     "MemorySyncOutbox",
+    "UserMemory",
+    "FolderMemory",
 ]

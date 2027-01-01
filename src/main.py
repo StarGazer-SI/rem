@@ -77,6 +77,7 @@ from modules.mcp_server.registry.repository import MCPRegistryRepository
 from modules.mcp_server.registry.router import router as mcp_registry_router
 from modules.mcp_server.registry.service import MCPRegistryService
 from modules.mcp_server.server import mcp_http_app
+from modules.model_memory.personal_chat.router import router as personal_memory_router
 from modules.personal_chat.agent.router import router as personal_chat_agent_router
 from modules.personal_chat.agent.run_manager import agent_run_manager
 from modules.personal_chat.chat.router import router as personal_chat_router
@@ -343,6 +344,7 @@ app.include_router(personal_chat_folders_router)
 app.include_router(personal_chat_router)
 app.include_router(personal_chat_agent_router)
 app.include_router(personal_chat_documents_router)
+app.include_router(personal_memory_router)
 app.include_router(mcp_registry_router)
 app.mount("/mcp", mcp_http_app)
 

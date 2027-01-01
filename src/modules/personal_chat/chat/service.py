@@ -1180,7 +1180,31 @@ class ChatService:
 
         folder = conversation.folder
 
+        # Static -> Dynamic Zone 1 ordering (KV-cache friendly):
+        # Tier 1 (Safe Profile Identity) -> Tier 2 (Global User Memory) ->
+        # Tier 3 (Project/Folder Memory + Folder Instructions) -> Conversation Instructions
         instruction_parts: list[str] = []
+        db_session = getattr(self.repo, "db", None)
+        if db_session is not None and hasattr(db_session, "execute"):
+            try:
+                from modules.model_memory.personal_chat.memory_control import (
+                    build_zone1_memory_prefix,
+                )
+
+                tiered_prefix = await build_zone1_memory_prefix(
+                    db_session,
+                    owner_user_id=owner_user_id,
+                    folder_id=conversation.folder_id,
+                )
+                if tiered_prefix:
+                    instruction_parts.append(tiered_prefix)
+            except Exception as exc:
+                logger.debug(
+                    "Tier 1-3 Zone 1 memory prefix skipped for conv={} ({}: {}).",
+                    conversation_id,
+                    type(exc).__name__,
+                    exc,
+                )
         if folder is not None and (folder.custom_instructions or "").strip():
             instruction_parts.append(folder.custom_instructions.strip())
         if (conversation.custom_instructions or "").strip():

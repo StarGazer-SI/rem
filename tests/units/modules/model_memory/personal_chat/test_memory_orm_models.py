@@ -21,6 +21,8 @@ EXPECTED_MEMORY_TABLES = {
     "memory.conversation_topics",
     "memory.memory_turns",
     "memory.sync_outbox",
+    "memory.user_memories",
+    "memory.folder_memories",
 }
 
 
@@ -169,3 +171,12 @@ def test_memory_alembic_migrations_load_cleanly() -> None:
     assert mod_v2.revision == "b2d4e6f80912"
     assert mod_v2.down_revision == "a1c2e3f4b506"
     assert callable(mod_v2.upgrade) and callable(mod_v2.downgrade)
+
+    v3_path = versions_dir / "c3e5f7a91024_add_user_and_folder_memories.py"
+    spec_v3 = importlib.util.spec_from_file_location("memory_migration_v3", v3_path)
+    assert spec_v3 is not None and spec_v3.loader is not None
+    mod_v3 = importlib.util.module_from_spec(spec_v3)
+    spec_v3.loader.exec_module(mod_v3)
+    assert mod_v3.revision == "c3e5f7a91024"
+    assert mod_v3.down_revision == "b2d4e6f80912"
+    assert callable(mod_v3.upgrade) and callable(mod_v3.downgrade)
