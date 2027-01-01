@@ -14,7 +14,7 @@ All clients read runtime configuration from `src/core/settings.py` (loaded from 
 
 ## 1. Unified Multimodal LLM (`src/clients/openai_client.py`)
 
-Project Rem requires a **vision-capable multimodal model** as `MAIN_LLM_MODEL_NAME`, handling chat, attachments, MCP image inspection, and PDF/tabular image ingestion without a separate VLM provider stack. An optional `ROUTER_LLM_MODEL_NAME` may be configured for fast text routing (falls back to `MAIN_LLM_MODEL_NAME`).
+Rem requires a **vision-capable multimodal model** as `MAIN_LLM_MODEL_NAME`, handling chat, attachments, MCP image inspection, and PDF/tabular image ingestion without a separate VLM provider stack. An optional `ROUTER_LLM_MODEL_NAME` may be configured for fast text routing (falls back to `MAIN_LLM_MODEL_NAME`).
 
 | Env Variable | Default | Purpose |
 | --- | --- | --- |

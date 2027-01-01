@@ -1,4 +1,4 @@
-"""Real HTTP/ASGI SSE client and frame parser for live Project Rem E2E evaluation.
+"""Real HTTP/ASGI SSE client and frame parser for live Rem E2E evaluation.
 
 Supports both execution targets defined in ``02_end_to_end_route_evaluation.md``:
 - ``--target asgi``: In-process ``httpx.AsyncClient(transport=ASGITransport(app=app))``
@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 
 
 class ParsedSSEEvent(BaseModel):
-    """Single parsed SSE frame emitted by Project Rem's detached agent run stream."""
+    """Single parsed SSE frame emitted by Rem's detached agent run stream."""
 
     seq: int | None = Field(default=None)
     event: str = Field(...)
@@ -90,7 +90,7 @@ def parse_sse_block(raw_block: str, *, elapsed_ms: float = 0.0) -> ParsedSSEEven
         except json.JSONDecodeError:
             payload = {"raw": raw_data}
 
-    # Project Rem wire payload wraps {"seq", "event", "route", "data"}
+    # Rem wire payload wraps {"seq", "event", "route", "data"}
     inner_data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
     resolved_seq = payload.get("seq", event_id)
     if resolved_seq is not None:
@@ -248,7 +248,7 @@ def assemble_trace_from_events(
 
 
 class EvalSSEClient:
-    """Async HTTP/ASGI client driving real Project Rem personal chat & HIL endpoints."""
+    """Async HTTP/ASGI client driving real Rem personal chat & HIL endpoints."""
 
     def __init__(
         self,

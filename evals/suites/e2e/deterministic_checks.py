@@ -1,4 +1,4 @@
-"""Deterministic E2E assertions for Project Rem 4-tier route evaluations.
+"""Deterministic E2E assertions for Rem 4-tier route evaluations.
 
 Validates:
 - Route classification & asymmetric safety (0% unsafe ``snapshot`` leak).

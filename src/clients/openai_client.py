@@ -176,7 +176,7 @@ async def probe_model_vision_support(
     except BadRequestError as exc:
         raise VisionCapabilityError(
             f"Model '{cleaned_model}' does not support vision/image inputs ({exc}). "
-            "Project Rem requires a vision-capable multimodal model as the primary LLM."
+            "Rem requires a vision-capable multimodal model as the primary LLM."
         ) from exc
     except Exception as exc:
         raise VisionCapabilityError(

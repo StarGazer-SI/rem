@@ -1,7 +1,7 @@
 ---
 name: sqlalchemy
 description: >-
-  Standard practices, model patterns, repository wrappers, and async database conventions for SQLAlchemy 2.0 in the Project Rem codebase. Use when creating or modifying ORM models, repositories, database sessions, and executing queries.
+  Standard practices, model patterns, repository wrappers, and async database conventions for SQLAlchemy 2.0 in the Rem codebase. Use when creating or modifying ORM models, repositories, database sessions, and executing queries.
 ---
 
 # SQLAlchemy 2.0 & Async Database Standards

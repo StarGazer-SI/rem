@@ -1,7 +1,7 @@
 # Architecture Standards Navigation
 
 ## Overview
-System-wide engineering standards governing macro module structure, separation of concerns, orchestrator control flow, file naming, and factory/DI patterns across Project Rem.
+System-wide engineering standards governing macro module structure, separation of concerns, orchestrator control flow, file naming, and factory/DI patterns across Rem.
 
 ## Navigational Index
 

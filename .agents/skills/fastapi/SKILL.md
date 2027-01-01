@@ -1,7 +1,7 @@
 ---
 name: FastAPI Asynchronous & Architecture Standards
 description: >-
-    This document establishes the mandatory standards for route structuring, asynchronous I/O, lifespan management, HTTP status handling, and dependency injection across the Project Rem backend.
+    This document establishes the mandatory standards for route structuring, asynchronous I/O, lifespan management, HTTP status handling, and dependency injection across the Rem backend.
 
 ---
 

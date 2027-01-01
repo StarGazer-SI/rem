@@ -1,7 +1,7 @@
 {
   "dataset_name": "e2e_routes_eval_dataset",
   "schema_version": "1.0",
-  "description": "28 golden end-to-end real-AI scenarios covering all 4 Project Rem routing tiers (snapshot, single_step, multi_step, agentic), RAG citations, pinned-doc isolation, DuckDB SQL, VLM vision, external MCP auth dispatch, RBAC enforcement, memory topic drift, ChildLabourer ReAct + Turn Tracker stagnation, HIL pause/approve/reject/NL-approve/RBAC-revoke, and LangGraph checkpoint resume.",
+  "description": "28 golden end-to-end real-AI scenarios covering all 4 Rem routing tiers (snapshot, single_step, multi_step, agentic), RAG citations, pinned-doc isolation, DuckDB SQL, VLM vision, external MCP auth dispatch, RBAC enforcement, memory topic drift, ChildLabourer ReAct + Turn Tracker stagnation, HIL pause/approve/reject/NL-approve/RBAC-revoke, and LangGraph checkpoint resume.",
   "scenarios": [
     {
       "case_id": "E2E_SN_01",

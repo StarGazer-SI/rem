@@ -1,7 +1,7 @@
 ---
 name: llm-vlm-and-reranker-clients
 description: >-
-  Provider-agnostic OpenAI/VLM/Embedder client factories, VLM image delivery modes, LiteLLM reranker error translation, Two-Anchor score calibration, and dynamic Top-K pruning in Project Rem.
+  Provider-agnostic OpenAI/VLM/Embedder client factories, VLM image delivery modes, LiteLLM reranker error translation, Two-Anchor score calibration, and dynamic Top-K pruning in Rem.
 ---
 
 # LLM, VLM, Embedder & Reranker Client Standards

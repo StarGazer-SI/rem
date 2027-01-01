@@ -2,7 +2,7 @@
 
 Stateless LLMs have no built-in awareness that they are repeating the exact same tool call, hitting the exact same failing query, or oscillating endlessly between planning and verification. Traditional agent frameworks paper over this with low arbitrary tool-call caps (`max_tool_calls = 3`, `max_steps = 5`), which prematurely cut off legitimate complex workflows while still wasting tokens on stuck loops.
 
-Project Rem replaces arbitrary low tool caps with a **checkpoint-serializable Turn Tracker** (`StagnationTracker` in `src/modules/router/guardrails/stagnation.py`). It tracks every reasoning/action turn across **both** the outer `AgenticRouter` Supervisor and every universal `ChildLabourer` worker (including `MultiStepRouter`), alerts the stateless model explicitly when it begins repeating itself, cleanly halts unrecoverable loops, and replaces hard cutoffs with a generous **resumable soft checkpoint** backed by PostgreSQL LangGraph checkpoints.
+Rem replaces arbitrary low tool caps with a **checkpoint-serializable Turn Tracker** (`StagnationTracker` in `src/modules/router/guardrails/stagnation.py`). It tracks every reasoning/action turn across **both** the outer `AgenticRouter` Supervisor and every universal `ChildLabourer` worker (including `MultiStepRouter`), alerts the stateless model explicitly when it begins repeating itself, cleanly halts unrecoverable loops, and replaces hard cutoffs with a generous **resumable soft checkpoint** backed by PostgreSQL LangGraph checkpoints.
 
 ---
 

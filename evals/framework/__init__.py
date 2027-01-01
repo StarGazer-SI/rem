@@ -1,4 +1,4 @@
-"""Project Rem AI Evaluation Framework (Canonical v2.0).
+"""Rem AI Evaluation Framework (Canonical v2.0).
 
 Uses PEP 562 lazy attribute loading so both ``from evals.framework import ...``
 and ``python -m evals.framework.<module>`` work cleanly without ``runpy`` warnings.

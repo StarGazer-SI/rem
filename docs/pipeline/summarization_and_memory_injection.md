@@ -1,6 +1,6 @@
 # Summarization Pipeline & Memory Injection (Topic Bucket v2)
 
-This document explains the two runtime halves of Project Rem's **Topic Bucket v2 Personal Conversational Memory**:
+This document explains the two runtime halves of Rem's **Topic Bucket v2 Personal Conversational Memory**:
 1. **Background Write, Routing & Compaction Pipeline** (`write_graph.py`) — immediate raw turn persistence with `action_trace`, hysteresis + Option B async LLM Topic Routing, pre-creation semantic dedup, strict `4,000`-token per-topic Two-Band compaction, and transactional outbox sync.
 2. **Read & 3-Zone KV-Cache Memory Injection Pipeline** (`read_graph.py` + Router Zone 1/2/3) — `<= 1` topic 0ms short-circuit, Dynamic Topic RAG for multi-topic threads, KV-cache-friendly prompt assembly, and on-demand `inspect_prev_turns`.
 

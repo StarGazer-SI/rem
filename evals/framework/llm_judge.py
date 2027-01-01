@@ -3,7 +3,7 @@
 Features:
 - Dedicated ``EVAL_JUDGE_*`` environment configuration (independent from SUT model).
 - ``detect_same_model_family`` bias audit flag.
-- Reference-grounded rubric registry across all 7 Project Rem AI layers.
+- Reference-grounded rubric registry across all 7 Rem AI layers.
 - Evidence-First CoT Pydantic v2 wire schema (``evidence_quotes`` -> ``rationale`` -> ``score``).
 - Strict ``json_schema`` structured output with ``json_object`` fallback and 1 repair retry.
 - ``tenacity`` exponential backoff on transient API errors + bounded ``asyncio.Semaphore`` fan-out.
@@ -619,7 +619,7 @@ def _build_rubric_system_prompt(
         )
     allowed_tags = ", ".join(tag.value for tag in FailureModeTag)
     return (
-        "You are an impartial, strict AI evaluation judge for Project Rem.\n"
+        "You are an impartial, strict AI evaluation judge for Rem.\n"
         f"Rubric: {rubric.rubric_version} (layer: {rubric.layer})\n"
         f"{rubric.instructions}\n\n"
         "Criteria to score (integer 1..5):\n"

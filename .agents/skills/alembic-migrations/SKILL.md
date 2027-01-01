@@ -1,7 +1,7 @@
 ---
 name: alembic-migration
 description: >-
-   Standard operating procedure for creating, modifying, reviewing, and handling Alembic database migrations in the Project Rem codebase. Use whenever database schema changes, new tables, columns, indexes, or enums are created or altered.
+   Standard operating procedure for creating, modifying, reviewing, and handling Alembic database migrations in the Rem codebase. Use whenever database schema changes, new tables, columns, indexes, or enums are created or altered.
 ---
 
 # Alembic Database Migration Guide

@@ -1,6 +1,6 @@
 # Future Improvements
 
-> **Notice:** Everything documented in this directory represents **future improvements** and backlog ideas for Project Rem. None of the items listed here are currently implemented or scheduled for immediate execution unless explicitly promoted into an active plan under `.AGENTS.DEVELOPMENT.PLAN/`.
+> **Notice:** Everything documented in this directory represents **future improvements** and backlog ideas for Rem. None of the items listed here are currently implemented or scheduled for immediate execution unless explicitly promoted into an active plan under `.AGENTS.DEVELOPMENT.PLAN/`.
 
 ## Purpose
 - Capture well-researched optimization ideas, architectural enhancements, and operational trade-offs before context is lost.

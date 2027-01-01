@@ -1,4 +1,4 @@
-"""Shared deterministic evaluation metrics for Project Rem AI layers.
+"""Shared deterministic evaluation metrics for Rem AI layers.
 
 Pure-Python (stdlib-only) implementations of:
 - Information Retrieval (IR) metrics: Hit@K, Recall@K, MRR, DCG@K, nDCG@K.

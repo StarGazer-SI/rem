@@ -455,7 +455,7 @@ def build_tier0_env_export(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate Project Rem Tier 0 + Tier 1 configuration manifest (JSON Schema)."
+        description="Generate Rem Tier 0 + Tier 1 configuration manifest (JSON Schema)."
     )
     parser.add_argument(
         "--format",

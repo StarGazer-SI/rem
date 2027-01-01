@@ -1,7 +1,7 @@
 ---
 name: langgraph-stategraph-pipelines
 description: >-
-  LangGraph StateGraph orchestration standards in Project Rem: TypedDict state, compile-once graphs, per-call RunnableConfig dependency injection for DB sessions and FastMCP clients, custom SSE event streaming via get_stream_writer, bounded tool loops, and HIL/lock boundaries.
+  LangGraph StateGraph orchestration standards in Rem: TypedDict state, compile-once graphs, per-call RunnableConfig dependency injection for DB sessions and FastMCP clients, custom SSE event streaming via get_stream_writer, bounded tool loops, and HIL/lock boundaries.
 ---
 
 # LangGraph `StateGraph` Pipeline Standards

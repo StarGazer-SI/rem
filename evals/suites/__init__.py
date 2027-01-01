@@ -1,1 +1,1 @@
-"""Headless evaluation suites for Project Rem."""
+"""Headless evaluation suites for Rem."""

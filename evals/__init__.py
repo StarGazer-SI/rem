@@ -1,1 +1,1 @@
-"""Evaluation package for Project Rem."""
+"""Evaluation package for Rem."""

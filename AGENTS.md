@@ -1,4 +1,4 @@
-# Project Rem Overview
+# Rem Overview
 
 A collaborative AI workspace for daily office operations where users work with personal agents in chats or alongside team members in group channels—similar mirroring real-office member heirarchy with autonomous agents embedded inside. Built on a client- and environment-agnostic architecture, it supports pluggable LLM backends (e.g., OpenAI, llama.cpp) and runs identically across cloud, self-hosted, and hybrid deployments.
 

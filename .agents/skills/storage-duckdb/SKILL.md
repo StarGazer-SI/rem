@@ -1,7 +1,7 @@
 ---
 name: s3-storage-and-duckdb
 description: >-
-  Environment-agnostic aioboto3 S3 storage (addressing style, split-horizon presigning, streaming) and DuckDB multi-backend analytical engine (local, s3_parquet, motherduck, write locking) in Project Rem.
+  Environment-agnostic aioboto3 S3 storage (addressing style, split-horizon presigning, streaming) and DuckDB multi-backend analytical engine (local, s3_parquet, motherduck, write locking) in Rem.
 ---
 
 # S3 Object Storage & DuckDB Standards
