@@ -1,3 +1,4 @@
+import hashlib
 from typing import Any
 from urllib.parse import urlparse
 
@@ -205,12 +206,207 @@ def optional_reasoning_kwargs(reasoning_effort: str | None = None) -> dict[str, 
 # so subsequent turns skip the extra BadRequestError round-trip.
 _UNSUPPORTED_THINKING_STREAM_MODELS: set[tuple[str, str]] = set()
 
+# Cache of (base_url, model_name) pairs known to reject explicit prompt-cache hints
+# (e.g. prompt_cache_key or Anthropic cache_control breakpoints).
+_UNSUPPORTED_PROMPT_CACHE_MODELS: set[tuple[str, str]] = set()
+
+_OPENAI_PROMPT_CACHE_KEY_HOSTS: frozenset[str] = frozenset({"api.openai.com"})
+_OPENAI_PROMPT_CACHE_KEY_SUFFIXES: tuple[str, ...] = (".openai.azure.com",)
+_ANTHROPIC_CACHE_CONTROL_HOSTS: frozenset[str] = frozenset({"api.anthropic.com"})
+
 
 def _client_base_url_key(client: AsyncOpenAI) -> str:
     try:
-        return str(getattr(client, "base_url", "") or "").rstrip("/").lower()
+        raw = getattr(client, "base_url", "")
+        if not isinstance(raw, (str, bytes)) and not hasattr(raw, "host"):
+            # Guard against unittest MagicMock objects whose str() is "<MagicMock ...>"
+            return ""
+        text = str(raw or "").strip().rstrip("/").lower()
+        if not (text.startswith("http://") or text.startswith("https://")):
+            return ""
+        return text
     except Exception:
         return ""
+
+
+def build_prompt_cache_key(*parts: object) -> str | None:
+    """Build a deterministic, PII-free prompt cache routing key from scope identifiers."""
+    tokens = [str(p).strip() for p in parts if p is not None and str(p).strip()]
+    if not tokens:
+        return None
+    digest = hashlib.sha256("|".join(tokens).encode("utf-8")).hexdigest()[:24]
+    return f"rem-kv-{digest}"
+
+
+def _supports_openai_prompt_cache_key(host: str) -> bool:
+    return host in _OPENAI_PROMPT_CACHE_KEY_HOSTS or host.endswith(
+        _OPENAI_PROMPT_CACHE_KEY_SUFFIXES
+    )
+
+
+def _supports_anthropic_cache_control(host: str, model: str) -> bool:
+    if host in _ANTHROPIC_CACHE_CONTROL_HOSTS:
+        return True
+    if host == "openrouter.ai" and "claude" in model.strip().lower():
+        return True
+    return False
+
+
+def _attach_ephemeral_cache_control(message: dict[str, Any]) -> dict[str, Any]:
+    """Return a shallow copy of ``message`` with Anthropic ``cache_control`` on its last text block."""
+    content = message.get("content")
+    if isinstance(content, str):
+        if not content.strip():
+            return dict(message)
+        return {
+            **message,
+            "content": [
+                {
+                    "type": "text",
+                    "text": content,
+                    "cache_control": {"type": "ephemeral"},
+                }
+            ],
+        }
+    if isinstance(content, list) and content:
+        copied_blocks = [
+            dict(blk) if isinstance(blk, dict) else blk for blk in content
+        ]
+        for idx in range(len(copied_blocks) - 1, -1, -1):
+            blk = copied_blocks[idx]
+            if isinstance(blk, dict) and blk.get("type") == "text":
+                copied_blocks[idx] = {**blk, "cache_control": {"type": "ephemeral"}}
+                return {**message, "content": copied_blocks}
+    return dict(message)
+
+
+def apply_provider_prompt_cache_hints(
+    client: AsyncOpenAI,
+    *,
+    model: str,
+    messages: list[dict[str, Any]],
+    prompt_cache_key: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any], bool]:
+    """Apply provider-specific KV / prompt-cache hints without breaking local runtimes.
+
+    - **OpenAI / Azure OpenAI**: attaches ``extra_body={"prompt_cache_key": ...}`` for
+      higher multi-user cache-shard affinity alongside automatic prefix caching.
+    - **Anthropic / OpenRouter Claude**: attaches ``cache_control: {"type": "ephemeral"}``
+      breakpoints to Zone 1 (``messages[0]``) and the end of Zone 2 (``messages[-2]`` when
+      multi-turn history exists) without mutating the caller's ``messages``.
+    - **Local runtimes (Ollama, vLLM, SGLang, llama.cpp) & Gemini/DeepSeek/Groq**: leaves
+      messages and kwargs untouched so native automatic prefix caching runs with zero
+      risk of rejecting proprietary parameters.
+
+    Returns ``(effective_messages, extra_kwargs, hints_applied)``.
+    """
+    base_key = _client_base_url_key(client)
+    if not base_key:
+        return messages, {}, False
+
+    cache_tuple = (base_key, model.strip().lower())
+    if cache_tuple in _UNSUPPORTED_PROMPT_CACHE_MODELS:
+        return messages, {}, False
+
+    host = (urlparse(base_key).hostname or "").lower()
+
+    if _supports_anthropic_cache_control(host, model):
+        if not messages:
+            return messages, {}, False
+        copied = list(messages)
+        applied = False
+        # Zone 1: Frozen system prefix (messages[0])
+        if copied[0].get("role") == "system":
+            copied[0] = _attach_ephemeral_cache_control(copied[0])
+            applied = True
+        # Zone 2: End of append-only conversation history immediately before Zone 3 current turn
+        if len(copied) >= 3 and copied[-2].get("role") in ("assistant", "user", "tool"):
+            copied[-2] = _attach_ephemeral_cache_control(copied[-2])
+            applied = True
+        return copied, {}, applied
+
+    if prompt_cache_key and _supports_openai_prompt_cache_key(host):
+        return messages, {"extra_body": {"prompt_cache_key": prompt_cache_key}}, True
+
+    return messages, {}, False
+
+
+def _merge_request_kwargs(
+    first: dict[str, Any],
+    second: dict[str, Any],
+) -> dict[str, Any]:
+    """Merge two OpenAI request kwarg dicts, deep-merging top-level ``extra_body`` dicts."""
+    if not first:
+        return dict(second)
+    if not second:
+        return dict(first)
+    merged = dict(first)
+    for k, v in second.items():
+        if (
+            k == "extra_body"
+            and isinstance(merged.get("extra_body"), dict)
+            and isinstance(v, dict)
+        ):
+            merged["extra_body"] = {**merged["extra_body"], **v}
+        else:
+            merged[k] = v
+    return merged
+
+
+def extract_cached_prompt_tokens(usage: Any) -> int | None:
+    """Safely extract cached prompt token count from OpenAI, Gemini, DeepSeek, or Anthropic usage."""
+    if usage is None:
+        return None
+    try:
+        details = getattr(usage, "prompt_tokens_details", None)
+        if details is not None:
+            cached = (
+                details.get("cached_tokens")
+                if isinstance(details, dict)
+                else getattr(details, "cached_tokens", None)
+            )
+            if isinstance(cached, int) and cached >= 0:
+                return cached
+
+        for attr in ("cache_read_input_tokens", "cached_tokens"):
+            val = getattr(usage, attr, None)
+            if isinstance(val, int) and val >= 0:
+                return val
+
+        extra = getattr(usage, "model_extra", None)
+        if isinstance(extra, dict):
+            for key in ("cache_read_input_tokens", "cached_tokens"):
+                val = extra.get(key)
+                if isinstance(val, int) and val >= 0:
+                    return val
+    except Exception:
+        return None
+    return None
+
+
+def log_prompt_cache_usage(*, route: str, model: str, usage: Any) -> None:
+    """Emit a debug telemetry log when a provider reports KV prompt-cache hits."""
+    cached = extract_cached_prompt_tokens(usage)
+    if cached is None or cached <= 0:
+        return
+    prompt_tokens = getattr(usage, "prompt_tokens", None)
+    if isinstance(prompt_tokens, int) and prompt_tokens > 0:
+        ratio = (cached / prompt_tokens) * 100.0
+        logger.debug(
+            "KV prompt cache hit (route={}, model={}, cached_tokens={}/{}, hit_rate={:.1f}%).",
+            route,
+            model,
+            cached,
+            prompt_tokens,
+            ratio,
+        )
+    else:
+        logger.debug(
+            "KV prompt cache hit (route={}, model={}, cached_tokens={}).",
+            route,
+            model,
+            cached,
+        )
 
 
 def _build_thinking_stream_kwargs(
@@ -263,12 +459,17 @@ async def create_chat_stream_with_fallback(
     tools: list[dict[str, Any]] | None = None,
     enable_thinking: bool = True,
     reasoning_effort: str | None = None,
+    prompt_cache_key: str | None = None,
 ) -> Any:
-    """Create a streaming chat completion with automatic zero-error thinking fallback.
+    """Create a streaming chat completion with automatic zero-error cache & thinking fallback.
 
-    If a model or provider rejects ``reasoning_effort`` or provider-specific
-    ``extra_body`` thought parameters with ``BadRequestError``, caches the model as
-    unsupported and immediately retries cleanly without thinking kwargs.
+    1. Applies provider-appropriate KV prompt-cache hints (OpenAI ``prompt_cache_key``,
+       Anthropic/OpenRouter Claude ``cache_control`` breakpoints; untouched for local
+       Ollama/vLLM/llama.cpp so native prefix caching runs without errors).
+    2. Applies optional reasoning/thought-summary kwargs when enabled.
+    3. If a provider rejects cache hints or thinking kwargs with ``BadRequestError``,
+       caches the unsupported capability for ``(base_url, model)`` and immediately retries
+       cleanly without the rejected parameter.
     """
     base_kwargs: dict[str, Any] = {
         "model": model,
@@ -282,20 +483,65 @@ async def create_chat_stream_with_fallback(
         base_kwargs["tools"] = tools
         base_kwargs["tool_choice"] = "auto"
 
+    cached_messages, cache_kwargs, cache_applied = apply_provider_prompt_cache_hints(
+        client,
+        model=model,
+        messages=messages,
+        prompt_cache_key=prompt_cache_key,
+    )
     thinking_kwargs = _build_thinking_stream_kwargs(
         client,
         model=model,
         enable_thinking=enable_thinking,
         reasoning_effort=reasoning_effort,
     )
-    if not thinking_kwargs:
+
+    if not thinking_kwargs and not cache_applied:
         return await client.chat.completions.create(**base_kwargs)
 
+    base_key = _client_base_url_key(client)
+    model_key = (base_key, model.strip().lower())
+    first_kwargs = _merge_request_kwargs(
+        {**base_kwargs, "messages": cached_messages},
+        _merge_request_kwargs(thinking_kwargs, cache_kwargs),
+    )
+
     try:
-        return await client.chat.completions.create(**base_kwargs, **thinking_kwargs)
+        return await client.chat.completions.create(**first_kwargs)
     except BadRequestError as exc:
-        base_key = _client_base_url_key(client)
-        _UNSUPPORTED_THINKING_STREAM_MODELS.add((base_key, model.strip().lower()))
+        # Step 1: If explicit prompt-cache hints were applied, retry without them first
+        # (preserves thinking stream when only cache hints were rejected).
+        if cache_applied:
+            logger.info(
+                "Model '%s' rejected prompt-cache parameters (%s); falling back without explicit cache hints.",
+                model,
+                exc,
+            )
+            if thinking_kwargs:
+                try:
+                    stream = await client.chat.completions.create(
+                        **base_kwargs, **thinking_kwargs
+                    )
+                    if base_key:
+                        _UNSUPPORTED_PROMPT_CACHE_MODELS.add(model_key)
+                    return stream
+                except BadRequestError as exc2:
+                    if base_key:
+                        _UNSUPPORTED_THINKING_STREAM_MODELS.add(model_key)
+                    logger.info(
+                        "Model '%s' also rejected thinking stream parameters (%s); falling back to standard stream.",
+                        model,
+                        exc2,
+                    )
+                    return await client.chat.completions.create(**base_kwargs)
+
+            if base_key:
+                _UNSUPPORTED_PROMPT_CACHE_MODELS.add(model_key)
+            return await client.chat.completions.create(**base_kwargs)
+
+        # Step 2: Only thinking kwargs were applied -> cache & retry cleanly.
+        if base_key:
+            _UNSUPPORTED_THINKING_STREAM_MODELS.add(model_key)
         logger.info(
             "Model '%s' rejected thinking stream parameters (%s); falling back to standard stream.",
             model,

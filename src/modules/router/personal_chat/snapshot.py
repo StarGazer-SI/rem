@@ -20,9 +20,11 @@ from tenacity import (
 )
 
 from clients.openai_client import (
+    build_prompt_cache_key,
     create_chat_stream_with_fallback,
     extract_reasoning_delta,
     get_llm_client,
+    log_prompt_cache_usage,
     optional_reasoning_kwargs,
 )
 from core.runtime_config import get_runtime_config
@@ -136,6 +138,7 @@ class SnapshotRouter:
         has_images: bool = False,
         model_name: str | None = None,
         history_messages: list[dict[str, Any]] | None = None,
+        prompt_cache_key: str | None = None,
     ) -> Any:
         messages: list[dict[str, Any]] = [{"role": "system", "content": instruction}]
         if history_messages:
@@ -149,6 +152,7 @@ class SnapshotRouter:
             timeout=self.timeout,
             messages=messages,
             enable_thinking=False,
+            prompt_cache_key=prompt_cache_key,
         )
 
     @staticmethod
@@ -292,8 +296,22 @@ class SnapshotRouter:
             }
             if history_messages:
                 stream_kwargs["history_messages"] = history_messages
+            cache_key = build_prompt_cache_key(
+                "snapshot",
+                getattr(request, "user_id", None),
+                getattr(request, "conversation_id", None),
+            )
+            if cache_key:
+                stream_kwargs["prompt_cache_key"] = cache_key
             stream = await self._chat_stream(**stream_kwargs)
             async for chunk in stream:
+                chunk_usage = getattr(chunk, "usage", None)
+                if chunk_usage is not None:
+                    log_prompt_cache_usage(
+                        route="snapshot",
+                        model=active_model,
+                        usage=chunk_usage,
+                    )
                 choices = getattr(chunk, "choices", None) or []
                 if not choices:
                     continue

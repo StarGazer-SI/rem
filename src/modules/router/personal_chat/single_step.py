@@ -25,9 +25,11 @@ from tenacity import (
 )
 
 from clients.openai_client import (
+    build_prompt_cache_key,
     create_chat_stream_with_fallback,
     extract_reasoning_delta,
     get_llm_client,
+    log_prompt_cache_usage,
 )
 from core.runtime_config import get_runtime_config
 from core.settings import settings
@@ -413,6 +415,7 @@ class SingleStepRouter:
         tools: list[dict[str, Any]] | None,
         has_images: bool = False,
         model_name: str | None = None,
+        prompt_cache_key: str | None = None,
     ) -> Any:
         return await create_chat_stream_with_fallback(
             self.client,
@@ -423,6 +426,7 @@ class SingleStepRouter:
             messages=messages,
             tools=tools,
             enable_thinking=True,
+            prompt_cache_key=prompt_cache_key,
         )
 
     async def _retrieve_and_hydrate(
@@ -1066,14 +1070,27 @@ class SingleStepRouter:
             thought_sanitizer = StreamingThoughtSanitizer()
 
             try:
+                cache_key = build_prompt_cache_key(
+                    "single_step",
+                    getattr(req, "user_id", None),
+                    getattr(req, "conversation_id", None),
+                )
                 stream = await router._create_stream(
                     messages=messages,
                     tools=active_tools,
                     has_images=bool(req.inline_images)
                     or any(c.chunk_type == "image" for c in (state.get("chunks") or [])),
                     model_name=req.model_name,
+                    prompt_cache_key=cache_key,
                 )
                 async for chunk in stream:
+                    chunk_usage = getattr(chunk, "usage", None)
+                    if chunk_usage is not None:
+                        log_prompt_cache_usage(
+                            route="single_step",
+                            model=req.model_name or router.model_name,
+                            usage=chunk_usage,
+                        )
                     choices = getattr(chunk, "choices", None) or []
                     if not choices:
                         continue

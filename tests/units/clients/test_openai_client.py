@@ -267,3 +267,154 @@ class TestStructuredCompletionRecovery:
         assert mock_client.chat.completions.parse.await_args_list[0].kwargs["reasoning_effort"] == "none"
         assert "reasoning_effort" not in mock_client.chat.completions.parse.await_args_list[1].kwargs
         assert mock_client.chat.completions.create.await_count == 1
+
+
+class TestProviderKVCacheHintsAndFallback:
+    """Provider-aware KV prompt-cache hints with zero-error local fallback."""
+
+    def setup_method(self) -> None:
+        openai_module._UNSUPPORTED_PROMPT_CACHE_MODELS.clear()
+        openai_module._UNSUPPORTED_THINKING_STREAM_MODELS.clear()
+
+    def test_build_prompt_cache_key_is_deterministic_and_pii_free(self) -> None:
+        k1 = openai_module.build_prompt_cache_key("single_step", "user-123", "conv-456")
+        k2 = openai_module.build_prompt_cache_key("single_step", "user-123", "conv-456")
+        k3 = openai_module.build_prompt_cache_key("single_step", "user-123", "conv-999")
+        assert k1 == k2
+        assert k1 != k3
+        assert k1 is not None and k1.startswith("rem-kv-")
+        assert "user-123" not in k1 and "conv-456" not in k1
+        assert openai_module.build_prompt_cache_key(None, "") is None
+
+    @pytest.mark.asyncio
+    async def test_openai_host_sends_prompt_cache_key_and_falls_back_cleanly_on_rejection(
+        self,
+    ) -> None:
+        req = httpx.Request("POST", "https://api.openai.com/v1/chat/completions")
+        bad_req = BadRequestError(
+            "unknown parameter prompt_cache_key",
+            response=httpx.Response(400, request=req),
+            body={"error": "unknown"},
+        )
+        ok_stream = SimpleNamespace(tag="ok")
+        mock_client = MagicMock()
+        mock_client.base_url = "https://api.openai.com/v1"
+        mock_client.chat.completions.create = AsyncMock(
+            side_effect=[bad_req, ok_stream, ok_stream]
+        )
+
+        msgs = [
+            {"role": "system", "content": "Zone 1 system prompt"},
+            {"role": "user", "content": "Hello"},
+        ]
+        res1 = await openai_module.create_chat_stream_with_fallback(
+            mock_client,
+            model="gpt-4o-mini",
+            messages=msgs,
+            temperature=0.2,
+            max_tokens=512,
+            timeout=20.0,
+            enable_thinking=False,
+            prompt_cache_key="rem-kv-test123",
+        )
+        assert res1 is ok_stream
+        assert mock_client.chat.completions.create.await_count == 2
+        first_kwargs = mock_client.chat.completions.create.await_args_list[0].kwargs
+        second_kwargs = mock_client.chat.completions.create.await_args_list[1].kwargs
+        assert first_kwargs["extra_body"] == {"prompt_cache_key": "rem-kv-test123"}
+        assert "extra_body" not in second_kwargs
+
+        # Subsequent call skips prompt_cache_key immediately (cached unsupported)
+        res2 = await openai_module.create_chat_stream_with_fallback(
+            mock_client,
+            model="gpt-4o-mini",
+            messages=msgs,
+            temperature=0.2,
+            max_tokens=512,
+            timeout=20.0,
+            enable_thinking=False,
+            prompt_cache_key="rem-kv-test123",
+        )
+        assert res2 is ok_stream
+        assert mock_client.chat.completions.create.await_count == 3
+        third_kwargs = mock_client.chat.completions.create.await_args_list[2].kwargs
+        assert "extra_body" not in third_kwargs
+
+    @pytest.mark.asyncio
+    async def test_anthropic_and_openrouter_claude_attach_ephemeral_breakpoints_without_mutating_input(
+        self,
+    ) -> None:
+        ok_stream = SimpleNamespace(tag="ok")
+        mock_client = MagicMock()
+        mock_client.base_url = "https://openrouter.ai/api/v1"
+        mock_client.chat.completions.create = AsyncMock(return_value=ok_stream)
+
+        original_messages = [
+            {"role": "system", "content": "Zone 1 frozen system"},
+            {"role": "user", "content": "Turn 1 Q"},
+            {"role": "assistant", "content": "Turn 1 A"},
+            {"role": "user", "content": "Turn 2 current query"},
+        ]
+        res = await openai_module.create_chat_stream_with_fallback(
+            mock_client,
+            model="anthropic/claude-3.7-sonnet",
+            messages=original_messages,
+            temperature=0.2,
+            max_tokens=512,
+            timeout=20.0,
+            enable_thinking=False,
+            prompt_cache_key="rem-kv-abc",
+        )
+        assert res is ok_stream
+        sent = mock_client.chat.completions.create.await_args.kwargs["messages"]
+        assert sent[0]["content"][0]["cache_control"] == {"type": "ephemeral"}
+        assert sent[-2]["content"][0]["cache_control"] == {"type": "ephemeral"}
+        # Zone 3 current turn stays untouched
+        assert sent[-1]["content"] == "Turn 2 current query"
+        # Caller's original list is never mutated
+        assert original_messages[0]["content"] == "Zone 1 frozen system"
+        assert original_messages[-2]["content"] == "Turn 1 A"
+
+    @pytest.mark.asyncio
+    async def test_local_ollama_sends_zero_proprietary_cache_params(self) -> None:
+        ok_stream = SimpleNamespace(tag="ok")
+        mock_client = MagicMock()
+        mock_client.base_url = "http://localhost:11434/v1"
+        mock_client.chat.completions.create = AsyncMock(return_value=ok_stream)
+
+        msgs = [
+            {"role": "system", "content": "Zone 1 system"},
+            {"role": "user", "content": "Hello local"},
+        ]
+        res = await openai_module.create_chat_stream_with_fallback(
+            mock_client,
+            model="qwen2.5vl:7b",
+            messages=msgs,
+            temperature=0.2,
+            max_tokens=512,
+            timeout=20.0,
+            enable_thinking=False,
+            prompt_cache_key="rem-kv-local",
+        )
+        assert res is ok_stream
+        sent_kwargs = mock_client.chat.completions.create.await_args.kwargs
+        assert "extra_body" not in sent_kwargs
+        assert sent_kwargs["messages"] == msgs
+
+    def test_extract_cached_prompt_tokens_across_provider_shapes(self) -> None:
+        openai_usage = SimpleNamespace(
+            prompt_tokens=2000,
+            prompt_tokens_details=SimpleNamespace(cached_tokens=1536),
+        )
+        anthropic_usage = SimpleNamespace(
+            prompt_tokens=2000,
+            cache_read_input_tokens=1800,
+        )
+        extra_usage = SimpleNamespace(
+            prompt_tokens=1200,
+            model_extra={"cache_read_input_tokens": 900},
+        )
+        assert openai_module.extract_cached_prompt_tokens(openai_usage) == 1536
+        assert openai_module.extract_cached_prompt_tokens(anthropic_usage) == 1800
+        assert openai_module.extract_cached_prompt_tokens(extra_usage) == 900
+        assert openai_module.extract_cached_prompt_tokens(None) is None

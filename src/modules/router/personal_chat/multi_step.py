@@ -25,9 +25,11 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from clients.langgraph_checkpointer import get_langgraph_checkpointer
 from clients.openai_client import (
+    build_prompt_cache_key,
     create_chat_stream_with_fallback,
     extract_reasoning_delta,
     get_llm_client,
+    log_prompt_cache_usage,
     parse_structured_completion,
 )
 from core.runtime_config import get_runtime_config
@@ -347,6 +349,7 @@ class MultiStepRouter:
         messages: list[dict[str, Any]],
         has_images: bool = False,
         model_name: str | None = None,
+        prompt_cache_key: str | None = None,
     ) -> Any:
         return await create_chat_stream_with_fallback(
             self.client,
@@ -356,6 +359,7 @@ class MultiStepRouter:
             timeout=self.timeout,
             messages=messages,
             enable_thinking=True,
+            prompt_cache_key=prompt_cache_key,
         )
 
     async def _retrieve_across_subqueries(
@@ -813,12 +817,25 @@ class MultiStepRouter:
                 )
             )
             try:
+                cache_key = build_prompt_cache_key(
+                    "multi_step",
+                    getattr(req, "user_id", None),
+                    getattr(req, "conversation_id", None),
+                )
                 stream = await router._stream_synthesis_llm(
                     messages=kv_messages,
                     has_images=bool(combined_images),
                     model_name=req.model_name,
+                    prompt_cache_key=cache_key,
                 )
                 async for chunk in stream:
+                    chunk_usage = getattr(chunk, "usage", None)
+                    if chunk_usage is not None:
+                        log_prompt_cache_usage(
+                            route="multi_step",
+                            model=req.model_name or router.model_name,
+                            usage=chunk_usage,
+                        )
                     choices = getattr(chunk, "choices", None) or []
                     if not choices:
                         continue
