@@ -15,7 +15,7 @@ import modules.system.authentication.auth_model  # noqa: F401
 import modules.system.profile.user_profile_model  # noqa: F401
 import modules.system.rbac.rbac_model  # noqa: F401
 import modules.system.session.session_model  # noqa: F401
-from modules.router.personal_chat.schema import PipelineRoute as RouterPipelineRoute
+from modules.router.shared.schema import PipelineRoute as RouterPipelineRoute
 from shares.route_enums import PipelineRoute as SharedPipelineRoute
 
 

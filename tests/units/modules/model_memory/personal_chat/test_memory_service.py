@@ -7,7 +7,7 @@ from uuid import uuid4
 import pytest
 
 from modules.model_memory.personal_chat.repository import OptimisticLockError
-from modules.model_memory.personal_chat.schema import (
+from modules.model_memory.shared.schema import (
     ConversationMemoryPort,
     MemoryReadContext,
     MemoryReadRequest,

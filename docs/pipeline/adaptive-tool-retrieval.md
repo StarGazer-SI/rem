@@ -81,7 +81,7 @@ All three tool-capable routes consume the output of `MCPRegistryService.resolve_
 
 ## 3. Unified Wiring & Client-Facing Name Isolation
 
-**Source:** `src/modules/router/personal_chat/{single_step,multi_step,agentic}.py`, `src/modules/personal_chat/agent/{orchestrator,hil_service}.py`
+**Source:** `src/modules/router/shared/{single_step,multi_step,agentic}.py`, `src/modules/personal_chat/agent/{orchestrator,hil_service}.py`
 
 | Route | Semantic Intent Source | Extra LLM Calls for Tool Selection | How Hydrated Tools Are Used |
 | --- | --- | --- | --- |

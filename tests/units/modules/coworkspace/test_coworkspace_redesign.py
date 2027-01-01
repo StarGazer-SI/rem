@@ -61,8 +61,8 @@ from modules.rag.corrective_retrieval.schema import (
     DocumentManifestEntry,
     SourceManifest,
 )
-from modules.router.personal_chat.single_step import SingleStepRouter
-from modules.router.personal_chat.schema import SingleStepRequest
+from modules.router.shared.single_step import SingleStepRouter
+from modules.router.shared.schema import SingleStepRequest
 
 
 def _now() -> datetime:
@@ -686,7 +686,7 @@ async def test_single_step_router_emits_document_updated_sse_event() -> None:
 
     router = SingleStepRouter(client=fake_openai, mcp_server=MagicMock())
     # Bypass FastMCP Client wrapper by patching MultiServerMCPClient/Client path via direct server mock
-    import modules.router.personal_chat.single_step as ss_mod
+    import modules.router.shared.single_step as ss_mod
 
     orig_client = ss_mod.Client
     ss_mod.Client = MagicMock(return_value=fake_mcp)

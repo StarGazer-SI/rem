@@ -30,8 +30,8 @@ from modules.rag.document_source import (
 )
 from modules.rag.ingestion_pipeline.model import AssetType, IngestionStatus
 from modules.rag.retriever.schema import RetrievedChunk
-from modules.router.personal_chat.schema import RouterStreamEvent
-from modules.router.personal_chat.single_step import _chunks_to_citations
+from modules.router.shared.schema import RouterStreamEvent
+from modules.router.shared.single_step import _chunks_to_citations
 from shares.route_enums import PipelineRoute
 
 

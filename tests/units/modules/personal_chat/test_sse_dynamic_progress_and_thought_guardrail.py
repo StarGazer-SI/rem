@@ -11,7 +11,7 @@ from clients.openai_client import (
     extract_reasoning_delta,
 )
 from modules.personal_chat.agent.orchestrator import format_client_step_event
-from modules.personal_chat.agent.thought_sanitizer import (
+from modules.router.guardrails.thought_sanitizer import (
     StreamingThoughtSanitizer,
     sanitize_thought_text,
     sanitize_user_intent,

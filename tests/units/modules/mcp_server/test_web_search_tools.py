@@ -43,18 +43,18 @@ from modules.router.guardrails import (
     filter_active_catalog_tools,
     filter_active_openai_tools,
 )
-from modules.router.personal_chat.agentic import (
+from modules.router.shared.agentic import (
     _SUPERVISOR_PLAN_PROMPT,
     _SYNTHESIS_SYSTEM_PROMPT,
 )
-from modules.router.personal_chat.child_labourer import (
+from modules.router.shared.child_labourer import (
     _ACT_SYSTEM_PROMPT,
     _PLAN_STEP_SYSTEM_PROMPT,
 )
-from modules.router.personal_chat.multi_step import _MULTI_STEP_SYNTHESIS_PROMPT
-from modules.router.personal_chat.query_router import _get_router_system_instruction
-from modules.router.personal_chat.schema import SingleStepRequest
-from modules.router.personal_chat.single_step import (
+from modules.router.shared.multi_step import _MULTI_STEP_SYNTHESIS_PROMPT
+from modules.router.shared.query_router import _get_router_system_instruction
+from modules.router.shared.schema import SingleStepRequest
+from modules.router.shared.single_step import (
     SingleStepRouter,
     _GROUNDED_SYSTEM_DIRECTIVE,
 )
@@ -470,7 +470,7 @@ async def test_single_step_router_strips_web_tools_immediately_after_offline_hit
     fake_mcp.__aexit__ = AsyncMock(return_value=None)
 
     router = SingleStepRouter(client=fake_openai, mcp_server=MagicMock())
-    import modules.router.personal_chat.single_step as ss_mod
+    import modules.router.shared.single_step as ss_mod
 
     orig_client = ss_mod.Client
     ss_mod.Client = MagicMock(return_value=fake_mcp)

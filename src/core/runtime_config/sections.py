@@ -295,6 +295,31 @@ class CoAuthorExecConfig(BaseModel):
     max_tool_result_chars: int = Field(default=12000, ge=500, le=100000)
 
 
+class WorkspaceEngagementExecConfig(BaseModel):
+    """Zero-shot DeBERTa engagement gate thresholds, labels, and anti-nuisance cooldown."""
+
+    model_config = ConfigDict(frozen=True, extra="forbid")
+
+    auto_engage_threshold: float = Field(default=0.80, ge=0.0, le=1.0)
+    context_window_messages: int = Field(default=3, ge=0, le=10)
+    cooldown_sec: float = Field(default=15.0, ge=0.0, le=300.0)
+    engage_label: str = Field(
+        default="a question or request directed to an AI assistant for help, lookup, or analysis",
+        min_length=3,
+        max_length=240,
+    )
+    silent_label: str = Field(
+        default="casual conversation or coordination solely between human teammates",
+        min_length=3,
+        max_length=240,
+    )
+    hypothesis_template: str = Field(
+        default="This message is {}.",
+        min_length=3,
+        max_length=160,
+    )
+
+
 class RouterExecutionConfig(BaseModel):
     """LLM hyperparameters and retrieval budgets across the 4-tier conversational routers."""
 
@@ -306,6 +331,9 @@ class RouterExecutionConfig(BaseModel):
     multi_step: MultiStepExecConfig = Field(default_factory=MultiStepExecConfig)
     child_labourer: ChildLabourerExecConfig = Field(default_factory=ChildLabourerExecConfig)
     coauthor: CoAuthorExecConfig = Field(default_factory=CoAuthorExecConfig)
+    workspace_engagement: WorkspaceEngagementExecConfig = Field(
+        default_factory=WorkspaceEngagementExecConfig
+    )
 
 
 class AgentGuardrailsConfig(BaseModel):
@@ -430,6 +458,7 @@ class MemoryConfig(BaseModel):
     compaction_token_threshold: int = Field(default=4000, ge=200, le=32000)
     global_memory_token_budget: int = Field(default=450, ge=100, le=4000)
     folder_memory_token_budget: int = Field(default=600, ge=100, le=4000)
+    workspace_memory_token_budget: int = Field(default=800, ge=100, le=4000)
     drift_flush_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
     topic_candidate_limit: int = Field(default=4, ge=1, le=20)
     turn_candidate_limit: int = Field(default=10, ge=1, le=50)

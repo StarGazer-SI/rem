@@ -12,30 +12,16 @@ from modules.model_memory.personal_chat.model import (
     MemorySyncOutbox,
     MemoryTurn,
 )
-from modules.model_memory.personal_chat.schema import (
+from modules.model_memory.shared.protocols import (
+    OptimisticLockError,
+    RawTurnInsert,
+)
+from modules.model_memory.shared.schema import (
     MemoryTurnSummary,
     OutboxOp,
     TurnActionTrace,
 )
 from modules.personal_chat.chat.model import Message
-
-
-class OptimisticLockError(RuntimeError):
-    """Raised when a concurrent update bumps `conversation_topics.version` before flush."""
-
-
-@dataclass(slots=True)
-class RawTurnInsert:
-    """Payload for persisting one immediate raw turn row into `memory.memory_turns`."""
-
-    turn_index: int
-    topic_id: UUID
-    secondary_topic_id: UUID | None
-    user_message_id: UUID | None
-    assistant_message_id: UUID | None
-    token_count: int
-    action_trace: dict[str, Any]
-    original_content_hash: str
 
 
 def _parse_action_trace(raw: Any) -> TurnActionTrace | None:
@@ -167,6 +153,17 @@ class PersonalMemoryRepository:
         )
         result = await self.db.execute(stmt)
         return result.scalar_one_or_none() is not None
+
+    async def turn_exists_for_message(
+        self,
+        conversation_id: UUID,
+        message_id: UUID,
+    ) -> bool:
+        """Protocol method: Personal Chat deduplicates turns by `assistant_message_id`."""
+        return await self.turn_exists_for_assistant_message(
+            conversation_id=conversation_id,
+            assistant_message_id=message_id,
+        )
 
     async def get_uncompacted_turns_for_topic(
         self,

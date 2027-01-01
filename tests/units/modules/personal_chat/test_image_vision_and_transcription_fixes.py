@@ -25,16 +25,16 @@ from modules.rag.chunkings.schema import (
     DocumentMetadata,
 )
 from modules.rag.retriever.schema import RetrievedChunk
-from modules.router.personal_chat.child_labourer import ChildLabourer
-from modules.router.personal_chat.query_router import QueryRouter
-from modules.router.personal_chat.schema import (
+from modules.router.shared.child_labourer import ChildLabourer
+from modules.router.shared.query_router import QueryRouter
+from modules.router.shared.schema import (
     ChildLabourerInput,
     InlineDocumentAttachment,
     InlineImageAttachment,
     RouterDispatchRequest,
     SingleStepRequest,
 )
-from modules.router.personal_chat.single_step import (
+from modules.router.shared.single_step import (
     SingleStepRouter,
     _chunks_to_citations,
 )
@@ -81,7 +81,7 @@ async def test_query_router_uses_main_multimodal_model_for_execution_routes(
         router_execution=cfg.router_execution,
     )
     monkeypatch.setattr(
-        "modules.router.personal_chat.query_router.get_runtime_config",
+        "modules.router.shared.query_router.get_runtime_config",
         lambda: fake_cfg,
     )
 
@@ -196,7 +196,7 @@ async def test_single_step_reads_retrieved_image_visually_and_emits_image_asset_
     ss = SingleStepRouter(client=client, model_name="main-vision-model")
 
     with patch(
-        "modules.router.personal_chat.multimodal.should_inline_image",
+        "modules.router.shared.multimodal.should_inline_image",
         return_value=False,
     ):
         events = [

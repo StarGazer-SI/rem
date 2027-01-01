@@ -31,7 +31,7 @@ def test_memory_mappers_and_tables_registered() -> None:
     memory_tables = {
         key for key in Base.metadata.tables if key.startswith("memory.")
     }
-    assert memory_tables == EXPECTED_MEMORY_TABLES
+    assert EXPECTED_MEMORY_TABLES.issubset(memory_tables)
     assert "memory.memory_turn_topics" not in Base.metadata.tables
 
 

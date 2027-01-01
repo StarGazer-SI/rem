@@ -6,14 +6,14 @@ from uuid import uuid4
 import pytest
 
 from exceptions.app_exception import NotFoundException
-from modules.model_memory.personal_chat.schema import MemoryTurnSummary
+from modules.model_memory.shared.schema import MemoryTurnSummary
 from modules.personal_chat.agent.orchestrator import (
     _sanitize_done_payload_for_client,
     format_client_step_event,
 )
 from modules.personal_chat.agent.run_manager import BufferedRunEvent
 from modules.personal_chat.chat.service import ChatService
-from modules.router.personal_chat import agentic, child_labourer, multi_step, single_step, snapshot
+from modules.router.shared import agentic, child_labourer, multi_step, single_step, snapshot
 
 
 def test_buffered_run_event_omits_route_when_none() -> None:
@@ -189,7 +189,7 @@ def test_chat_request_schemas_remove_max_tool_calls_and_max_steps_but_ignore_leg
         RegenerateMessageRequest,
         SendChatMessageRequest,
     )
-    from modules.router.personal_chat.schema import (
+    from modules.router.shared.schema import (
         MultiStepRequest,
         RouterDispatchRequest,
         SingleStepRequest,
@@ -221,7 +221,7 @@ def test_chat_request_schemas_remove_max_tool_calls_and_max_steps_but_ignore_leg
 
 def test_all_user_facing_prompts_enforce_strict_non_disclosure_and_strip_internal_ids_in_synthesis() -> None:
     from modules.coworkspace.coauthor_agent import _COAUTHOR_SYSTEM_PROMPT
-    from modules.model_memory.personal_chat.schema import (
+    from modules.model_memory.shared.schema import (
         MemoryReadContext,
         MemoryTurnPointer,
         TopicBrief,
@@ -235,7 +235,7 @@ def test_all_user_facing_prompts_enforce_strict_non_disclosure_and_strip_interna
     from modules.rag.chunkings.schema import AssetMetadata, TabularTableMeta
     from modules.rag.retriever.schema import RetrievedChunk
     from modules.router.guardrails import INTERNAL_NON_DISCLOSURE_RULE
-    from modules.router.personal_chat.schema import ChildLabourerOutput, SingleStepRequest
+    from modules.router.shared.schema import ChildLabourerOutput, SingleStepRequest
     from shares.route_enums import PipelineRoute
 
     # 1. Every user-facing prompt embeds the canonical INTERNAL_NON_DISCLOSURE_RULE

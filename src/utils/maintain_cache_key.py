@@ -188,28 +188,47 @@ class MaintainCacheKeyUtils:
             await self.async_cache.delete(key)
 
     # -------------------------------------------------------------------------
-    # Personal Conversational Memory (Topic Buckets) Key & State Helpers
+    # Conversational Memory (Topic Buckets) Key & State Helpers (Personal & Workspace)
     # -------------------------------------------------------------------------
 
     @staticmethod
-    def get_memory_focus_topic_key(conversation_id: str | UUID) -> str:
-        """Redis key for the conversation's active focus Topic Brief."""
-        return f"memory:focus:{conversation_id}"
+    def get_memory_focus_topic_key(
+        conversation_id: str | UUID,
+        *,
+        scope_prefix: str = "memory",
+    ) -> str:
+        """Redis key for the conversation/channel's active focus Topic Brief."""
+        return f"{scope_prefix}:focus:{conversation_id}"
 
     @staticmethod
-    def get_memory_recent_turns_key(conversation_id: str | UUID) -> str:
-        """Redis key for the conversation's last N active-branch turns."""
-        return f"memory:recent:{conversation_id}"
+    def get_memory_recent_turns_key(
+        conversation_id: str | UUID,
+        *,
+        scope_prefix: str = "memory",
+    ) -> str:
+        """Redis key for the conversation/channel's last N active turns."""
+        return f"{scope_prefix}:recent:{conversation_id}"
 
     @staticmethod
-    def get_memory_turn_key(conversation_id: str | UUID, turn_id: str | UUID) -> str:
+    def get_memory_turn_key(
+        conversation_id: str | UUID,
+        turn_id: str | UUID,
+        *,
+        scope_prefix: str = "memory",
+    ) -> str:
         """Redis key for an individual cached turn (matches MCP TurnMemoryRepository)."""
-        return f"thread:{conversation_id}:turn:{turn_id}"
+        if scope_prefix == "memory":
+            return f"thread:{conversation_id}:turn:{turn_id}"
+        return f"{scope_prefix}:thread:{conversation_id}:turn:{turn_id}"
 
     @staticmethod
-    def get_memory_write_lock_key(conversation_id: str | UUID) -> str:
+    def get_memory_write_lock_key(
+        conversation_id: str | UUID,
+        *,
+        scope_prefix: str = "memory",
+    ) -> str:
         """Redis distributed lock key guarding concurrent background memory writes."""
-        return f"memory:lock:{conversation_id}"
+        return f"{scope_prefix}:lock:{conversation_id}"
 
 
     async def acquire_memory_write_lock(
@@ -217,6 +236,8 @@ class MaintainCacheKeyUtils:
         conversation_id: str | UUID,
         lock_token: str,
         ttl_sec: int | None = None,
+        *,
+        scope_prefix: str = "memory",
     ) -> bool:
         """Acquire a short-lived NX EX lock for background summarization."""
         ttl_sec = (
@@ -224,7 +245,7 @@ class MaintainCacheKeyUtils:
             if ttl_sec is not None
             else get_runtime_config().cache_ttls.memory_write_lock_ttl_sec
         )
-        key = self.get_memory_write_lock_key(conversation_id)
+        key = self.get_memory_write_lock_key(conversation_id, scope_prefix=scope_prefix)
         try:
             acquired = await self.async_cache.set(
                 name=key,
@@ -242,9 +263,11 @@ class MaintainCacheKeyUtils:
         self,
         conversation_id: str | UUID,
         lock_token: str,
+        *,
+        scope_prefix: str = "memory",
     ) -> bool:
         """Atomically release the memory write lock only if owned by `lock_token`."""
-        key = self.get_memory_write_lock_key(conversation_id)
+        key = self.get_memory_write_lock_key(conversation_id, scope_prefix=scope_prefix)
         try:
             released = await self.async_cache.eval(_RELEASE_LOCK_LUA, 1, key, lock_token)
             return bool(released)
@@ -260,6 +283,8 @@ class MaintainCacheKeyUtils:
         recent_turns_payload: list[dict],
         turn_payload: dict | None = None,
         ttl_sec: int | None = None,
+        *,
+        scope_prefix: str = "memory",
     ) -> None:
         """Atomically refresh focus topic, recent turns, and latest turn detail with mandatory TTL."""
         ttl_sec = (
@@ -267,8 +292,8 @@ class MaintainCacheKeyUtils:
             if ttl_sec is not None
             else get_runtime_config().cache_ttls.memory_hot_cache_ttl_sec
         )
-        focus_key = self.get_memory_focus_topic_key(conversation_id)
-        recent_key = self.get_memory_recent_turns_key(conversation_id)
+        focus_key = self.get_memory_focus_topic_key(conversation_id, scope_prefix=scope_prefix)
+        recent_key = self.get_memory_recent_turns_key(conversation_id, scope_prefix=scope_prefix)
         try:
             async with self.async_cache.pipeline(transaction=True) as pipe:
                 if focus_topic_payload is not None:
@@ -284,7 +309,9 @@ class MaintainCacheKeyUtils:
                 )
                 if turn_payload is not None and turn_payload.get("turn_id"):
                     turn_key = self.get_memory_turn_key(
-                        conversation_id, turn_payload["turn_id"]
+                        conversation_id,
+                        turn_payload["turn_id"],
+                        scope_prefix=scope_prefix,
                     )
                     pipe.set(
                         name=turn_key,
@@ -298,9 +325,11 @@ class MaintainCacheKeyUtils:
     async def get_memory_focus_topic(
         self,
         conversation_id: str | UUID,
+        *,
+        scope_prefix: str = "memory",
     ) -> dict | None:
         """Read cached active focus Topic Brief from Redis; returns None on miss or error."""
-        key = self.get_memory_focus_topic_key(conversation_id)
+        key = self.get_memory_focus_topic_key(conversation_id, scope_prefix=scope_prefix)
         try:
             raw = await self.async_cache.get(key)
             if raw is None:
@@ -314,9 +343,11 @@ class MaintainCacheKeyUtils:
     async def get_memory_recent_turns(
         self,
         conversation_id: str | UUID,
+        *,
+        scope_prefix: str = "memory",
     ) -> list[dict] | None:
         """Read cached recent active-branch turns from Redis; returns None on miss or error."""
-        key = self.get_memory_recent_turns_key(conversation_id)
+        key = self.get_memory_recent_turns_key(conversation_id, scope_prefix=scope_prefix)
         try:
             raw = await self.async_cache.get(key)
             if raw is None:
@@ -334,6 +365,8 @@ class MaintainCacheKeyUtils:
         conversation_id: str | UUID,
         turns: list[dict],
         ttl_sec: int | None = None,
+        *,
+        scope_prefix: str = "memory",
     ) -> None:
         """Batch-cache individual TurnDetail payloads in Redis with mandatory TTL."""
         ttl_sec = (
@@ -347,7 +380,11 @@ class MaintainCacheKeyUtils:
         try:
             async with self.async_cache.pipeline(transaction=True) as pipe:
                 for turn in valid_turns:
-                    turn_key = self.get_memory_turn_key(conversation_id, turn["turn_id"])
+                    turn_key = self.get_memory_turn_key(
+                        conversation_id,
+                        turn["turn_id"],
+                        scope_prefix=scope_prefix,
+                    )
                     pipe.set(
                         name=turn_key,
                         value=json.dumps(turn, default=str),
@@ -362,16 +399,22 @@ class MaintainCacheKeyUtils:
         self,
         conversation_id: str | UUID,
         include_turns: bool = False,
+        *,
+        scope_prefix: str = "memory",
     ) -> None:
         """Invalidate hot memory cache keys (e.g. on branch switch or conversation delete)."""
         keys_to_delete = [
-            self.get_memory_focus_topic_key(conversation_id),
-            self.get_memory_recent_turns_key(conversation_id),
+            self.get_memory_focus_topic_key(conversation_id, scope_prefix=scope_prefix),
+            self.get_memory_recent_turns_key(conversation_id, scope_prefix=scope_prefix),
         ]
         try:
             await self.async_cache.delete(*keys_to_delete)
             if include_turns:
-                pattern = f"thread:{conversation_id}:turn:*"
+                pattern = (
+                    f"thread:{conversation_id}:turn:*"
+                    if scope_prefix == "memory"
+                    else f"{scope_prefix}:thread:{conversation_id}:turn:*"
+                )
                 async for key in self.async_cache.scan_iter(pattern):
                     await self.async_cache.delete(key)
         except Exception as exc:

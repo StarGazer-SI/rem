@@ -8,7 +8,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from clients.openai_client import get_llm_client, parse_structured_completion
 from core.runtime_config import get_runtime_config
-from modules.router.personal_chat.multimodal import DEFAULT_ATTACHMENT_PROMPT
+from modules.router.shared.multimodal import DEFAULT_ATTACHMENT_PROMPT
 
 DEFAULT_CONVERSATION_TITLE = "New Chat"
 

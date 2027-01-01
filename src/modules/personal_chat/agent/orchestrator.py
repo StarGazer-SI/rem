@@ -17,7 +17,7 @@ from exceptions.app_exception import ConflictException, NotFoundException
 from modules.coworkspace.latex import normalize_latex_markdown
 from modules.mcp_server.registry.repository import MCPRegistryRepository
 from modules.mcp_server.registry.service import MCPRegistryService, humanize_tool_name
-from modules.model_memory.personal_chat.schema import (
+from modules.model_memory.shared.schema import (
     DelegatedTaskAction,
     HilDecisionAction,
     MemoryWriteRequest,
@@ -59,7 +59,7 @@ from modules.personal_chat.agent.schema import (
     SendChatMessageRequest,
     StartConversationMessageRequest,
 )
-from modules.personal_chat.agent.thought_sanitizer import (
+from modules.router.guardrails.thought_sanitizer import (
     DEFAULT_MAX_THOUGHT_CHARS,
     sanitize_thought_text,
     sanitize_user_intent,
@@ -91,9 +91,9 @@ from modules.rag.document_source.schema import (
 )
 from modules.rag.ingestion_pipeline.model import IngestionStatus
 from modules.rag.ingestion_pipeline.schema import is_image_mime_type
-from modules.router.personal_chat.multimodal import DEFAULT_ATTACHMENT_PROMPT
-from modules.router.personal_chat.query_router import QueryRouter
-from modules.router.personal_chat.schema import RouterDispatchRequest
+from modules.router.shared.multimodal import DEFAULT_ATTACHMENT_PROMPT
+from modules.router.shared.query_router import QueryRouter
+from modules.router.shared.schema import RouterDispatchRequest
 from modules.system.authentication.auth_repository import AuthenticationRepository
 from modules.system.rbac.rbac_repository import RBACRepository
 from modules.system.rbac.rbac_service import RBACService

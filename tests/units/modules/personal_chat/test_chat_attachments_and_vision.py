@@ -34,8 +34,8 @@ from modules.rag.ingestion_pipeline.schema import (
     UploadUrlRequest,
 )
 from modules.rag.ingestion_pipeline.service import IngestionPipelineService
-from modules.router.personal_chat.query_router import QueryRouter
-from modules.router.personal_chat.schema import (
+from modules.router.shared.query_router import QueryRouter
+from modules.router.shared.schema import (
     InlineDocumentAttachment,
     InlineImageAttachment,
     RouterStreamEvent,
@@ -43,8 +43,8 @@ from modules.router.personal_chat.schema import (
     SingleStepRequest,
     SnapshotRequest,
 )
-from modules.router.personal_chat.single_step import SingleStepRouter
-from modules.router.personal_chat.snapshot import SnapshotRouter
+from modules.router.shared.single_step import SingleStepRouter
+from modules.router.shared.snapshot import SnapshotRouter
 from shares.route_enums import PipelineRoute
 
 
@@ -677,7 +677,7 @@ async def test_gemini_auto_inlines_base64_and_single_step_image_error_and_citati
         should_inline_image,
     )
     from modules.rag.retriever.schema import RetrievedChunk
-    from modules.router.personal_chat.single_step import (
+    from modules.router.shared.single_step import (
         _GENERATION_ERROR_FALLBACK_ANSWER,
         _NO_EVIDENCE_FALLBACK_ANSWER,
     )

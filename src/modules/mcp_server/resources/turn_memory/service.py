@@ -40,14 +40,29 @@ class TurnMemoryService:
             scope=self._scope,
         )
 
-        # Owner identity is derived strictly from server-injected ToolRequestScope (zero trust on LLM args)
+        # Owner/workspace identity is derived strictly from server-injected ToolRequestScope
         owner_user_id = self._scope.user_id if self._scope is not None else None
-
-        found_by_id = await self._repo.get_turns(
-            thread_id=validated.thread_id,
-            turn_ids=validated.turn_ids,
-            owner_user_id=owner_user_id,
+        workspace_id = (
+            self._scope.workspace_id if self._scope is not None else None
         )
+        scope_type = (
+            self._scope.scope_type if self._scope is not None else "personal"
+        )
+
+        if scope_type == "workspace" or workspace_id is not None:
+            found_by_id = await self._repo.get_turns(
+                thread_id=validated.thread_id,
+                turn_ids=validated.turn_ids,
+                owner_user_id=owner_user_id,
+                workspace_id=workspace_id,
+                scope_type="workspace",
+            )
+        else:
+            found_by_id = await self._repo.get_turns(
+                thread_id=validated.thread_id,
+                turn_ids=validated.turn_ids,
+                owner_user_id=owner_user_id,
+            )
 
         turns: list[TurnDetail] = []
         seen_turn_ids: set[str] = set()

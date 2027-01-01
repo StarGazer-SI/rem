@@ -23,7 +23,7 @@ flowchart LR
 
 ## 1. The Four Pipeline Tiers
 
-**Source:** `src/shares/route_enums.py`, `src/modules/router/personal_chat/schema.py`, `src/modules/router/personal_chat/query_router.py`
+**Source:** `src/shares/route_enums.py`, `src/modules/router/shared/schema.py`, `src/modules/router/shared/query_router.py`
 
 | Route (`PipelineRoute`) | Intended Workload | Memory & Tool Scope | Example Query |
 | --- | --- | --- | --- |
@@ -38,7 +38,7 @@ Every routing call produces a validated decision containing `route`, clamped `co
 
 ## 2. Deterministic Greeting Fast-Path
 
-**Source:** `src/modules/router/personal_chat/query_router.py`, `public/greetings.txt`
+**Source:** `src/modules/router/shared/query_router.py`, `public/greetings.txt`
 
 Short greetings and pleasantries (loaded from `public/greetings.txt`, overrideable via `GREETINGS_FILE_PATH`) as well as empty inputs bypass the LLM completely (`0 ms`) and route directly to `snapshot` with `confidence = 1.0`. `_normalize_text()` lowercases input, strips outer punctuation, and collapses extra whitespace before matching.
 
@@ -46,7 +46,7 @@ Short greetings and pleasantries (loaded from `public/greetings.txt`, overrideab
 
 ## 3. Provider-Agnostic LLM Classification (`QueryRouter`)
 
-**Source:** `src/modules/router/personal_chat/query_router.py`, `src/clients/openai_client.py`, `src/core/settings.py`
+**Source:** `src/modules/router/shared/query_router.py`, `src/clients/openai_client.py`, `src/core/settings.py`
 
 - **Zero Extra Model Footprint:** Reuses `get_llm_client()` (`LLM_PROVIDER_URL`, `MAIN_LLM_MODEL_NAME`) with no local ONNX/PyTorch weights to download or pin in RAM—running identically across cloud APIs and self-hosted OpenAI-compatible servers.
 - **Structured Outputs + Fallback:** Requests a compact, schema-enforced JSON routing decision (`chat.completions.parse` with automatic `json_object` fallback for providers without strict `json_schema` support) at low temperature (`0.0–0.1`) and tight token cap.
@@ -57,7 +57,7 @@ Short greetings and pleasantries (loaded from `public/greetings.txt`, overrideab
 
 ## 4. Asymmetric Confidence Gate and Resilient Fallback
 
-**Source:** `src/modules/router/personal_chat/query_router.py`, `src/core/settings.py`
+**Source:** `src/modules/router/shared/query_router.py`, `src/core/settings.py`
 
 Misrouting is asymmetric: sending a general question to `single_step` is harmless because the calibrated reranker (`RERANKER_MIN_SCORE = 0.30`) and Dynamic Top-K Pruning drop off-topic chunks cleanly, whereas sending an internal policy or workspace question to `snapshot` risks hallucination.
 
@@ -68,7 +68,7 @@ Misrouting is asymmetric: sending a general question to `single_step` is harmles
 
 ## 5. Downstream ReAct Sub-Pipelines (`multi_step` & `agentic`)
 
-**Source:** `src/modules/router/personal_chat/{child_labourer,multi_step,agentic,stagnation}.py`, `src/clients/langgraph_checkpointer.py`
+**Source:** `src/modules/router/shared/{child_labourer,multi_step,agentic}.py`, `src/modules/router/guardrails/stagnation.py`, `src/clients/langgraph_checkpointer.py`
 
 Once `QueryRouter` selects `multi_step` or `agentic`, execution delegates to a LangGraph sub-pipeline built around four core primitives:
 
@@ -81,4 +81,4 @@ Once `QueryRouter` selects `multi_step` or `agentic`, execution delegates to a L
 
 ## 6. Phase 2 Separation (Workspace Routing)
 
-Personal Chat routing (`src/modules/router/personal_chat/`) assumes every user message expects an AI reply. Phase 2 multi-user group channels will introduce a separate router under `src/modules/router/workspace/` that adds a **silence vs. respond gate** (mentions, assignments, escalation rules) and multi-agent role dispatch rather than overloading personal-chat routing tiers.
+Shared conversational routing (`src/modules/router/shared/`) powers both Personal Chat (where every user message expects an AI reply) and multi-user Workspace channels. Workspace channels layer `src/modules/router/workspace_chat/` (`WorkspaceEngagementClassifier` + `WorkspaceQueryRouter`) on top, adding a **silence vs. respond gate** (explicit `@mentions`, reply-to-AI, HIL overrides, anti-nuisance suppressions, and `MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli` zero-shot NLI) without overloading shared routing tiers.

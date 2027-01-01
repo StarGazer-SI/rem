@@ -17,6 +17,7 @@ from core.runtime_config import (
 from core.settings import settings
 
 # import clients
+from clients.classifier_client import close_classifier_client
 from clients.duckdb_client import (
     close_duckdb_connection,
     duckdb_client,
@@ -61,8 +62,10 @@ from modules.system.rbac.rbac_repository import RBACRepository
 # import models
 from modules.mcp_server import model as mcp_model  # noqa: F401
 from modules.model_memory.personal_chat import model as memory_model  # noqa: F401
+from modules.model_memory.workspace_chat import model as workspace_memory_model  # noqa: F401
 from modules.personal_chat.agent import model as agent_model  # noqa: F401
 from modules.personal_chat.chat import model as chat_model  # noqa: F401
+from modules.workspace import model as workspace_model  # noqa: F401
 from modules.coworkspace import model as workspace_documents_model  # noqa: F401
 from modules.rag.ingestion_pipeline import *  # noqa: F401, F403
 from modules.system.audit_trail import audit_trail_model  # noqa: F401
@@ -78,9 +81,12 @@ from modules.mcp_server.registry.router import router as mcp_registry_router
 from modules.mcp_server.registry.service import MCPRegistryService
 from modules.mcp_server.server import mcp_http_app
 from modules.model_memory.personal_chat.router import router as personal_memory_router
+from modules.model_memory.workspace_chat.router import router as workspace_memory_router
 from modules.personal_chat.agent.router import router as personal_chat_agent_router
 from modules.personal_chat.agent.run_manager import agent_run_manager
 from modules.personal_chat.chat.router import router as personal_chat_router
+from modules.workspace.realtime import workspace_realtime_hub
+from modules.workspace.router import router as workspace_router
 from modules.coworkspace.router import (
     router as personal_chat_documents_router,
 )
@@ -275,7 +281,13 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             logger.info(" Shutdown -> Detached agent runs drained cleanly.")
         except Exception:
             logger.exception(" Error shutting down detached agent runs.")
+        try:
+            await workspace_realtime_hub.shutdown()
+            logger.info(" Shutdown -> Workspace realtime hub drained cleanly.")
+        except Exception:
+            logger.exception(" Error shutting down Workspace realtime hub.")
         for name, closer in (
+            ("Classifier", close_classifier_client),
             ("S3", close_s3_connection),
             ("Qdrant", close_qdrant_connection),
             ("LangGraphCheckpointer", close_langgraph_checkpointer),
@@ -346,6 +358,8 @@ app.include_router(personal_chat_router)
 app.include_router(personal_chat_agent_router)
 app.include_router(personal_chat_documents_router)
 app.include_router(personal_memory_router)
+app.include_router(workspace_router)
+app.include_router(workspace_memory_router)
 app.include_router(mcp_registry_router)
 app.mount("/mcp", mcp_http_app)
 

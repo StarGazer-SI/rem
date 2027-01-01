@@ -18,7 +18,7 @@ from modules.mcp_server.dispatcher import (
 from modules.mcp_server.model import MCPApprovalMode, MCPAuthType, MCPToolRisk, MCPTransport
 from modules.mcp_server.registry.schema import ResolvedToolEntry
 from modules.mcp_server.tool_retrieval.retriever import build_authorized_catalog
-from modules.router.personal_chat.schema import AgenticRequest, MultiStepRequest
+from modules.router.shared.schema import AgenticRequest, MultiStepRequest
 
 
 def test_build_auth_headers_and_secret_redaction() -> None:

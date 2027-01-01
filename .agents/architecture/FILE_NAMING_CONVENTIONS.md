@@ -12,6 +12,6 @@
 - **Scoped Shared Enums (`src/shares/`):** Split enums by domain (`rbac_enums.py`, `route_enums.py`)—never accumulate unrelated enums in a monolithic `enums.py`.
 
 ## 3. Test, Plan & Docs Mirroring
-- **Unit Tests:** Mirror `src/` 1:1 under `tests/units/` — e.g., `src/modules/router/personal_chat/single_step.py` → `tests/units/modules/router/personal_chat/test_single_step.py`.
+- **Unit Tests:** Mirror `src/` 1:1 under `tests/units/` — e.g., `src/modules/router/shared/single_step.py` → `tests/units/modules/router/shared/test_single_step.py`.
 - **Integration Tests:** Group by domain under `tests/integrations/<domain>/test_<feature>.py`.
 - **Plans & Docs:** Use lowercase `snake_case.md` inside `.AGENTS.DEVELOPMENT.PLAN/` with navigation-only `README.md` indexes; use `kebab-case.md` or `snake_case.md` in `docs/pipeline/` and `docs/architecture/`.

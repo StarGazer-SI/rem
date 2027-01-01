@@ -285,6 +285,13 @@ class Settings(BaseSettings):
     SEMANTIC_CHUNKING_MODEL: str = "BAAI/bge-small-en-v1.5"
     SEMANTIC_CHUNKING_DEVICE: str = "cpu"
 
+    # ZERO-SHOT MESSAGE CLASSIFIER (Workspace Chat Auto-Assist)
+    WORKSPACE_CLASSIFIER_ENABLED: bool = True
+    WORKSPACE_CLASSIFIER_MODEL_NAME: str = "MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli"
+    WORKSPACE_CLASSIFIER_DEVICE: Literal["auto", "cuda", "cpu"] = "auto"
+    WORKSPACE_CLASSIFIER_MAX_CONCURRENCY: int = 2
+    WORKSPACE_CLASSIFIER_LOCAL_FILES_ONLY: bool = False
+
     TOKENIZER_ENCODING: str = "cl100k_base"
     TIKTOKEN_CACHE_DIR: OptionalStr = None
 
@@ -364,6 +371,46 @@ class Settings(BaseSettings):
         """
         prefix, normalized_id = self._normalize_qdrant_user_id(user_id)
         return f"{prefix}_memory_{normalized_id}"
+
+    def _normalize_qdrant_workspace_id(self, workspace_id: UUID | str) -> tuple[str, str]:
+        """Validate workspace_id and QDRANT_COLLECTION_PREFIX for per-workspace collection derivation."""
+        if workspace_id is None:
+            raise ValueError("workspace_id is required to derive a Qdrant collection name.")
+
+        if isinstance(workspace_id, UUID):
+            normalized_id = str(workspace_id)
+        else:
+            raw = str(workspace_id).strip()
+            if not raw:
+                raise ValueError("workspace_id must not be empty.")
+            try:
+                normalized_id = str(UUID(raw))
+            except ValueError as exc:
+                raise ValueError(f"Invalid workspace_id UUID: '{workspace_id}'.") from exc
+
+        prefix = self.QDRANT_COLLECTION_PREFIX.strip()
+        if not prefix:
+            raise ValueError("QDRANT_COLLECTION_PREFIX must not be empty.")
+
+        return prefix, normalized_id
+
+    def workspace_collection_name(self, workspace_id: UUID | str) -> str:
+        """Derive a per-workspace Qdrant collection name for Workspace Document RAG.
+
+        Physically isolated from personal user collections and other workspaces:
+        ``{prefix}_ws_{workspace_id}``.
+        """
+        prefix, normalized_id = self._normalize_qdrant_workspace_id(workspace_id)
+        return f"{prefix}_ws_{normalized_id}"
+
+    def workspace_memory_collection_name(self, workspace_id: UUID | str) -> str:
+        """Derive a per-workspace Qdrant collection name for Workspace Conversational Memory.
+
+        Physically isolated from personal memory and workspace document collections:
+        ``{prefix}_ws_memory_{workspace_id}``.
+        """
+        prefix, normalized_id = self._normalize_qdrant_workspace_id(workspace_id)
+        return f"{prefix}_ws_memory_{normalized_id}"
     
     # Postgres - Supabase or cloud-based compatible
     DATABASE_URL: OptionalStr = None

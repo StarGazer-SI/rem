@@ -26,6 +26,14 @@ from modules.router.guardrails.stagnation import (
     canonical_hash,
     normalize_error_signature,
 )
+from modules.router.guardrails.thought_sanitizer import (
+    DEFAULT_MAX_THOUGHT_CHARS,
+    StreamingThoughtSanitizer,
+    extract_manifest_filenames,
+    extract_safe_chunk_sources,
+    sanitize_thought_text,
+    sanitize_user_intent,
+)
 
 __all__ = [
     "AUTONOMOUS_TOPIC_CONTINUITY_RULE",
@@ -33,6 +41,7 @@ __all__ = [
     "ActionKind",
     "COMPLETION_FIRST_STOPPING_RULE",
     "CriterionStatus",
+    "DEFAULT_MAX_THOUGHT_CHARS",
     "END_GOAL_CONVERGENCE_RULE",
     "EndGoalContract",
     "EndGoalCriterion",
@@ -42,12 +51,17 @@ __all__ = [
     "StagnationTracker",
     "StagnationVerdict",
     "StreamToolCallAccumulator",
+    "StreamingThoughtSanitizer",
     "ToolLoopDirective",
     "build_final_synthesis_blocker_prompt",
     "canonical_hash",
     "evaluate_tool_loop_guard",
+    "extract_manifest_filenames",
+    "extract_safe_chunk_sources",
     "filter_active_catalog_tools",
     "filter_active_openai_tools",
     "is_web_disabled_for_scope",
     "normalize_error_signature",
+    "sanitize_thought_text",
+    "sanitize_user_intent",
 ]

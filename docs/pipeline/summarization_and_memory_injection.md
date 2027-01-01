@@ -8,7 +8,7 @@ This document explains the two runtime halves of Project Rem's **Topic Bucket v2
 
 ## 1. Background Write, Routing & Compaction Pipeline
 
-**Sources:** `src/modules/model_memory/personal_chat/{model,schema,topic_drift,summarizer,repository,vector_store,write_graph,service}.py`, `src/modules/personal_chat/agent/orchestrator.py`
+**Sources:** `src/modules/model_memory/shared/{schema,topic_drift,summarizer,vector_store,write_graph,service}.py`, `src/modules/model_memory/personal_chat/{model,repository,vector_store,service}.py`, `src/modules/model_memory/workspace_chat/{model,repository,vector_store,service}.py`, `src/modules/personal_chat/agent/orchestrator.py`
 
 Raw messages are always committed synchronously to `chat.messages` first. After the assistant finishes streaming, `ChatOrchestratorService._schedule_background_memory_write()` builds a compact, secret-free `TurnActionTrace` (`route`, `tools`, `delegated_tasks`, `hil_decisions`, `documents_touched`) and triggers `PersonalMemoryService.record_turn()` asynchronously in an isolated `postgres_session()`—never blocking SSE streaming or holding the HTTP request's DB session.
 
@@ -71,7 +71,7 @@ When a Topic Bucket hits `>= 4,000` uncompacted tokens (or `needs_recompaction =
 
 ## 2. Read & 3-Zone KV-Cache Memory Injection Pipeline
 
-**Sources:** `src/modules/model_memory/personal_chat/{read_graph,pruner}.py`, `src/modules/router/personal_chat/{query_router,snapshot,single_step,multi_step,agentic}.py`, `src/modules/mcp_server/resources/turn_memory/`
+**Sources:** `src/modules/model_memory/shared/{read_graph,pruner}.py`, `src/modules/router/shared/{query_router,snapshot,single_step,multi_step,agentic}.py`, `src/modules/mcp_server/resources/turn_memory/`
 
 ### Pre-Classification Hot Routing Hints (~2ms)
 Before `QueryRouter.classify()` runs, `QueryRouter` calls `PersonalMemoryService.get_hot_routing_hints(conversation_id)` (~2ms Redis lookup, 0ms fail-open) to populate `focus_topic_title` and `recent_turn_hints` on `RoutingRequest`, ensuring short follow-ups stay in the right execution tier.

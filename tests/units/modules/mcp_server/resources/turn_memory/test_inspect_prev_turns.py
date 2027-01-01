@@ -18,7 +18,7 @@ from modules.mcp_server.resources.turn_memory import (
     TurnMemoryRepository,
     TurnMemoryService,
 )
-from modules.model_memory.personal_chat.schema import MemoryTurnSummary
+from modules.model_memory.shared.schema import MemoryTurnSummary
 from utils.maintain_cache_key import MEMORY_HOT_CACHE_TTL_SEC
 
 

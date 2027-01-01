@@ -38,7 +38,7 @@ from evals.framework.storage import (
     capture_environment_metadata,
     fingerprint_dataset,
 )
-from modules.model_memory.personal_chat.schema import (
+from modules.model_memory.shared.schema import (
     MemoryPruneBudget,
     SummarizerInput,
     TopicAction,
@@ -47,7 +47,7 @@ from modules.model_memory.personal_chat.schema import (
     TopicRouterOutput,
     TurnToSummarize,
 )
-from modules.model_memory.personal_chat.topic_drift import TopicDriftEngine
+from modules.model_memory.shared.topic_drift import TopicDriftEngine
 from utils.tokenizer import count_tokens
 
 DEFAULT_DATASET_PATH = Path("evals/datasets/router_and_memory_eval_dataset.json")
@@ -239,10 +239,10 @@ async def run_router_memory_evaluation(
 
     from clients.openai_client import close_model_connection, init_model_clients
     import modules.mcp_server.registry.service  # noqa: F401 - avoid dispatcher/registry import cycle
-    from modules.model_memory.personal_chat.pruner import MemoryPrunerEngine
-    from modules.model_memory.personal_chat.summarizer import MemorySummarizerEngine
-    from modules.router.personal_chat.query_router import QueryRouter
-    from modules.router.personal_chat.schema import RoutingRequest
+    from modules.model_memory.shared.pruner import MemoryPrunerEngine
+    from modules.model_memory.shared.summarizer import MemorySummarizerEngine
+    from modules.router.shared.query_router import QueryRouter
+    from modules.router.shared.schema import RoutingRequest
 
     await init_model_clients()
     budget_hit = False

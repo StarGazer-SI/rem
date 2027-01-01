@@ -28,7 +28,7 @@ from modules.personal_chat.chat.model import (
     MessageRole,
 )
 from modules.personal_chat.chat.schema import EffectiveChatContext
-from modules.router.personal_chat.schema import RouterStreamEvent
+from modules.router.shared.schema import RouterStreamEvent
 from shares.route_enums import PipelineRoute
 
 

@@ -14,7 +14,7 @@ from database.s3_service import S3StorageService
 from modules.mcp_server.resources.image_vision.repository import should_inline_image
 from modules.rag.ingestion_pipeline.model import IngestionStatus
 from modules.rag.ingestion_pipeline.schema import is_image_mime_type
-from modules.router.personal_chat.schema import (
+from modules.router.shared.schema import (
     InlineDocumentAttachment,
     InlineImageAttachment,
 )

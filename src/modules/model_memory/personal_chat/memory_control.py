@@ -17,6 +17,10 @@ from modules.model_memory.personal_chat.model import (
     FolderMemory,
     UserMemory,
 )
+from modules.model_memory.shared.schema import (
+    MemoryCategory,
+    select_within_token_budget as _select_within_budget,
+)
 from modules.personal_chat.chat.model import Conversation, Folder
 from modules.system.profile.user_profile_model import UserProfile
 from base.postgres_base import generate_uuid
@@ -42,13 +46,6 @@ def _folder_memory_token_budget() -> int:
         return int(get_runtime_config().memory_config.folder_memory_token_budget)
     except Exception:
         return FOLDER_MEMORY_TOKEN_BUDGET
-
-
-class MemoryCategory(str, Enum):
-    PREFERENCE = "preference"
-    RULE = "rule"
-    FACT = "fact"
-    WORKFLOW = "workflow"
 
 
 class _CamelModel(BaseModel):
@@ -165,29 +162,6 @@ def _normalize_category(raw: str | None, default: MemoryCategory) -> MemoryCateg
         return MemoryCategory((raw or "").strip().lower())
     except ValueError:
         return default
-
-
-def _select_within_budget(
-    rows: list[UserMemory] | list[FolderMemory],
-    budget: int,
-) -> tuple[list[tuple[UserMemory | FolderMemory, bool]], int, int]:
-    """Return `[(row, included_in_prompt), ...]`, total tokens, and active prompt tokens.
-
-    Rows are already sorted `(is_pinned DESC, updated_at DESC)` so pinned entries always win
-    budget slots first.
-    """
-    annotated: list[tuple[UserMemory | FolderMemory, bool]] = []
-    used_total = 0
-    active_tokens = 0
-    for row in rows:
-        tok = max(1, int(row.token_count or count_tokens(row.content)))
-        used_total += tok
-        if active_tokens + tok <= budget:
-            active_tokens += tok
-            annotated.append((row, True))
-        else:
-            annotated.append((row, False))
-    return annotated, used_total, active_tokens
 
 
 async def build_zone1_memory_prefix(

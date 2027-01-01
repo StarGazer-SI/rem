@@ -1,5 +1,6 @@
 import json
 import re
+from typing import Any
 from uuid import UUID
 
 from loguru import logger
@@ -16,8 +17,15 @@ from utils.maintain_cache_key import (
 _TURN_INDEX_REF_RE = re.compile(r"^(?:turn[-_#]?|#)?([1-9][0-9]*)$", re.IGNORECASE)
 
 
-def _turn_redis_key(thread_id: str, turn_id: str) -> str:
-    return f"thread:{thread_id}:turn:{turn_id}"
+def _turn_redis_key(
+    thread_id: str,
+    turn_id: str,
+    *,
+    scope_prefix: str = "memory",
+) -> str:
+    if scope_prefix == "memory":
+        return f"thread:{thread_id}:turn:{turn_id}"
+    return f"{scope_prefix}:thread:{thread_id}:turn:{turn_id}"
 
 
 def _parse_turn_reference(raw_id: str) -> tuple[UUID | None, int | None]:
@@ -49,6 +57,8 @@ class TurnMemoryRepository:
         self,
         thread_id: str,
         turn_ids: list[str],
+        *,
+        scope_prefix: str = "memory",
     ) -> dict[str, TurnDetail]:
         """Batch-fetch thread-scoped previous turns from Async Redis."""
         if not turn_ids:
@@ -56,7 +66,10 @@ class TurnMemoryRepository:
         if self._redis is None:
             raise RuntimeError("Redis client was not provided to TurnMemoryRepository.")
 
-        keys = [_turn_redis_key(thread_id, tid) for tid in turn_ids]
+        keys = [
+            _turn_redis_key(thread_id, tid, scope_prefix=scope_prefix)
+            for tid in turn_ids
+        ]
         raw_values = await self._redis.mget(keys)
 
         found: dict[str, TurnDetail] = {}
@@ -84,23 +97,30 @@ class TurnMemoryRepository:
         thread_id: str,
         turn_ids: list[str],
         owner_user_id: UUID | None = None,
+        workspace_id: UUID | None = None,
+        scope_type: str = "personal",
     ) -> dict[str, TurnDetail]:
         """Fetch turns from Redis first, then fall back to Postgres on cache misses and re-warm Redis.
 
-        Supports both canonical UUID `turn_id` values (from `TurnPointer`) and chronological
-        `Turn #N` references (`"4"`, `"turn_4"`, `"turn-4"`, `"#4"`) from Topic Briefs.
-        Every Postgres query is strictly scoped to `(owner_user_id, conversation_id, is_active_branch=True)`.
+        Supports both Personal Chat (`owner_user_id`) and Workspace Chat (`workspace_id`, `scope_type='workspace'`).
         """
         if not turn_ids:
             return {}
 
-        has_pg_fallback = self._db is not None and owner_user_id is not None
+        is_workspace = scope_type == "workspace" or workspace_id is not None
+        scope_prefix = "ws_memory" if is_workspace else "memory"
+        tenant_id = workspace_id if is_workspace else owner_user_id
+        has_pg_fallback = self._db is not None and tenant_id is not None
 
         # Step 1: Hot Redis batch lookup
         found: dict[str, TurnDetail] = {}
         if self._redis is not None:
             try:
-                found = await self.get_turns_from_redis(thread_id, turn_ids)
+                found = await self.get_turns_from_redis(
+                    thread_id,
+                    turn_ids,
+                    scope_prefix=scope_prefix,
+                )
             except Exception as exc:
                 if not has_pg_fallback:
                     raise
@@ -117,7 +137,7 @@ class TurnMemoryRepository:
         if not missed_ids or not has_pg_fallback:
             return found
 
-        # Step 2: Validate thread_id as conversation UUID and classify missed references
+        # Step 2: Validate thread_id as conversation/stream UUID and classify missed references
         try:
             conversation_id = UUID(thread_id)
         except ValueError:
@@ -141,10 +161,18 @@ class TurnMemoryRepository:
             return found
 
         # Step 3: Strict multi-tenant Postgres read-through query (zero N+1)
-        assert self._db is not None and owner_user_id is not None
-        pg_repo = PersonalMemoryRepository(self._db)
+        assert self._db is not None and tenant_id is not None
+        if is_workspace:
+            from modules.model_memory.workspace_chat.repository import (
+                WorkspaceMemoryRepository,
+            )
+
+            pg_repo: Any = WorkspaceMemoryRepository(self._db)
+        else:
+            pg_repo = PersonalMemoryRepository(self._db)
+
         pg_turns = await pg_repo.get_turn_details_by_ids_or_indices(
-            owner_user_id=owner_user_id,
+            owner_user_id=tenant_id,
             conversation_id=conversation_id,
             turn_ids=lookup_uuids or None,
             turn_indices=lookup_indices or None,
@@ -188,7 +216,11 @@ class TurnMemoryRepository:
                 rewarm_payloads.append(detail.model_dump(mode="json"))
 
         if rewarm_payloads and self._redis is not None:
-            await self._rewarm_redis(thread_id, rewarm_payloads)
+            await self._rewarm_redis(
+                thread_id,
+                rewarm_payloads,
+                scope_prefix=scope_prefix,
+            )
 
         return found
 
@@ -197,6 +229,8 @@ class TurnMemoryRepository:
         thread_id: str,
         turn_payloads: list[dict],
         ttl_sec: int = MEMORY_HOT_CACHE_TTL_SEC,
+        *,
+        scope_prefix: str = "memory",
     ) -> None:
         """Re-warm Redis cache for Postgres fallback hits without failing the read path."""
         if self._redis is None or not turn_payloads:
@@ -208,13 +242,14 @@ class TurnMemoryRepository:
                     conversation_id=thread_id,
                     turns=turn_payloads,
                     ttl_sec=ttl_sec,
+                    scope_prefix=scope_prefix,
                 )
             else:
                 for payload in turn_payloads:
                     tid = payload.get("turn_id")
                     if tid:
                         await self._redis.set(
-                            _turn_redis_key(thread_id, str(tid)),
+                            _turn_redis_key(thread_id, str(tid), scope_prefix=scope_prefix),
                             json.dumps(payload, default=str),
                             ex=ttl_sec,
                         )

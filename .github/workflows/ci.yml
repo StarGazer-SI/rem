@@ -128,4 +128,4 @@ jobs:
       - name: Smoke test container imports, Alembic CLI, and static assets
         run: |
           docker run --rm --entrypoint "" rem_ai:ci \
-            sh -c "alembic --help > /dev/null && python -c \"import main; from modules.rag.ingestions.loader import FileLoader; from modules.rag.chunkings.schema import DocumentChunk; from modules.router.personal_chat.query_router import GREETINGS_SET; from core.settings import settings; assert len(GREETINGS_SET) > 0, 'greetings.txt missing or empty'; print(f'Container OK (greetings={len(GREETINGS_SET)}).')\""
+            sh -c "alembic --help > /dev/null && python -c \"import main; from modules.rag.ingestions.loader import FileLoader; from modules.rag.chunkings.schema import DocumentChunk; from modules.router.shared.query_router import GREETINGS_SET; from core.settings import settings; assert len(GREETINGS_SET) > 0, 'greetings.txt missing or empty'; print(f'Container OK (greetings={len(GREETINGS_SET)}).')\""

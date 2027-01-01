@@ -14,7 +14,7 @@ from modules.model_memory.personal_chat.repository import (
     PersonalMemoryRepository,
     RawTurnInsert,
 )
-from modules.model_memory.personal_chat.schema import OutboxOp
+from modules.model_memory.shared.schema import OutboxOp
 
 
 def _scalar_result(first=None, all_items=None, one_or_none=None, scalar_val=None) -> MagicMock:

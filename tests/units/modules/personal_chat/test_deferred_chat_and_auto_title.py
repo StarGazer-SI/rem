@@ -40,7 +40,7 @@ from modules.personal_chat.chat.title_generator import (
     sanitize_generated_title,
 )
 from modules.rag.ingestion_pipeline.model import IngestionStatus
-from modules.router.personal_chat.schema import RouterStreamEvent
+from modules.router.shared.schema import RouterStreamEvent
 from shares.route_enums import PipelineRoute
 
 

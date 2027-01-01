@@ -11,8 +11,8 @@ description: >-
 ## 1. When to Use LangGraph vs. Plain Async
 
 - **Use `StateGraph` for multi-stage stateful orchestration:**
-  - Conversational memory read/write pipelines (`src/modules/model_memory/personal_chat/{read_graph,write_graph}.py`).
-  - Grounded RAG + ReAct & agentic routes (`src/modules/router/personal_chat/{single_step,multi_step,agentic,child_labourer,query_router}.py`).
+  - Conversational memory read/write pipelines (`src/modules/model_memory/shared/{read_graph,write_graph}.py`).
+  - Grounded RAG + ReAct & agentic routes (`src/modules/router/shared/{single_step,multi_step,agentic,child_labourer,query_router}.py`).
 - **Universal Dynamic Worker Pattern (`ChildLabourer`):**
   - Never hardcode domain-specific worker methods (e.g., `_run_research_worker`, `_run_document_edit_worker`). Route all dynamic tasks through the universal `ChildLabourer` subgraph (`Plan -> Discover Tools -> Propose -> HIL Gate -> Execute -> Observe -> Verify`) so adding new MCP tools requires zero router/worker changes.
 - **Keep plain async for single-shot or pure compute components:**

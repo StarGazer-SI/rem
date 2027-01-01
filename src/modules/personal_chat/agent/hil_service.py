@@ -32,7 +32,7 @@ from modules.personal_chat.agent.schema import (
 from modules.personal_chat.chat.model import ConversationStatus, MessageStatus
 from modules.personal_chat.chat.repository import ChatRepository
 from modules.personal_chat.chat.service import ChatService
-from modules.router.personal_chat.schema import HILResumeDecision, RouterDispatchRequest
+from modules.router.shared.schema import HILResumeDecision, RouterDispatchRequest
 from shares.route_enums import PipelineRoute
 from utils.schema_response import SchemaResponseDetails
 from utils.tokenizer import count_tokens

@@ -1,5 +1,5 @@
 from collections.abc import Iterable
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID
 
 from pydantic import BaseModel, Field
@@ -10,13 +10,21 @@ from modules.rag.retriever.schema import RetrievedChunk
 class ToolRequestScope(BaseModel):
     """Per-request security, offline circuit-breaker, and deduplication scope shared with MCP tool services."""
 
+    scope_type: Literal["personal", "workspace"] = Field(
+        default="personal",
+        description="Tenant isolation mode: personal user chat or shared workspace channel.",
+    )
     user_id: UUID | None = Field(
         default=None,
-        description="Owning user ID used to scope document retrieval and tool execution.",
+        description="Acting/owning user ID used to scope document retrieval and tool execution.",
+    )
+    workspace_id: UUID | None = Field(
+        default=None,
+        description="Owning workspace UUID when executing inside a Workspace Chat channel/thread.",
     )
     thread_id: str | None = Field(
         default=None,
-        description="Active conversation thread ID used to isolate turn memory lookups.",
+        description="Active conversation/channel/thread ID used to isolate turn memory lookups.",
     )
     document_ids: list[UUID] | None = Field(
         default=None,
