@@ -686,7 +686,10 @@ def test_factory_chunks_image_only_pdf_without_real_llm_or_local_vlm(
     for img_chunk in image_chunks:
         assert isinstance(img_chunk.id, UUID)
         assert img_chunk.content == stub_vlm_client.default_description
-        assert img_chunk.embed_text == stub_vlm_client.default_description
+        assert img_chunk.metadata.path is not None
+        assert img_chunk.embed_text == (
+            f"{img_chunk.metadata.path}\n{stub_vlm_client.default_description}"
+        )
         assert img_chunk.metadata.page == 1
         assert img_chunk.asset_metadata is not None
         assert len(img_chunk.asset_metadata.bbox) == 4

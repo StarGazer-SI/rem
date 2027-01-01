@@ -312,3 +312,98 @@ async def test_multi_topic_unrelated_query_flags_topic_shift_while_short_confirm
     assert ctx_confirm.primary_topic is not None
     assert ctx_confirm.primary_topic.id == focus_orm.id
     assert ctx_confirm.topic_shift_suspected is False
+
+
+@pytest.mark.asyncio
+async def test_multi_topic_recall_preserves_chronological_recent_turns_and_zone3_continuity() -> None:
+    """Recalling an older topic as primary_topic must NEVER drop the immediate chronological turn."""
+    from modules.router.personal_chat.single_step import SingleStepRouter
+
+    user_id = uuid4()
+    conv_id = uuid4()
+    old_topic = _make_topic_orm(
+        conv_id=conv_id,
+        title="Project Gutenberg Analysis",
+        brief="Turn #1: Analyzed gap sizes 6, 10, and 15.",
+    )
+    greeting_topic_id = uuid4()
+    old_turn = MemoryTurnSummary(
+        turn_id=str(uuid4()),
+        turn_index=1,
+        topic_id=old_topic.id,
+        user_query="Analyze Project Gutenberg gap sizes 6, 10, 15.",
+        assistant_answer="Classification mistakes grow with false-alarm probability.",
+    )
+    latest_turn = MemoryTurnSummary(
+        turn_id=str(uuid4()),
+        turn_index=2,
+        topic_id=greeting_topic_id,
+        user_query="Hi, rem what ya doin?",
+        assistant_answer="Hello! Ready to help with whatever you need.",
+    )
+
+    repo, vector_store, pruner, cache = _make_mocks()
+    repo.count_conversation_topics.return_value = 2
+    repo.get_topics_by_ids.return_value = [old_topic]
+    repo.get_uncompacted_turns_for_topic.return_value = [old_turn]
+    repo.get_recent_active_turns.return_value = [old_turn, latest_turn]
+    vector_store.search_topics_for_read.return_value = [
+        TopicBrief(
+            id=old_topic.id,
+            conversation_id=conv_id,
+            title=old_topic.title,
+            summary_brief=old_topic.summary_brief,
+            score=0.82,
+        )
+    ]
+    pruner.prune_topics.return_value = (
+        [
+            TopicBrief(
+                id=old_topic.id,
+                conversation_id=conv_id,
+                title=old_topic.title,
+                summary_brief=old_topic.summary_brief,
+                score=0.82,
+            )
+        ],
+        False,
+    )
+
+    graph = build_memory_read_graph(
+        repository=repo,
+        vector_store=vector_store,
+        pruner=pruner,
+        cache_utils=cache,
+    )
+    out = await graph.ainvoke(
+        {
+            "request": MemoryReadRequest(
+                user_id=user_id,
+                conversation_id=conv_id,
+                query="Hi, rem what did I asked you before this chat?",
+                route=PipelineRoute.SINGLE_STEP,
+            )
+        }
+    )
+    ctx = out["result"]
+    assert ctx.primary_topic is not None
+    assert ctx.primary_topic.id == old_topic.id
+    # Chronological latest turn is preserved in recent_turns!
+    assert [t.turn_index for t in ctx.recent_turns] == [1, 2]
+
+    # Zone 1 + Zone 2 stay dedicated to primary_topic (KV cache intact), while the
+    # missing immediate chronological turn appears cleanly in Zone 3!
+    messages = SingleStepRouter.build_kv_messages(
+        base_directive="You are Rem.",
+        user_query_text="Hi, rem what did I asked you before this chat?",
+        memory_context=ctx,
+    )
+    assert "Earlier In This Conversation — Topic Summary: Project Gutenberg Analysis" in messages[0]["content"]
+    # Zone 2 has ONLY old_turn (primary_topic)
+    assert messages[1] == {"role": "user", "content": old_turn.user_query}
+    assert messages[2] == {"role": "assistant", "content": old_turn.assistant_answer}
+    # Zone 3 trailing user message includes the missing chronological Turn #2!
+    zone3_text = messages[-1]["content"]
+    assert "Most Recent Turns In This Chat (Chronological)" in zone3_text
+    assert "Hi, rem what ya doin?" in zone3_text
+    assert "Analyze Project Gutenberg" not in zone3_text

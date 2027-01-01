@@ -9,7 +9,7 @@ from httpx import AsyncClient
 from core.settings import settings
 from modules.system.audit_trail.audit_trail_model import AuditExportJob, AuditLog
 from modules.system.authentication.auth_model import User, UserStatus
-from shares.rbac_enums import ActionName, AuditSeverity, RoleName
+from shares.rbac_enums import ActionName, AuditSeverity, RoleName, SystemPermission
 from utils.maintain_cache_key import MaintainCacheKeyUtils
 
 
@@ -34,6 +34,7 @@ async def _setup_session_and_roles(
     session_id: uuid.UUID,
     token: str,
     roles: list[str],
+    permissions: list[str] | None = None,
 ) -> None:
     cache_utils = MaintainCacheKeyUtils(async_cache=async_cache)
     session_key = cache_utils.create_cache_key(
@@ -48,13 +49,28 @@ async def _setup_session_and_roles(
     }
     await async_cache.set(session_key, json.dumps(session_payload), ex=3600)
 
+    resolved_perms = permissions
+    if resolved_perms is None:
+        if RoleName.ADMIN.value in roles or RoleName.SUPER_ADMIN.value in roles:
+            resolved_perms = [
+                SystemPermission.AUDIT_TRAIL_AUDIT_LOG_READ.value,
+                SystemPermission.AUDIT_TRAIL_AUDIT_LOG_EXPORT.value,
+            ]
+        else:
+            resolved_perms = []
+
     perm_key = cache_utils.create_user_permission_cache_key(str(user_id))
     perm_payload = {
         "user_id": str(user_id),
         "roles": roles,
-        "permissions": [],
+        "permissions": resolved_perms,
     }
     await async_cache.set(perm_key, json.dumps(perm_payload), ex=3600)
+
+    await cache_utils.profile_completion_cache(
+        user_id=str(user_id),
+        is_profile_completed=True,
+    )
 
 
 @pytest.mark.asyncio

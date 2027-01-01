@@ -431,3 +431,74 @@ async def test_write_graph_rolls_back_postgres_on_commit_error() -> None:
     repo.db.rollback.assert_awaited_once()
     repo.db.commit.assert_not_awaited()
     vector_store.upsert_topic.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_trivial_greeting_attaches_to_active_focus_without_fragmenting_topics() -> None:
+    user_id = uuid4()
+    conv_id = uuid4()
+    focus_id = uuid4()
+    asst_id = uuid4()
+    turn_id = uuid4()
+    focus_orm = _make_topic_orm(
+        topic_id=focus_id,
+        conv_id=conv_id,
+        title="Project Gutenberg Analysis",
+        brief="Analyzed gap sizes 6, 10, and 15.",
+        version=2,
+    )
+    touched_orm = _make_topic_orm(
+        topic_id=focus_id,
+        conv_id=conv_id,
+        title="Project Gutenberg Analysis",
+        brief="Analyzed gap sizes 6, 10, and 15.",
+        version=3,
+    )
+
+    repo, vector_store, summarizer, cache = _make_mocks()
+    repo.get_focus_topic.return_value = focus_orm
+    repo.touch_topic_with_uncompacted_turn.return_value = touched_orm
+    repo.insert_raw_turn.return_value = SimpleNamespace(
+        id=turn_id,
+        turn_index=2,
+        user_message_id=None,
+        assistant_message_id=asst_id,
+        created_at=datetime.now(timezone.utc),
+    )
+    repo.get_uncompacted_turns_for_topic.return_value = [
+        MemoryTurnSummary(
+            turn_id=str(turn_id),
+            turn_index=2,
+            topic_id=focus_id,
+            user_query="Hi, rem what ya doin?",
+            assistant_answer="Hello! Ready to help.",
+        )
+    ]
+
+    graph = build_memory_write_graph(
+        repository=repo,
+        vector_store=vector_store,
+        drift_engine=TopicDriftEngine(),
+        summarizer=summarizer,
+        cache_utils=cache,
+    )
+    out = await graph.ainvoke(
+        {
+            "request": MemoryWriteRequest(
+                user_id=user_id,
+                conversation_id=conv_id,
+                turn_index=2,
+                assistant_message_id=asst_id,
+                user_query="Hi, rem what ya doin?",
+                assistant_answer="Hello! Ready to help.",
+            )
+        }
+    )
+
+    res = out["result"]
+    assert res.topic_action_applied == TopicAction.UPSERT_ACTIVE
+    assert res.primary_topic_id == focus_id
+    assert res.topic_routed_via_llm is False
+    summarizer.route_turn.assert_not_awaited()
+    repo.create_topic_bucket.assert_not_awaited()
+    vector_store.search_topic_candidates.assert_not_awaited()

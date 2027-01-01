@@ -11,6 +11,7 @@ from modules.model_memory.personal_chat.schema import (
 from modules.model_memory.personal_chat.topic_drift import (
     TopicDriftEngine,
     is_short_referential_followup,
+    is_trivial_social_turn,
 )
 from utils.tokenizer import count_tokens
 
@@ -196,3 +197,15 @@ def test_compute_content_hash_is_deterministic_and_normalizes_newlines() -> None
     assert len(h1) == 64
     assert h1 == h2
     assert h1 != h3
+
+
+def test_is_trivial_social_turn_catches_greetings_but_not_memory_or_task_queries() -> None:
+    assert is_trivial_social_turn("Hi, rem what ya doin?") is True
+    assert is_trivial_social_turn("Hello!") is True
+    assert is_trivial_social_turn("Hey Rem, how are you?") is True
+    assert is_trivial_social_turn("thanks so much") is True
+    assert is_trivial_social_turn("ok") is True
+
+    assert is_trivial_social_turn("Hi, rem what did I asked you before this chat?") is False
+    assert is_trivial_social_turn("Compare Q3 and Q4 revenue tables") is False
+    assert is_trivial_social_turn("Explain Project Gutenberg classification errors") is False
