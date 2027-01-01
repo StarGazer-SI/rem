@@ -9,6 +9,7 @@ import pytest
 from pydantic import ValidationError
 
 from core.runtime_config import (
+    CONFIG_CACHE_KEY,
     CONFIG_INVALIDATION_CHANNEL,
     SECTION_REGISTRY,
     TIER_MINUS_1_EXCLUDED_SETTINGS,
@@ -199,6 +200,73 @@ class TestPrecedenceAndPinning:
         assert event["version"] == 2
         assert event["node_id"] == store.node_id
 
+    @pytest.mark.asyncio
+    async def test_redis_snapshot_cache_read_through_and_postgres_fallback(self):
+        store = RuntimeConfigStore(env_settings=Settings(_env_file=None))
+        redis_kv: dict[str, str] = {}
+
+        class FakeRedis:
+            async def set(self, key: str, value: str, ex: int | None = None):
+                redis_kv[key] = value
+                return True
+
+            async def get(self, key: str):
+                return redis_kv.get(key)
+
+        fake_redis = FakeRedis()
+        db_loads = 0
+        state = {
+            "version": 1,
+            "overrides": {
+                "memory.config": {
+                    "compaction_token_threshold": 5500,
+                    "global_memory_token_budget": 600,
+                    "folder_memory_token_budget": 800,
+                }
+            },
+        }
+
+        async def _load_entries():
+            nonlocal db_loads
+            db_loads += 1
+            return state["version"], dict(state["overrides"])
+
+        async def _load_version():
+            return state["version"]
+
+        store.configure_loaders(
+            entries_loader=_load_entries,
+            version_loader=_load_version,
+            redis_client_getter=lambda: fake_redis,
+        )
+
+        # Initial force reload loads from Postgres and writes through to Redis
+        snap_v1 = await store.reload(force=True)
+        assert db_loads == 1
+        assert snap_v1.bundle.memory_config.compaction_token_threshold == 5500
+        assert snap_v1.bundle.memory_config.global_memory_token_budget == 600
+        assert snap_v1.bundle.memory_config.folder_memory_token_budget == 800
+        assert CONFIG_CACHE_KEY in redis_kv
+
+        # Another worker writes v2 to Redis + Postgres; reload(force=False) hydrates from Redis without DB scan
+        state["version"] = 2
+        v2_overrides = {"memory.config": {"compaction_token_threshold": 6400}}
+        await store.sync_redis_cache(version=2, overrides=v2_overrides, redis_client_obj=fake_redis)
+        snap_v2 = await store.reload(force=False)
+        assert db_loads == 1
+        assert snap_v2.version == 2
+        assert snap_v2.bundle.memory_config.compaction_token_threshold == 6400
+
+        # When Redis fails or misses, reload gracefully falls back to Postgres
+        redis_kv.clear()
+        state["version"] = 3
+        state["overrides"] = {"memory.config": {"compaction_token_threshold": 7200}}
+        snap_v3 = await store.reload(force=False)
+        assert db_loads == 2
+        assert snap_v3.version == 3
+        assert snap_v3.bundle.memory_config.compaction_token_threshold == 7200
+        assert CONFIG_CACHE_KEY in redis_kv
+
 
 class TestManifestAndTierZeroContract:
     def test_manifest_excludes_tier_minus_one_and_marks_index_bound_fields(self, tmp_path: Path):
@@ -260,6 +328,8 @@ class TestMilestoneTwoSectionsAndWiring:
         assert m.recent_turns_limit == 3
         assert m.cold_archive_turn_gap == 50
         assert m.compaction_token_threshold == 4000
+        assert m.global_memory_token_budget == 450
+        assert m.folder_memory_token_budget == 600
         assert m.max_uncompacted_batch == 40
         assert m.drift_flush_threshold == 0.55
         assert bundle.agent_guardrails.mcp_tool_bypass_threshold == 12

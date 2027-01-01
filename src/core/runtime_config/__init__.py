@@ -47,6 +47,8 @@ from core.runtime_config.sections import (
     resolve_section_with_provenance,
 )
 from core.runtime_config.store import (
+    CONFIG_CACHE_KEY,
+    CONFIG_CACHE_TTL_SEC,
     CONFIG_INVALIDATION_CHANNEL,
     RuntimeConfigSnapshot,
     RuntimeConfigStore,
@@ -58,6 +60,8 @@ from core.runtime_config.store import (
 
 __all__ = [
     "AgentGuardrailsConfig",
+    "CONFIG_CACHE_KEY",
+    "CONFIG_CACHE_TTL_SEC",
     "CONFIG_INVALIDATION_CHANNEL",
     "CONFIG_SOURCE_LABELS",
     "CacheTtlsConfig",

@@ -659,6 +659,18 @@ FIELD_DISPLAY_META: dict[str, FieldDisplayMeta] = {
         tag="Compaction",
         unit="tokens",
     ),
+    "global_memory_token_budget": FieldDisplayMeta(
+        label="Global User Memory Budget",
+        description="Maximum tokens injected from a user's private Tier 2 global preferences and rules.",
+        tag="User Memory",
+        unit="tokens",
+    ),
+    "folder_memory_token_budget": FieldDisplayMeta(
+        label="Project / Folder Memory Budget",
+        description="Maximum tokens injected from a folder's private Tier 3 project memory.",
+        tag="User Memory",
+        unit="tokens",
+    ),
     "drift_flush_threshold": FieldDisplayMeta(
         label="Topic Drift Sensitivity",
         description="Similarity reference used for detecting sharp topic shifts in conversation memory.",

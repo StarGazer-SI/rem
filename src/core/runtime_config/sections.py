@@ -428,6 +428,8 @@ class MemoryConfig(BaseModel):
     recent_turns_limit: int = Field(default=3, ge=1, le=20)
     cold_archive_turn_gap: int = Field(default=50, ge=5, le=1000)
     compaction_token_threshold: int = Field(default=4000, ge=200, le=32000)
+    global_memory_token_budget: int = Field(default=450, ge=100, le=4000)
+    folder_memory_token_budget: int = Field(default=600, ge=100, le=4000)
     drift_flush_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
     topic_candidate_limit: int = Field(default=4, ge=1, le=20)
     turn_candidate_limit: int = Field(default=10, ge=1, le=50)

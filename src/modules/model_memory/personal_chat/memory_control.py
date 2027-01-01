@@ -9,6 +9,7 @@ from pydantic.alias_generators import to_camel
 from sqlalchemy import and_, desc, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from core.runtime_config import get_runtime_config
 from database.db_session import get_async_db
 from exceptions.app_exception import BadRequestException, NotFoundException
 from modules.model_memory.personal_chat.model import (
@@ -27,6 +28,20 @@ FOLDER_MEMORY_TOKEN_BUDGET = 600
 MAX_GLOBAL_MEMORY_ITEMS = 40
 MAX_FOLDER_MEMORY_ITEMS = 50
 MAX_MEMORY_ENTRY_CHARS = 600
+
+
+def _global_memory_token_budget() -> int:
+    try:
+        return int(get_runtime_config().memory_config.global_memory_token_budget)
+    except Exception:
+        return GLOBAL_MEMORY_TOKEN_BUDGET
+
+
+def _folder_memory_token_budget() -> int:
+    try:
+        return int(get_runtime_config().memory_config.folder_memory_token_budget)
+    except Exception:
+        return FOLDER_MEMORY_TOKEN_BUDGET
 
 
 class MemoryCategory(str, Enum):
@@ -220,13 +235,15 @@ async def build_zone1_memory_prefix(
         .all()
     )
     if global_rows:
-        annotated_global, _, _ = _select_within_budget(global_rows, GLOBAL_MEMORY_TOKEN_BUDGET)
+        annotated_global, _, _ = _select_within_budget(
+            global_rows, _global_memory_token_budget()
+        )
         active_global = [row for row, included in annotated_global if included]
         if active_global:
             lines = [f"- [{row.category}] {row.content}" for row in active_global]
             sections.append("### Standing User Preferences & Rules\n" + "\n".join(lines))
 
-    # Tier 3: Private Project / Folder Memory (pinned first, capped at 600 tokens)
+    # Tier 3: Private Project / Folder Memory (pinned first, capped at configured budget)
     if folder_id is not None:
         folder_rows = list(
             (
@@ -244,7 +261,9 @@ async def build_zone1_memory_prefix(
             .all()
         )
         if folder_rows:
-            annotated_folder, _, _ = _select_within_budget(folder_rows, FOLDER_MEMORY_TOKEN_BUDGET)
+            annotated_folder, _, _ = _select_within_budget(
+                folder_rows, _folder_memory_token_budget()
+            )
             active_folder = [row for row, included in annotated_folder if included]
             if active_folder:
                 lines = [f"- [{row.category}] {row.content}" for row in active_folder]
@@ -316,9 +335,8 @@ class MemoryControlService:
 
     async def list_global_memories(self, *, owner_user_id: UUID) -> MemoryEntryListResponse:
         rows = await self._fetch_global_rows(owner_user_id)
-        annotated, used_total, active_tokens = _select_within_budget(
-            rows, GLOBAL_MEMORY_TOKEN_BUDGET
-        )
+        budget = _global_memory_token_budget()
+        annotated, used_total, active_tokens = _select_within_budget(rows, budget)
         items = [
             MemoryEntryItem(
                 id=row.id,
@@ -340,7 +358,7 @@ class MemoryControlService:
             items=items,
             used_tokens=used_total,
             active_tokens=active_tokens,
-            token_budget=GLOBAL_MEMORY_TOKEN_BUDGET,
+            token_budget=budget,
             response_details=SchemaResponseDetails(
                 status=True,
                 description="Global memories retrieved successfully.",
@@ -375,7 +393,8 @@ class MemoryControlService:
         await self.db.refresh(row)
 
         refreshed = await self._fetch_global_rows(owner_user_id)
-        annotated, used_total, _ = _select_within_budget(refreshed, GLOBAL_MEMORY_TOKEN_BUDGET)
+        budget = _global_memory_token_budget()
+        annotated, used_total, _ = _select_within_budget(refreshed, budget)
         included = next((inc for r, inc in annotated if r.id == row.id), True)
         return MemoryEntryDetailResponse(
             item=MemoryEntryItem(
@@ -392,7 +411,7 @@ class MemoryControlService:
                 updated_at=row.updated_at,
             ),
             used_tokens=used_total,
-            token_budget=GLOBAL_MEMORY_TOKEN_BUDGET,
+            token_budget=budget,
             response_details=SchemaResponseDetails(
                 status=True,
                 description="Global memory saved.",
@@ -435,7 +454,8 @@ class MemoryControlService:
         await self.db.refresh(row)
 
         refreshed = await self._fetch_global_rows(owner_user_id)
-        annotated, used_total, _ = _select_within_budget(refreshed, GLOBAL_MEMORY_TOKEN_BUDGET)
+        budget = _global_memory_token_budget()
+        annotated, used_total, _ = _select_within_budget(refreshed, budget)
         included = next((inc for r, inc in annotated if r.id == row.id), True)
         return MemoryEntryDetailResponse(
             item=MemoryEntryItem(
@@ -452,7 +472,7 @@ class MemoryControlService:
                 updated_at=row.updated_at,
             ),
             used_tokens=used_total,
-            token_budget=GLOBAL_MEMORY_TOKEN_BUDGET,
+            token_budget=budget,
             response_details=SchemaResponseDetails(
                 status=True,
                 description="Global memory updated.",
@@ -528,9 +548,8 @@ class MemoryControlService:
             owner_user_id=owner_user_id,
             folder_id=folder_id,
         )
-        annotated, used_total, active_tokens = _select_within_budget(
-            rows, FOLDER_MEMORY_TOKEN_BUDGET
-        )
+        budget = _folder_memory_token_budget()
+        annotated, used_total, active_tokens = _select_within_budget(rows, budget)
         items = [
             MemoryEntryItem(
                 id=row.id,
@@ -554,7 +573,7 @@ class MemoryControlService:
             items=items,
             used_tokens=used_total,
             active_tokens=active_tokens,
-            token_budget=FOLDER_MEMORY_TOKEN_BUDGET,
+            token_budget=budget,
             response_details=SchemaResponseDetails(
                 status=True,
                 description="Project memories retrieved successfully.",
@@ -601,7 +620,8 @@ class MemoryControlService:
             owner_user_id=owner_user_id,
             folder_id=folder_id,
         )
-        annotated, used_total, _ = _select_within_budget(refreshed, FOLDER_MEMORY_TOKEN_BUDGET)
+        budget = _folder_memory_token_budget()
+        annotated, used_total, _ = _select_within_budget(refreshed, budget)
         included = next((inc for r, inc in annotated if r.id == row.id), True)
         return MemoryEntryDetailResponse(
             item=MemoryEntryItem(
@@ -618,7 +638,7 @@ class MemoryControlService:
                 updated_at=row.updated_at,
             ),
             used_tokens=used_total,
-            token_budget=FOLDER_MEMORY_TOKEN_BUDGET,
+            token_budget=budget,
             response_details=SchemaResponseDetails(
                 status=True,
                 description="Project memory saved.",
@@ -670,7 +690,8 @@ class MemoryControlService:
             owner_user_id=owner_user_id,
             folder_id=folder_id,
         )
-        annotated, used_total, _ = _select_within_budget(refreshed, FOLDER_MEMORY_TOKEN_BUDGET)
+        budget = _folder_memory_token_budget()
+        annotated, used_total, _ = _select_within_budget(refreshed, budget)
         included = next((inc for r, inc in annotated if r.id == row.id), True)
         return MemoryEntryDetailResponse(
             item=MemoryEntryItem(
@@ -687,7 +708,7 @@ class MemoryControlService:
                 updated_at=row.updated_at,
             ),
             used_tokens=used_total,
-            token_budget=FOLDER_MEMORY_TOKEN_BUDGET,
+            token_budget=budget,
             response_details=SchemaResponseDetails(
                 status=True,
                 description="Project memory updated.",

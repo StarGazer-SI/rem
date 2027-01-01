@@ -83,6 +83,7 @@ async def get_system_capabilities(
     response_model=SystemConfigOverviewResponse,
     dependencies=[
         Depends(require_user_profile_and_get_id),
+        Depends(require_role(RoleName.ADMIN, RoleName.SUPER_ADMIN)),
         Depends(require_permission(SystemPermission.SYSTEM_CONFIG_READ)),
         Depends(rate_limit_by_user(max_requests=60, window_sec=60)),
     ],
@@ -100,6 +101,7 @@ async def get_system_config_overview(
     response_model=ConfigHistoryListResponse,
     dependencies=[
         Depends(require_user_profile_and_get_id),
+        Depends(require_role(RoleName.ADMIN, RoleName.SUPER_ADMIN)),
         Depends(require_permission(SystemPermission.SYSTEM_CONFIG_READ)),
         Depends(rate_limit_by_user(max_requests=60, window_sec=60)),
     ],
@@ -120,6 +122,7 @@ async def list_system_config_history(
     response_model=ConfigExportResponse,
     dependencies=[
         Depends(require_user_profile_and_get_id),
+        Depends(require_role(RoleName.ADMIN, RoleName.SUPER_ADMIN)),
         Depends(require_permission(SystemPermission.SYSTEM_CONFIG_READ)),
         Depends(rate_limit_by_user(max_requests=30, window_sec=60)),
     ],
@@ -201,6 +204,7 @@ async def rollback_system_config(
     response_model=LocalModelsRefreshResponse,
     dependencies=[
         Depends(require_user_profile_and_get_id),
+        Depends(require_role(RoleName.ADMIN, RoleName.SUPER_ADMIN)),
         Depends(require_permission(SystemPermission.SYSTEM_CONFIG_UPDATE)),
         Depends(rate_limit_by_user(max_requests=20, window_sec=60)),
     ],
@@ -218,6 +222,7 @@ async def refresh_detected_local_models(
     response_model=SystemConfigSingleSectionResponse,
     dependencies=[
         Depends(require_user_profile_and_get_id),
+        Depends(require_role(RoleName.ADMIN, RoleName.SUPER_ADMIN)),
         Depends(require_permission(SystemPermission.SYSTEM_CONFIG_READ)),
         Depends(rate_limit_by_user(max_requests=60, window_sec=60)),
     ],
@@ -236,6 +241,7 @@ async def get_system_config_section(
     response_model=ConfigMutationActionResponse,
     dependencies=[
         Depends(require_user_profile_and_get_id),
+        Depends(require_role(RoleName.ADMIN, RoleName.SUPER_ADMIN)),
         Depends(require_permission(SystemPermission.SYSTEM_CONFIG_UPDATE)),
         Depends(rate_limit_by_user(max_requests=30, window_sec=60)),
     ],
@@ -266,6 +272,7 @@ async def patch_system_config_section(
     response_model=ConfigMutationActionResponse,
     dependencies=[
         Depends(require_user_profile_and_get_id),
+        Depends(require_role(RoleName.ADMIN, RoleName.SUPER_ADMIN)),
         Depends(require_permission(SystemPermission.SYSTEM_CONFIG_UPDATE)),
         Depends(rate_limit_by_user(max_requests=20, window_sec=60)),
     ],

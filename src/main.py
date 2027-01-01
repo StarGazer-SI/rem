@@ -226,6 +226,7 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
             runtime_config_store.configure_loaders(
                 entries_loader=_load_config_entries,
                 version_loader=_load_config_max_version,
+                redis_client_getter=redis_client if settings.ENABLE_REDIS else None,
             )
             await runtime_config_store.reload(force=True)
             await runtime_config_store.start_background_sync(

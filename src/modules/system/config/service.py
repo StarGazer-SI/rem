@@ -288,6 +288,11 @@ class SystemConfigService:
             hydrated=True,
         )
         cache_client = redis_client() if default_settings.ENABLE_REDIS else None
+        await self.store.sync_redis_cache(
+            version=version,
+            overrides=overrides,
+            redis_client_obj=cache_client,
+        )
         await self.store.publish_invalidation(
             version=version,
             section=section,

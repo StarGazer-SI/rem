@@ -20,6 +20,8 @@ from core.runtime_config.sections import (
 from core.settings import Settings, settings
 
 CONFIG_INVALIDATION_CHANNEL = "system:config:invalidated"
+CONFIG_CACHE_KEY = "system:config:snapshot"
+CONFIG_CACHE_TTL_SEC = 86400
 
 # Type aliases for decoupled DB loader callbacks (injected from lifespan/service so core never imports modules)
 ConfigEntriesLoader = Callable[[], Awaitable[tuple[int, dict[str, dict[str, Any]]]]]
@@ -63,6 +65,7 @@ class RuntimeConfigStore:
         self._reload_lock = asyncio.Lock()
         self._entries_loader: ConfigEntriesLoader | None = None
         self._version_loader: ConfigVersionLoader | None = None
+        self._redis_client_getter: Callable[[], Any | None] | None = None
         self._pubsub_task: asyncio.Task[None] | None = None
         self._poll_task: asyncio.Task[None] | None = None
         self._stop_event: asyncio.Event | None = None
@@ -162,17 +165,96 @@ class RuntimeConfigStore:
         *,
         entries_loader: ConfigEntriesLoader,
         version_loader: ConfigVersionLoader,
+        redis_client_getter: Callable[[], Any | None] | None = None,
     ) -> None:
-        """Register async DB callbacks used by hydration, Pub/Sub invalidation, and polling."""
+        """Register async DB callbacks (and optional Redis getter) used by hydration, cache sync, Pub/Sub, and polling."""
         self._entries_loader = entries_loader
         self._version_loader = version_loader
+        if redis_client_getter is not None:
+            self._redis_client_getter = redis_client_getter
+
+    def _resolve_redis_client(self, redis_client_obj: Any | None = None) -> Any | None:
+        if redis_client_obj is not None:
+            return redis_client_obj
+        if not settings.ENABLE_REDIS or self._redis_client_getter is None:
+            return None
+        try:
+            return self._redis_client_getter()
+        except Exception:
+            return None
+
+    async def sync_redis_cache(
+        self,
+        *,
+        version: int,
+        overrides: dict[str, dict[str, Any]],
+        redis_client_obj: Any | None = None,
+    ) -> bool:
+        """Persist the latest effective Tier 1 overrides snapshot in Redis alongside PostgreSQL."""
+        client = self._resolve_redis_client(redis_client_obj)
+        if client is None:
+            return False
+        payload = json.dumps(
+            {
+                "version": int(version),
+                "overrides": overrides,
+            }
+        )
+        try:
+            await client.set(CONFIG_CACHE_KEY, payload, ex=CONFIG_CACHE_TTL_SEC)
+            return True
+        except Exception as exc:
+            logger.warning(
+                "Failed to write runtime config snapshot to Redis cache ({}: {}).",
+                type(exc).__name__,
+                exc,
+            )
+            return False
+
+    async def load_from_redis_cache(
+        self,
+        *,
+        redis_client_obj: Any | None = None,
+    ) -> tuple[int, dict[str, dict[str, Any]]] | None:
+        """Read the cached Tier 1 overrides snapshot from Redis when available."""
+        client = self._resolve_redis_client(redis_client_obj)
+        if client is None:
+            return None
+        try:
+            raw = await client.get(CONFIG_CACHE_KEY)
+            if not raw:
+                return None
+            if isinstance(raw, bytes):
+                raw = raw.decode("utf-8")
+            if not isinstance(raw, str):
+                return None
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                return None
+            version = data.get("version")
+            overrides = data.get("overrides")
+            if not isinstance(version, int) or not isinstance(overrides, dict):
+                return None
+            return version, {
+                str(k): dict(v)
+                for k, v in overrides.items()
+                if isinstance(v, dict)
+            }
+        except Exception as exc:
+            logger.warning(
+                "Failed to read runtime config snapshot from Redis cache ({}: {}); falling back to PostgreSQL.",
+                type(exc).__name__,
+                exc,
+            )
+            return None
 
     async def reload(self, *, force: bool = False) -> RuntimeConfigSnapshot:
-        """Single-flight reload from the configured DB entries loader."""
+        """Single-flight reload backed by PostgreSQL (source of truth) and Redis snapshot cache."""
         if self._entries_loader is None:
             return self._snapshot
 
         async with self._reload_lock:
+            db_version: int | None = None
             if not force and self._version_loader is not None and self._snapshot.hydrated:
                 try:
                     db_version = await self._version_loader()
@@ -187,14 +269,29 @@ class RuntimeConfigStore:
                 if db_version == self._snapshot.version:
                     return self._snapshot
 
+                cached = await self.load_from_redis_cache()
+                if cached is not None and cached[0] == db_version:
+                    snapshot = self.apply_overrides(
+                        version=cached[0],
+                        overrides=cached[1],
+                        hydrated=True,
+                    )
+                    logger.info(
+                        "RuntimeConfigStore reloaded snapshot from Redis cache (version={}, sections={}).",
+                        snapshot.version,
+                        len(snapshot.raw_overrides),
+                    )
+                    return snapshot
+
             version, overrides = await self._entries_loader()
             snapshot = self.apply_overrides(
                 version=version,
                 overrides=overrides,
                 hydrated=True,
             )
+            await self.sync_redis_cache(version=version, overrides=overrides)
             logger.info(
-                "RuntimeConfigStore hydrated/reloaded snapshot (version={}, sections={}).",
+                "RuntimeConfigStore hydrated/reloaded snapshot from PostgreSQL (version={}, sections={}).",
                 snapshot.version,
                 len(snapshot.raw_overrides),
             )
@@ -340,7 +437,19 @@ class RuntimeConfigStore:
                         continue
                     incoming_version = int(event.get("version", 0))
                     if incoming_version > self._snapshot.version:
-                        await self.reload(force=True)
+                        cached = await self.load_from_redis_cache(redis_client_obj=client)
+                        if cached is not None and cached[0] >= incoming_version:
+                            self.apply_overrides(
+                                version=cached[0],
+                                overrides=cached[1],
+                                hydrated=True,
+                            )
+                            logger.info(
+                                "RuntimeConfigStore synced snapshot from Redis cache via Pub/Sub (version={}).",
+                                cached[0],
+                            )
+                        else:
+                            await self.reload(force=True)
             except asyncio.CancelledError:
                 break
             except Exception as exc:
