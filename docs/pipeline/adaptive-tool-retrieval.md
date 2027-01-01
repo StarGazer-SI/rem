@@ -2,7 +2,7 @@
 
 As users connect internal RAG tools alongside third-party or self-hosted MCP servers distributed to their accounts or roles, injecting every tool's full JSON schema into every LLM call causes severe context bloat and lowers tool-selection accuracy. Conversely, passing only bare tool names leaves planners guessing capabilities and parameter names.
 
-**Adaptive MCP Tool Retrieval** solves both problems across all three tool-capable router tiers (`single_step`, `multi_step`, and `agentic`) using a **post-RBAC, post-assignment hybrid retrieval funnel**: index 1 vector point per tool, bypass retrieval at `0 ms` when `<= 3` tools are authorized for the user's agent, dynamically prune larger catalogs to a hard ceiling of `3` tools per intent thought, hydrate full tool descriptions and schemas strictly by `tool_id`, and bind exact tool arguments at execution time—while keeping internal tool invocation names strictly server-side.
+**Adaptive MCP Tool Retrieval** solves both problems across all three tool-capable router tiers (`single_step`, `multi_step`, and `agentic`) using a **post-RBAC, post-assignment hybrid retrieval funnel**: index 1 vector point per tool, bypass retrieval at `0 ms` in **deterministic alphabetical order** (preserving provider KV-cache prefix stability) when `<= 12` tools are authorized for the user's agent, dynamically prune larger catalogs (`> 12` tools) to a hard ceiling of `3` tools per intent thought, hydrate full tool descriptions and schemas strictly by `tool_id`, and bind exact tool arguments at execution time—while keeping internal tool invocation names strictly server-side.
 
 ```mermaid
 flowchart TD
@@ -19,8 +19,8 @@ flowchart TD
 
     subgraph Select["2. Post-RBAC & Post-Distribution Selection (select_route_tools)"]
         Auth["Authorized Tools for User's Agent\n(Passed all 5 Gates: Global + RBAC +\nUser/Role Distribution + Connection + Policy)"]
-        Rule{"len(authorized_tools)\n<= 3?"}
-        Bypass["0 ms Bypass\nReturn ALL Authorized Tools\n(Full schema & metadata)"]
+        Rule{"len(authorized_tools)\n<= 12?"}
+        Bypass["0 ms Bypass\nReturn ALL Authorized Tools\n(Alphabetically sorted for KV cache)"]
         Intent["Intent / Thought Query\n• single_step: query + hydrated cues\n• multi_step: planned sub_queries + cues\n• agentic: 1-3 LLM capability thoughts"]
         Q["Qdrant Hybrid RRF Search\nPre-filter: tool_id IN authorized_ids"]
         Prune["DocumentReranker + Dynamic Top-K Pruning\n(Two-Anchor Calibration, Hard Ceiling max_k = 3)\n(Round-robin merge across multiple thoughts)"]
@@ -28,7 +28,7 @@ flowchart TD
 
         Auth --> Rule
         Rule -- "Yes" --> Bypass
-        Rule -- "No (> 3 Tools)" --> Intent --> Q --> Prune --> Hyd
+        Rule -- "No (> 12 Tools)" --> Intent --> Q --> Prune --> Hyd
     end
 
     subgraph Exec["3. Route Consumption & Execution-Time Binding"]
@@ -65,8 +65,9 @@ flowchart TD
 
 All three tool-capable routes consume the output of `MCPRegistryService.resolve_user_tools(user_id)`—which has already enforced all **5 live security gates** (Global Switch, Live RBAC, Server & Tool User/Role Distribution, User Connection, and User Policy)—and pass it into `build_authorized_catalog()` and `select_route_tools()`:
 
-1. **Zero-Cost `<= 3` Bypass (`mcp_tool_bypass_threshold = 3`):**
-   - If the user's agent has `<= 3` authorized tools for the route after RBAC and user/role distribution filtering, Qdrant, embedding, and reranking are skipped completely (`0 ms`) and all authorized tools are returned with full descriptions and input schemas.
+1. **Zero-Cost `<= 12` Bypass + Deterministic Sorting (`mcp_tool_bypass_threshold = 12`):**
+   - If the user's agent has `<= 12` authorized tools for the route after RBAC and user/role distribution filtering, Qdrant, embedding, and reranking are skipped completely (`0 ms`) and all authorized tools are returned with full descriptions and input schemas, **sorted deterministically by `(tool_name, tool_id)`** so the OpenAI `tools` JSON prefix stays byte-identical across turns (maximizing provider KV-cache hits alongside Topic Bucket v2's Zone 1 / Zone 2 prompt layout).
+   - Once a user's authorized catalog exceeds `12` tools (e.g., 20–100+ external MCP tools), dynamic retrieval engages automatically to prevent attention degradation.
 2. **Zero-Leakage Pre-Filtering (`tool_id IN authorized_ids`):**
    - Because all tools share one `mcp_tools_catalog` collection (avoiding per-user embedding duplication), every Qdrant search enforces a mandatory `FieldCondition(key="tool_id", match=MatchAny(any=authorized_tool_ids))` pre-filter **before** dense/BM25 scoring, plus a strict hydration guard that drops any ID outside the caller's authorized map. Tools not distributed to the user (or their roles) can never leak into retrieval or LLM prompts.
 3. **Reused Two-Anchor Reranker + Hard Ceiling (`mcp_tool_retrieval_max_k = 3`):**
@@ -84,9 +85,9 @@ All three tool-capable routes consume the output of `MCPRegistryService.resolve_
 
 | Route | Semantic Intent Source | Extra LLM Calls for Tool Selection | How Hydrated Tools Are Used |
 | --- | --- | --- | --- |
-| **`single_step`** | `request.query` + deterministic hydrated chunk cues (DuckDB `tabular_schema`, S3 `asset_metadata`, memory `topic_briefs`) | **0** | Binds `<= 3` OpenAI function schemas to `generate` |
-| **`multi_step`** | Planned `sub_queries` from `plan_subqueries` + deterministic hydrated cues (round-robin merged) | **0** | Binds `<= 3` OpenAI function schemas to `step_generate` |
-| **`agentic`** | `discover_tools` node generates 1–3 concise capability thoughts when `> 3` tools exist (`0` calls when `<= 3`) | **0** (`<= 3` tools) / **1** (`> 3` tools) | Planner receives full hydrated specs + `requires_approval`; `_sanitize_plan()` downgrades hallucinated tools |
+| **`single_step`** | `request.query` + deterministic hydrated chunk cues (DuckDB `tabular_schema`, S3 `asset_metadata`, compacted Topic Bucket `summary_brief`) | **0** | Binds all `<= 12` sorted tools (or `<= 3` pruned tools when `> 12`) to `generate` |
+| **`multi_step`** | Planned `sub_queries` from `plan_subqueries` + deterministic hydrated cues (round-robin merged) | **0** | Binds all `<= 12` sorted tools (or `<= 3` pruned tools when `> 12`) to `ChildLabourer` |
+| **`agentic`** | `ChildLabourer` `discover_tools` node generates 1–3 concise capability thoughts when `> 12` tools exist (`0` calls when `<= 12`) | **0** (`<= 12` tools) / **1** (`> 12` tools) | Workers receive full hydrated specs + `requires_approval` |
 
 ### Execution-Time Schema-Bound Argument Binding (`AgenticRouter`)
 In complex multi-step workflows, a `tool_action` subtask (`t2`) often depends on IDs, dates, or figures discovered by an earlier `research` subtask (`t1`). Instead of forcing the planner to guess JSON arguments up front:

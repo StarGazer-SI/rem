@@ -53,6 +53,7 @@ from modules.rag.retriever.document_reranker import DocumentReranker
 from modules.rag.retriever.document_retriever import DocumentRetriever
 from modules.rag.retriever.schema import RetrievedChunk
 from modules.router.guardrails import (
+    AUTONOMOUS_TOPIC_CONTINUITY_RULE,
     END_GOAL_CONVERGENCE_RULE,
     INTERNAL_NON_DISCLOSURE_RULE,
     SOURCE_PRIORITY_RULE,
@@ -102,6 +103,7 @@ _SUBQUERY_SYSTEM_PROMPT = (
 _MULTI_STEP_SYNTHESIS_PROMPT = (
     "You are an analytical office AI assistant delivering a clear, verified final answer.\n"
     f"{SOURCE_PRIORITY_RULE}\n"
+    f"{AUTONOMOUS_TOPIC_CONTINUITY_RULE}\n"
     f"{END_GOAL_CONVERGENCE_RULE}\n"
     "Rules:\n"
     "- Present the verified findings clearly, concisely, and completely.\n"
@@ -763,41 +765,12 @@ class MultiStepRouter:
             labourer_out = state["labourer_output"]
             route_start = float(state.get("route_start") or time.perf_counter())
 
-            sys_sections = [_MULTI_STEP_SYNTHESIS_PROMPT]
-            has_inline_evidence = bool(req.inline_documents or req.inline_images)
-            if not chunks and not has_inline_evidence:
-                sys_sections.append(_ZERO_CHUNK_HONESTY_ADDENDUM)
-            if req.custom_instructions and req.custom_instructions.strip():
-                sys_sections.append(
-                    f"### Custom Instructions\n{req.custom_instructions.strip()}"
-                )
-            proxy_req = SingleStepRequest(
-                query=req.query or "Answer",
-                memory_context=req.memory_context,
-            )
-            mem_block = SingleStepRouter._format_memory_section(
-                proxy_req,
-                include_internal_ids=False,
-            )
-            if mem_block:
-                sys_sections.append(f"## Earlier Conversation Context\n{mem_block}")
             manifest_obj = state.get("source_manifest")
             manifest_block = (
                 manifest_obj.to_prompt_block(include_internal_ids=False)
                 if manifest_obj is not None
                 else ""
             )
-            if manifest_block:
-                sys_sections.append(manifest_block)
-            inline_docs_block = format_inline_documents_section(req.inline_documents)
-            if inline_docs_block:
-                sys_sections.append(inline_docs_block)
-            chunks_block = SingleStepRouter._format_chunks_section(
-                chunks,
-                include_internal_ids=False,
-            )
-            if chunks_block:
-                sys_sections.append(chunks_block)
 
             verified_body = labourer_out.output or _NO_EVIDENCE_FALLBACK_ANSWER
             user_prompt = (
@@ -815,13 +788,19 @@ class MultiStepRouter:
                 existing_images=req.inline_images,
             )
             combined_images = [*req.inline_images, *retrieved_images]
-            if retrieved_images:
-                fig_labels = ", ".join(img.filename for img in retrieved_images)
-                sys_sections.append(
-                    "### Retrieved Document Figure Image(s)\n"
-                    f"The retrieved document figure(s) ({fig_labels}) are attached visually. "
-                    "Cite their bracket numbers [N] to display them to the user."
-                )
+            kv_messages = SingleStepRouter.build_kv_messages(
+                base_directive=_MULTI_STEP_SYNTHESIS_PROMPT,
+                user_query_text=user_prompt,
+                memory_context=req.memory_context,
+                custom_instructions=req.custom_instructions,
+                manifest_block=manifest_block,
+                chunks=chunks,
+                inline_documents=req.inline_documents,
+                inline_images=req.inline_images,
+                retrieved_images=retrieved_images,
+                include_internal_ids=False,
+                include_zero_chunk_addendum=True,
+            )
 
             answer_parts: list[str] = []
             thought_sanitizer = StreamingThoughtSanitizer()
@@ -835,15 +814,7 @@ class MultiStepRouter:
             )
             try:
                 stream = await router._stream_synthesis_llm(
-                    messages=[
-                        {"role": "system", "content": "\n\n".join(sys_sections)},
-                        {
-                            "role": "user",
-                            "content": build_multimodal_user_content(
-                                user_prompt, combined_images
-                            ),
-                        },
-                    ],
+                    messages=kv_messages,
                     has_images=bool(combined_images),
                     model_name=req.model_name,
                 )

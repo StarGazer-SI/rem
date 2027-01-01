@@ -73,6 +73,7 @@ from modules.router.personal_chat.single_step import (
     _merge_web_citations,
 )
 from modules.router.guardrails import (
+    AUTONOMOUS_TOPIC_CONTINUITY_RULE,
     END_GOAL_CONVERGENCE_RULE,
     EndGoalContract,
     INTERNAL_NON_DISCLOSURE_RULE,
@@ -139,6 +140,7 @@ _SUPERVISOR_VERIFY_PROMPT = (
 _SYNTHESIS_SYSTEM_PROMPT = (
     "You are an office AI assistant delivering a clear, complete final response.\n"
     f"{SOURCE_PRIORITY_RULE}\n"
+    f"{AUTONOMOUS_TOPIC_CONTINUITY_RULE}\n"
     "Rules:\n"
     "- Combine all verified findings cleanly and cite document excerpts inline as [1], [2].\n"
     "- For spreadsheets and charts, ALWAYS report actual resolved labels and numeric values; "
@@ -507,11 +509,26 @@ class AgenticRouter:
                 payload["available_sources"] = manifest.to_prompt_block()
             if req.custom_instructions:
                 payload["custom_instructions"] = req.custom_instructions
-            if req.memory_context and req.memory_context.topic_briefs:
-                payload["topic_briefs"] = [
-                    f"{b.title}: {b.summary_brief[:400]}"
-                    for b in req.memory_context.topic_briefs[:2]
-                ]
+            if req.memory_context:
+                topic_entries: list[str] = []
+                for b in req.memory_context.topic_briefs[:2]:
+                    brief_snippet = (b.summary_brief or "")[:400]
+                    if brief_snippet:
+                        topic_entries.append(f"{b.title}: {brief_snippet}")
+                    elif b.uncompacted_turns:
+                        recent_q = "; ".join(
+                            (t.user_query or "")[:100]
+                            for t in b.uncompacted_turns[-3:]
+                            if t.user_query
+                        )
+                        topic_entries.append(f"{b.title} (recent: {recent_q})")
+                if topic_entries:
+                    payload["topic_briefs"] = topic_entries
+                if req.memory_context.recent_turns:
+                    payload["recent_turns"] = [
+                        f"User: {(t.user_query or '')[:160]} | Assistant: {(t.assistant_answer or '')[:160]}"
+                        for t in req.memory_context.recent_turns[-4:]
+                    ]
             if stagnation_warning:
                 payload["stagnation_alert"] = stagnation_warning
             if verification_feedback:
@@ -989,35 +1006,12 @@ class AgenticRouter:
             terminal_status = state.get("terminal_status", "completed")
             blocker_reason = state.get("blocker_reason")
 
-            sys_sections = [_SYNTHESIS_SYSTEM_PROMPT]
-            if req.custom_instructions and req.custom_instructions.strip():
-                sys_sections.append(
-                    f"### Custom Instructions\n{req.custom_instructions.strip()}"
-                )
-            proxy_req = SingleStepRequest(
-                query=req.query or (plan.goal if plan else "Complete request"),
-                memory_context=req.memory_context,
-            )
-            mem_block = SingleStepRouter._format_memory_section(
-                proxy_req,
-                include_internal_ids=False,
-            )
-            if mem_block:
-                sys_sections.append(f"## Earlier Conversation Context\n{mem_block}")
             manifest_obj = state.get("source_manifest")
-            if manifest_obj is not None and not manifest_obj.is_empty():
-                sys_sections.append(
-                    manifest_obj.to_prompt_block(include_internal_ids=False)
-                )
-            inline_docs_block = format_inline_documents_section(req.inline_documents)
-            if inline_docs_block:
-                sys_sections.append(inline_docs_block)
-            chunks_block = SingleStepRouter._format_chunks_section(
-                chunks,
-                include_internal_ids=False,
+            manifest_block = (
+                manifest_obj.to_prompt_block(include_internal_ids=False)
+                if manifest_obj is not None and not manifest_obj.is_empty()
+                else ""
             )
-            if chunks_block:
-                sys_sections.append(chunks_block)
 
             results_block = _format_worker_results_summary(
                 worker_results,
@@ -1038,13 +1032,19 @@ class AgenticRouter:
                 existing_images=req.inline_images,
             )
             combined_images = [*req.inline_images, *retrieved_images]
-            if retrieved_images:
-                fig_labels = ", ".join(img.filename for img in retrieved_images)
-                sys_sections.append(
-                    "### Retrieved Document Figure Image(s)\n"
-                    f"The retrieved document figure(s) ({fig_labels}) are attached visually. "
-                    "Cite their bracket numbers [N] to display them to the user."
-                )
+            kv_messages = SingleStepRouter.build_kv_messages(
+                base_directive=_SYNTHESIS_SYSTEM_PROMPT,
+                user_query_text=user_content,
+                memory_context=req.memory_context,
+                custom_instructions=req.custom_instructions,
+                manifest_block=manifest_block,
+                chunks=chunks,
+                inline_documents=req.inline_documents,
+                inline_images=req.inline_images,
+                retrieved_images=retrieved_images,
+                include_internal_ids=False,
+                include_zero_chunk_addendum=False,
+            )
 
             answer_parts: list[str] = []
             thought_sanitizer = StreamingThoughtSanitizer()
@@ -1058,15 +1058,7 @@ class AgenticRouter:
             )
             try:
                 stream = await router._synthesis_stream(
-                    messages=[
-                        {"role": "system", "content": "\n\n".join(sys_sections)},
-                        {
-                            "role": "user",
-                            "content": build_multimodal_user_content(
-                                user_content, combined_images
-                            ),
-                        },
-                    ],
+                    messages=kv_messages,
                     has_images=bool(combined_images),
                     model_name=req.model_name,
                 )

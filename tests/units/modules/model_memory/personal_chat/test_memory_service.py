@@ -13,6 +13,7 @@ from modules.model_memory.personal_chat.schema import (
     MemoryReadRequest,
     MemoryWriteRequest,
     MemoryWriteResult,
+    OutboxOp,
 )
 from modules.model_memory.personal_chat.service import PersonalMemoryService
 from shares.route_enums import PipelineRoute
@@ -46,14 +47,16 @@ def _make_cache_mock(*, lock_results=None):
         release_memory_write_lock=AsyncMock(return_value=True),
         invalidate_conversation_memory_cache=AsyncMock(),
         cache_memory_hot_state=AsyncMock(),
+        get_memory_focus_topic=AsyncMock(return_value=None),
+        get_memory_recent_turns=AsyncMock(return_value=None),
     )
 
 
 def _make_vector_store_mock():
     return SimpleNamespace(
-        set_turns_branch_active=AsyncMock(return_value=1),
         upsert_topic=AsyncMock(),
-        upsert_turns=AsyncMock(),
+        update_topic_flags=AsyncMock(return_value=1),
+        delete_conversation_points=AsyncMock(return_value=True),
     )
 
 
@@ -65,6 +68,31 @@ def test_personal_memory_service_conforms_to_conversation_memory_port() -> None:
         vector_store=_make_vector_store_mock(),
     )
     assert isinstance(service, ConversationMemoryPort)
+
+
+@pytest.mark.asyncio
+async def test_get_hot_routing_hints_reads_redis_without_touching_postgres() -> None:
+    factory, sessions = _make_session_factory()
+    cache = _make_cache_mock()
+    cache.get_memory_focus_topic.return_value = {"title": "Q4 Budget Review"}
+    cache.get_memory_recent_turns.return_value = [
+        {"user_query": "Check Q4 margin", "assistant_answer": "Margin is 28%."},
+        {"user_query": "Compare with Q3", "assistant_answer": "Q3 was 25%."},
+    ]
+
+    service = PersonalMemoryService(
+        session_factory=factory,
+        cache_utils=cache,
+        vector_store=_make_vector_store_mock(),
+    )
+    title, hints = await service.get_hot_routing_hints(
+        user_id=uuid4(),
+        conversation_id=uuid4(),
+    )
+    assert title == "Q4 Budget Review"
+    assert len(hints) == 2
+    assert "Q4 margin" in hints[0]
+    assert len(sessions) == 0
 
 
 @pytest.mark.asyncio
@@ -123,7 +151,6 @@ async def test_record_turn_acquires_and_always_releases_lock_even_on_error() -> 
     with pytest.raises(RuntimeError, match="llm failure"):
         await service.record_turn(req)
 
-    # Lock acquired & released with the EXACT same token in finally:
     cache.acquire_memory_write_lock.assert_awaited_once()
     cache.release_memory_write_lock.assert_awaited_once()
     acquired_token = cache.acquire_memory_write_lock.call_args.kwargs["lock_token"]
@@ -135,7 +162,6 @@ async def test_record_turn_acquires_and_always_releases_lock_even_on_error() -> 
 
 @pytest.mark.asyncio
 async def test_record_turn_skips_when_lock_busy_and_retries_once_on_optimistic_lock() -> None:
-    # Case 1: Lock busy after retries -> skipped cleanly without opening DB session
     factory_busy, sessions_busy = _make_session_factory()
     cache_busy = _make_cache_mock(lock_results=[False, False, False])
     mock_write_graph = SimpleNamespace(ainvoke=AsyncMock())
@@ -162,7 +188,6 @@ async def test_record_turn_skips_when_lock_busy_and_retries_once_on_optimistic_l
     assert len(sessions_busy) == 0
     cache_busy.release_memory_write_lock.assert_not_awaited()
 
-    # Case 2: OptimisticLockError on attempt 1 -> rollback + retry once in fresh session
     factory_retry, sessions_retry = _make_session_factory()
     cache_retry = _make_cache_mock(lock_results=[True])
     ok_result = MemoryWriteResult(skipped=False, compaction_triggered=True)
@@ -186,11 +211,12 @@ async def test_record_turn_skips_when_lock_busy_and_retries_once_on_optimistic_l
 
 
 @pytest.mark.asyncio
-async def test_on_branch_switch_syncs_postgres_qdrant_and_invalidates_redis() -> None:
+async def test_on_branch_switch_drains_outbox_and_invalidates_redis() -> None:
     user_id = uuid4()
     conv_id = uuid4()
     deactivated = [uuid4()]
     reactivated = [uuid4()]
+    affected_topics = [uuid4()]
 
     factory, sessions = _make_session_factory()
     cache = _make_cache_mock()
@@ -201,9 +227,12 @@ async def test_on_branch_switch_syncs_postgres_qdrant_and_invalidates_redis() ->
         vector_store=vector_store,
     )
 
-    with patch(
-        "modules.model_memory.personal_chat.service.PersonalMemoryRepository.mark_inactive_branch_turns",
-        new=AsyncMock(return_value=(deactivated, reactivated)),
+    with (
+        patch(
+            "modules.model_memory.personal_chat.service.PersonalMemoryRepository.mark_inactive_branch_turns",
+            new=AsyncMock(return_value=(deactivated, reactivated, affected_topics)),
+        ),
+        patch.object(service, "drain_outbox", new=AsyncMock(return_value=1)) as mock_drain,
     ):
         deact_out, react_out = await service.on_branch_switch(
             user_id=user_id,
@@ -214,9 +243,7 @@ async def test_on_branch_switch_syncs_postgres_qdrant_and_invalidates_redis() ->
     assert deact_out == deactivated
     assert react_out == reactivated
     sessions[0].commit.assert_awaited_once()
-    assert vector_store.set_turns_branch_active.await_count == 2
-    assert vector_store.set_turns_branch_active.call_args_list[0].kwargs["is_active"] is False
-    assert vector_store.set_turns_branch_active.call_args_list[1].kwargs["is_active"] is True
+    mock_drain.assert_awaited_once_with(conversation_id=conv_id)
     cache.invalidate_conversation_memory_cache.assert_awaited_once_with(
         conversation_id=conv_id,
         include_turns=False,
@@ -224,7 +251,29 @@ async def test_on_branch_switch_syncs_postgres_qdrant_and_invalidates_redis() ->
 
 
 @pytest.mark.asyncio
-async def test_on_conversation_fork_clones_pg_indexes_qdrant_and_warms_redis() -> None:
+async def test_on_conversation_delete_cleans_qdrant_and_invalidates_redis() -> None:
+    user_id = uuid4()
+    conv_id = uuid4()
+    factory, _ = _make_session_factory()
+    cache = _make_cache_mock()
+    vector_store = _make_vector_store_mock()
+    service = PersonalMemoryService(
+        session_factory=factory,
+        cache_utils=cache,
+        vector_store=vector_store,
+    )
+
+    await service.on_conversation_delete(user_id=user_id, conversation_id=conv_id)
+
+    vector_store.delete_conversation_points.assert_awaited_once_with(user_id, conv_id)
+    cache.invalidate_conversation_memory_cache.assert_awaited_once_with(
+        conversation_id=conv_id,
+        include_turns=True,
+    )
+
+
+@pytest.mark.asyncio
+async def test_on_conversation_fork_clones_pg_drains_outbox_and_warms_redis() -> None:
     user_id = uuid4()
     src_conv = uuid4()
     tgt_conv = uuid4()
@@ -233,18 +282,22 @@ async def test_on_conversation_fork_clones_pg_indexes_qdrant_and_warms_redis() -
         conversation_id=tgt_conv,
         title="Budget Planning",
         summary_brief="Turn #1: Set Q4 budget.",
-        structured_facts={"key_facts": ["Q4 budget"]},
         turn_count=1,
         last_turn_index=1,
+        uncompacted_token_est=50,
+        needs_recompaction=False,
         is_active=True,
         is_current_focus=True,
         version=1,
+        qdrant_synced_version=0,
         last_touched_at=datetime.now(timezone.utc),
     )
     cloned_turn = SimpleNamespace(
         id=uuid4(),
+        topic_id=cloned_topic.id,
         turn_index=1,
-        summary="Set Q4 budget.",
+        is_compacted=False,
+        token_count=50,
         user_message_id=uuid4(),
         assistant_message_id=uuid4(),
         created_at=datetime.now(timezone.utc),
@@ -259,9 +312,16 @@ async def test_on_conversation_fork_clones_pg_indexes_qdrant_and_warms_redis() -
         vector_store=vector_store,
     )
 
-    with patch(
-        "modules.model_memory.personal_chat.service.PersonalMemoryRepository.clone_memory_for_fork",
-        new=AsyncMock(return_value=([cloned_topic], [cloned_turn])),
+    with (
+        patch(
+            "modules.model_memory.personal_chat.service.PersonalMemoryRepository.clone_memory_for_fork",
+            new=AsyncMock(return_value=([cloned_topic], [cloned_turn])),
+        ),
+        patch(
+            "modules.model_memory.personal_chat.service.PersonalMemoryRepository.get_recent_active_turns",
+            new=AsyncMock(return_value=[]),
+        ),
+        patch.object(service, "drain_outbox", new=AsyncMock(return_value=1)) as mock_drain,
     ):
         briefs, turns = await service.on_conversation_fork(
             user_id=user_id,
@@ -272,8 +332,7 @@ async def test_on_conversation_fork_clones_pg_indexes_qdrant_and_warms_redis() -
 
     assert len(briefs) == 1
     assert briefs[0].conversation_id == tgt_conv
-    assert len(turns) == 1
+    assert turns == []
     sessions[0].commit.assert_awaited_once()
-    vector_store.upsert_topic.assert_awaited_once()
-    vector_store.upsert_turns.assert_awaited_once()
+    mock_drain.assert_awaited_once_with(conversation_id=tgt_conv)
     cache.cache_memory_hot_state.assert_awaited_once()

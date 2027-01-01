@@ -1,6 +1,6 @@
 from datetime import datetime
 from enum import Enum
-from typing import Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
@@ -15,7 +15,7 @@ from shares.route_enums import PipelineRoute
 
 
 class TopicAction(str, Enum):
-    """Action selected during background Topic Bucket upsert."""
+    """Action selected during background Topic Bucket routing / upsert."""
 
     UPSERT_ACTIVE = "upsert_active"
     UPSERT_EXISTING = "upsert_existing"
@@ -23,114 +23,122 @@ class TopicAction(str, Enum):
 
 
 class MemoryRecordType(str, Enum):
-    """Discriminator stored on Qdrant memory payloads."""
+    """Discriminator stored on Qdrant memory payloads (Topic Bucket v2 is TOPIC-only)."""
 
     TOPIC = "topic"
-    TURN = "turn"
 
 
 class DriftHintDecision(str, Enum):
-    """Deterministic hysteresis recommendation passed to the summarizer."""
+    """Deterministic hysteresis recommendation passed to the Option B Topic Router."""
 
     UPSERT_ACTIVE = "upsert_active"
     UPSERT_EXISTING = "upsert_existing"
     LLM_DECIDE = "llm_decide"
 
 
+class OutboxOp(str, Enum):
+    """PostgreSQL -> Qdrant transactional outbox operation types."""
+
+    UPSERT_TOPIC = "upsert_topic"
+    UPDATE_TOPIC_FLAGS = "update_topic_flags"
+    DELETE_CONVERSATION = "delete_conversation"
+
+
 # =============================================================================
-# DOMAIN & CACHE DTOs
+# DOMAIN & ACTION TRACE DTOs
 # =============================================================================
 
 
-class TopicStructuredFacts(BaseModel):
-    """Structured priority slots persisted inside `memory.conversation_topics.structured_facts`."""
+class TurnToolAction(BaseModel):
+    """Compact summary of one tool invoked during a turn (no raw SQL or internal IDs)."""
 
-    key_facts: list[str] = Field(
-        default_factory=list,
-        description="Verified facts established within this topic.",
-    )
-    preferences_rules: list[str] = Field(
-        default_factory=list,
-        description="User preferences, formatting rules, and standing constraints.",
-    )
-    decisions_approvals: list[str] = Field(
-        default_factory=list,
-        description="Concrete decisions, approvals, or rejections made.",
-    )
-    open_items: list[str] = Field(
-        default_factory=list,
-        description="Unresolved questions, pending tasks, or follow-up items.",
-    )
-    exact_identifiers: list[str] = Field(
-        default_factory=list,
-        description="Exact numbers, dates, filenames, SQL tables, or IDs preserved verbatim.",
-    )
-    superseded_facts: list[str] = Field(
-        default_factory=list,
-        description="Earlier statements explicitly corrected or replaced by newer turns.",
-    )
-    active_artifacts: list[str] = Field(
-        default_factory=list,
-        description="Active workspace documents, uploaded files, or datasets in scope.",
-    )
+    tool: str = Field(min_length=1, max_length=120)
+    target: str | None = Field(default=None, max_length=160)
+    ok: bool = Field(default=True)
+    note: str | None = Field(default=None, max_length=240)
 
 
-class TopicBrief(BaseModel):
-    """Compact Living Topic Brief (~500 tokens max) for a conversation topic bucket."""
+class DelegatedTaskAction(BaseModel):
+    """Outcome-level summary of a sub-agent task delegated during multi_step/agentic runs."""
 
-    model_config = ConfigDict(from_attributes=True)
+    title: str = Field(min_length=1, max_length=160)
+    status: str = Field(default="succeeded", max_length=32)
+    outcome: str | None = Field(default=None, max_length=280)
 
-    id: UUID = Field(description="Topic bucket UUID (`memory.conversation_topics.id`).")
-    conversation_id: UUID = Field(description="Owning conversation UUID.")
-    title: str = Field(min_length=1, max_length=160, description="Short topic label.")
-    summary_brief: str = Field(
-        default="",
-        description="Bounded (~500 token) Living Topic Brief with inline (Turn #N) citations.",
-    )
-    structured_facts: TopicStructuredFacts = Field(
-        default_factory=TopicStructuredFacts,
-        description="Structured priority slots synced alongside summary_brief.",
-    )
-    turn_count: int = Field(default=0, ge=0, description="Total turns linked to this topic.")
-    last_turn_index: int = Field(
-        default=0,
-        ge=0,
-        description="Most recent chronological turn index in this topic.",
-    )
-    is_active: bool = Field(
-        default=True,
-        description="False when cold-archived (>50 turns untouched; still searchable in Qdrant).",
-    )
-    is_current_focus: bool = Field(
-        default=False,
-        description="True for the conversation's latest active topic used by snapshot fast-path.",
-    )
-    version: int = Field(default=1, ge=1, description="Optimistic lock version.")
-    score: float | None = Field(
-        default=None,
-        description="Optional normalized reranker or similarity score from Qdrant retrieval.",
-    )
-    last_touched_at: datetime | None = Field(
-        default=None,
-        description="UTC timestamp when this topic was last updated.",
-    )
+
+class HilDecisionAction(BaseModel):
+    """Recorded user approval/rejection decision for a turn."""
+
+    action: str = Field(min_length=1, max_length=160)
+    decision: str = Field(min_length=1, max_length=32)
+
+
+class TurnActionTrace(BaseModel):
+    """Compact execution footprint attached to a raw turn in `memory.memory_turns.action_trace`."""
+
+    route: str | None = Field(default=None, max_length=32)
+    tools: list[TurnToolAction] = Field(default_factory=list)
+    delegated_tasks: list[DelegatedTaskAction] = Field(default_factory=list)
+    hil_decisions: list[HilDecisionAction] = Field(default_factory=list)
+    documents_touched: list[str] = Field(default_factory=list)
+
+    def is_empty(self) -> bool:
+        return not (
+            self.tools
+            or self.delegated_tasks
+            or self.hil_decisions
+            or self.documents_touched
+        )
+
+    def to_compact_note(self) -> str:
+        """Render a concise single-line factual summary suitable for compaction or inspect_prev_turns."""
+        bits: list[str] = []
+        if self.tools:
+            tool_labels = []
+            for item in self.tools[:6]:
+                part = item.tool
+                if item.target:
+                    part = f"{part}({item.target})"
+                if not item.ok:
+                    part = f"{part}[failed]"
+                tool_labels.append(part)
+            bits.append("Tools: " + ", ".join(tool_labels))
+        if self.delegated_tasks:
+            task_labels = []
+            for t in self.delegated_tasks[:4]:
+                seg = f"{t.title} ({t.status})"
+                if t.outcome:
+                    seg += f": {t.outcome[:100]}"
+                task_labels.append(seg)
+            bits.append("Delegated: " + "; ".join(task_labels))
+        if self.hil_decisions:
+            bits.append(
+                "Approvals: "
+                + ", ".join(f"{h.action}={h.decision}" for h in self.hil_decisions[:4])
+            )
+        if self.documents_touched:
+            bits.append("Docs: " + ", ".join(self.documents_touched[:5]))
+        return " | ".join(bits)
 
 
 class MemoryTurnSummary(BaseModel):
-    """Cached and persisted per-turn summary (JSON-compatible with MCP `TurnDetail`)."""
+    """Per-turn raw memory record (verbatim user/assistant text + compact action_trace)."""
 
     model_config = ConfigDict(from_attributes=True)
 
     turn_id: str = Field(description="String UUID of `memory.memory_turns.id`.")
     turn_index: int = Field(ge=1, description="Chronological turn number within the active branch.")
-    summary: str = Field(min_length=1, description="Compact 1-2 sentence summary of the turn.")
+    summary: str | None = Field(
+        default=None,
+        description="Deprecated in v2 (raw turns + Topic Briefs replace per-turn summaries).",
+    )
     user_query: str | None = Field(
         default=None,
-        description="Original user message text (populated for verbatim recent window / inspect cache).",
+        description="Original user message text from `chat.messages`.",
     )
     assistant_answer: str | None = Field(
         default=None,
-        description="Original assistant reply text (populated for verbatim recent window / inspect cache).",
+        description="Original assistant reply text from `chat.messages`.",
     )
     user_message_id: UUID | None = Field(
         default=None,
@@ -140,94 +148,171 @@ class MemoryTurnSummary(BaseModel):
         default=None,
         description="FK reference to `chat.messages.id` for the assistant reply.",
     )
+    topic_id: UUID | None = Field(
+        default=None,
+        description="Primary Topic Bucket UUID owning this turn.",
+    )
+    secondary_topic_id: UUID | None = Field(
+        default=None,
+        description="Optional secondary bridge Topic Bucket UUID.",
+    )
     topic_ids: list[UUID] = Field(
         default_factory=list,
-        description="Linked topic bucket UUIDs (primary first, optional secondary bridge second).",
+        description="Convenience list of linked topic IDs (primary first, optional secondary second).",
     )
-    score: float | None = Field(
+    is_compacted: bool = Field(
+        default=False,
+        description="False while part of the topic's active uncompacted raw block; True once compacted.",
+    )
+    token_count: int = Field(default=0, ge=0)
+    action_trace: TurnActionTrace | None = Field(
         default=None,
-        description="Optional normalized reranker or similarity score.",
+        description="Compact tools/delegation/HIL footprint recorded for this turn.",
     )
-    created_at: datetime | None = Field(
-        default=None,
-        description="UTC timestamp when this turn was recorded.",
-    )
+    score: float | None = Field(default=None)
+    created_at: datetime | None = Field(default=None)
 
 
 class MemoryTurnPointer(BaseModel):
-    """Lightweight older-turn preview injected into working routes for on-demand `inspect_prev_turns`."""
+    """Legacy pointer DTO kept for backwards compatibility with downstream schema imports."""
 
-    turn_id: str = Field(description="Turn ID passed to `inspect_prev_turns` if exact detail is needed.")
-    summary: str = Field(min_length=1, description="Compact 1-2 sentence preview of the past turn.")
-    turn_index: int | None = Field(
-        default=None,
-        ge=1,
-        description="Chronological turn number to disambiguate recency.",
+    turn_id: str
+    summary: str = ""
+    turn_index: int | None = Field(default=None, ge=1)
+    topic_id: UUID | None = None
+    score: float | None = None
+
+
+class TopicBrief(BaseModel):
+    """Topic Bucket v2 record pairing a Two-Band Living Topic Brief with its uncompacted raw turns."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: UUID = Field(description="Topic bucket UUID (`memory.conversation_topics.id`).")
+    conversation_id: UUID = Field(description="Owning conversation UUID.")
+    title: str = Field(min_length=1, max_length=160, description="Short topic label.")
+    summary_brief: str = Field(
+        default="",
+        description="Two-Band Living Topic Brief (1,200-2,000 tokens max) with inline `Turn #N:` anchors.",
     )
-    topic_id: UUID | None = Field(
-        default=None,
-        description="Primary topic bucket UUID that owns this turn.",
+    turn_count: int = Field(default=0, ge=0, description="Total compacted turns in this topic.")
+    uncompacted_token_est: int = Field(
+        default=0,
+        ge=0,
+        description="Running token estimate of uncompacted active-branch turns in this topic.",
     )
+    last_turn_index: int = Field(
+        default=0,
+        ge=0,
+        description="Most recent chronological turn index assigned to this topic.",
+    )
+    is_active: bool = Field(
+        default=True,
+        description="False when cold-archived (>50 turns untouched; still searchable in Qdrant).",
+    )
+    is_current_focus: bool = Field(
+        default=False,
+        description="True for the conversation's latest active topic.",
+    )
+    needs_recompaction: bool = Field(
+        default=False,
+        description="True after a branch switch or mid-topic fork invalidated the prior brief.",
+    )
+    version: int = Field(default=1, ge=1, description="Optimistic lock version.")
+    qdrant_synced_version: int = Field(default=0, ge=0)
     score: float | None = Field(
         default=None,
-        description="Normalized reranker or fusion score.",
+        description="Optional normalized reranker or similarity score from Dynamic Topic RAG.",
+    )
+    last_touched_at: datetime | None = Field(default=None)
+    uncompacted_turns: list[MemoryTurnSummary] = Field(
+        default_factory=list,
+        description="Active-branch uncompacted raw turns belonging to this Topic Bucket (oldest first).",
     )
 
 
 # =============================================================================
-# PURE ENGINE CONTRACTS (DRIFT, SUMMARIZER, PRUNER)
+# PURE ENGINE CONTRACTS (DRIFT, TOPIC ROUTER, TWO-BAND SUMMARIZER, PRUNER)
 # =============================================================================
 
 
 class TopicCandidate(BaseModel):
-    """Candidate topic passed to the drift engine and background summarizer (max 4 per turn)."""
+    """Candidate topic passed to the drift engine and Option B background topic router."""
 
-    topic_id: UUID = Field(description="Candidate topic bucket UUID.")
-    title: str = Field(min_length=1, max_length=160, description="Topic title.")
-    summary_brief: str = Field(default="", description="Existing Living Topic Brief.")
-    structured_facts: TopicStructuredFacts = Field(
-        default_factory=TopicStructuredFacts,
-        description="Existing structured priority facts.",
-    )
-    is_current_focus: bool = Field(
-        default=False,
-        description="True if this is the conversation's current focus topic.",
-    )
-    similarity_score: float = Field(
-        ge=0.0,
-        le=1.0,
-        description="Semantic similarity score between the new turn and this topic.",
-    )
-    turn_count: int = Field(default=0, ge=0, description="Turns currently attached to this topic.")
-    version: int = Field(default=1, ge=1, description="Current optimistic lock version.")
+    topic_id: UUID
+    title: str = Field(min_length=1, max_length=160)
+    summary_brief: str = Field(default="")
+    uncompacted_preview: str = Field(default="")
+    is_current_focus: bool = Field(default=False)
+    similarity_score: float = Field(ge=0.0, le=1.0)
+    turn_count: int = Field(default=0, ge=0)
+    version: int = Field(default=1, ge=1)
 
 
 class DriftHint(BaseModel):
-    """Deterministic hysteresis hint generated by `topic_drift.py` before LLM summarization."""
+    """Deterministic hysteresis hint generated by `topic_drift.py`."""
 
-    decision: DriftHintDecision = Field(description="Recommended topic routing hint.")
-    recommended_topic_id: UUID | None = Field(
+    decision: DriftHintDecision
+    recommended_topic_id: UUID | None = None
+    top_similarity: float = Field(default=0.0, ge=0.0, le=1.0)
+    reason: str
+
+
+class TopicRouterInput(BaseModel):
+    """Input to the Option B async background LLM Topic Router for ambiguous/short turns."""
+
+    turn_index: int = Field(ge=1)
+    user_query: str = Field(min_length=1)
+    assistant_answer: str = Field(min_length=1)
+    action_note: str | None = None
+    previous_turn_preview: str | None = Field(
         default=None,
-        description="Target topic UUID when decision is UPSERT_ACTIVE or UPSERT_EXISTING.",
+        description="Immediately preceding assistant/user turn preview to resolve short replies like 'I approved!' or 'ok fine'.",
     )
-    top_similarity: float = Field(
-        default=0.0,
-        ge=0.0,
-        le=1.0,
-        description="Highest candidate similarity score observed.",
-    )
-    reason: str = Field(description="Concise explanation of why this hysteresis rule triggered.")
+    candidate_topics: list[TopicCandidate] = Field(default_factory=list, max_length=4)
+    drift_hint: DriftHint
+
+
+class TopicRouterOutput(BaseModel):
+    """Validated routing decision returned by Option B async Topic Router."""
+
+    topic_action: TopicAction
+    target_topic_id: UUID | None = None
+    topic_title: str = Field(min_length=1, max_length=160)
+    secondary_topic_id: UUID | None = None
+    reason: str = Field(default="")
+
+    @field_validator("topic_title")
+    @classmethod
+    def clean_title(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned:
+            raise ValueError("topic_title must not be blank.")
+        return cleaned[:160]
+
+    @model_validator(mode="after")
+    def validate_invariants(self) -> "TopicRouterOutput":
+        if self.topic_action in (TopicAction.UPSERT_ACTIVE, TopicAction.UPSERT_EXISTING):
+            if self.target_topic_id is None:
+                raise ValueError(
+                    f"target_topic_id is required when topic_action='{self.topic_action.value}'."
+                )
+        elif self.topic_action == TopicAction.CREATE_NEW:
+            self.target_topic_id = None
+        if self.secondary_topic_id is not None and self.secondary_topic_id == self.target_topic_id:
+            self.secondary_topic_id = None
+        return self
 
 
 class TurnToSummarize(BaseModel):
-    """Single uncompacted turn passed into a batched MemorySummarizerEngine call."""
+    """Single uncompacted raw turn passed into a per-topic Two-Band compaction call."""
 
-    turn_index: int = Field(ge=1, description="Chronological turn index within the active branch.")
-    user_query: str = Field(min_length=1, description="Raw user prompt for this turn.")
-    assistant_answer: str = Field(min_length=1, description="Raw assistant reply for this turn.")
-    tool_summary: str | None = Field(
+    turn_index: int = Field(ge=1)
+    user_query: str = Field(min_length=1)
+    assistant_answer: str = Field(min_length=1)
+    action_note: str | None = Field(
         default=None,
-        description="Optional compact summary of MCP tools/actions executed during this turn.",
+        description="Compact action_trace summary (tools called, delegated sub-tasks, HIL decisions).",
     )
 
     @field_validator("user_query", "assistant_answer")
@@ -239,44 +324,15 @@ class TurnToSummarize(BaseModel):
         return cleaned
 
 
-class TurnSummaryItem(BaseModel):
-    """Compact 1-2 sentence summary generated for one turn within a compacted batch."""
-
-    turn_index: int = Field(ge=1, description="Chronological turn index summarized.")
-    summary: str = Field(
-        min_length=1,
-        description="Compact 1-2 sentence summary preserving exact numbers/identifiers.",
-    )
-
-    @field_validator("summary")
-    @classmethod
-    def strip_summary(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("Turn summary must not be blank.")
-        return cleaned
-
-
 class SummarizerInput(BaseModel):
-    """Pure in-memory input payload for a batched (1..N turns) background summarizer LLM call."""
+    """Input payload for compacting a single Topic Bucket's uncompacted raw turns into its Two-Band brief."""
 
-    turns: list[TurnToSummarize] = Field(
-        min_length=1,
-        max_length=10,
-        description="1 to 10 uncompacted turns to summarize together (sorted oldest first).",
-    )
-    candidate_topics: list[TopicCandidate] = Field(
-        default_factory=list,
-        max_length=4,
-        description="Current focus topic + up to 3 nearest existing topics from Qdrant.",
-    )
-    drift_hint: DriftHint = Field(description="Deterministic hysteresis hint from topic_drift.")
-    max_brief_tokens: int = Field(
-        default=500,
-        ge=100,
-        le=1000,
-        description="Target upper token budget for the compacted Living Topic Brief.",
-    )
+    topic_id: UUID | None = None
+    topic_title: str = Field(min_length=1, max_length=160)
+    existing_summary_brief: str = Field(default="")
+    turns: list[TurnToSummarize] = Field(min_length=1, max_length=60)
+    max_brief_tokens: int = Field(default=1500, ge=200, le=4000)
+    hard_cap_tokens: int = Field(default=2000, ge=300, le=6000)
 
     @model_validator(mode="after")
     def validate_unique_sorted_turns(self) -> "SummarizerInput":
@@ -288,39 +344,12 @@ class SummarizerInput(BaseModel):
 
 
 class SummarizerOutput(BaseModel):
-    """Structured JSON contract returned by a single batched background summarizer LLM call."""
+    """Compact structured output from the Two-Band anti-erosion Topic Bucket summarizer."""
 
-    turn_summaries: list[TurnSummaryItem] = Field(
-        min_length=1,
-        description="Compact 1-2 sentence summary for each turn in the compacted batch.",
-    )
-    topic_action: TopicAction = Field(
-        description="Whether to upsert the active topic, switch to an existing topic, or create a new bucket.",
-    )
-    target_topic_id: UUID | None = Field(
-        default=None,
-        description="Target topic UUID for UPSERT_ACTIVE or UPSERT_EXISTING; None for CREATE_NEW.",
-    )
-    topic_title: str = Field(
-        min_length=1,
-        max_length=160,
-        description="Topic title (existing or newly proposed).",
-    )
+    topic_title: str = Field(min_length=1, max_length=160)
     updated_summary_brief: str = Field(
         min_length=1,
-        description="Compacted (~500 token) Living Topic Brief citing turns inline as `Turn #N:`.",
-    )
-    updated_structured_facts: TopicStructuredFacts = Field(
-        default_factory=TopicStructuredFacts,
-        description="Updated priority fact slots for the target topic.",
-    )
-    secondary_topic_id: UUID | None = Field(
-        default=None,
-        description="Optional secondary bridge topic UUID if this batch explicitly connects two topics.",
-    )
-    secondary_bridge_note: str | None = Field(
-        default=None,
-        description="Short decision/fact note to append to the secondary bridge topic when linked.",
+        description="Two-Band Living Topic Brief (Pinned Rules/Decisions + Chronological Turn #N Milestones + Open Items).",
     )
 
     @field_validator("topic_title", "updated_summary_brief")
@@ -331,54 +360,21 @@ class SummarizerOutput(BaseModel):
             raise ValueError("Field must not be blank.")
         return cleaned
 
-    @field_validator("secondary_bridge_note")
-    @classmethod
-    def clean_optional_note(cls, value: str | None) -> str | None:
-        if value is None:
-            return None
-        cleaned = value.strip()
-        return cleaned or None
-
-    @model_validator(mode="after")
-    def validate_topic_action_invariants(self) -> "SummarizerOutput":
-        indices = [item.turn_index for item in self.turn_summaries]
-        if len(indices) != len(set(indices)):
-            raise ValueError("turn_summaries must not contain duplicate turn_index values.")
-        self.turn_summaries = sorted(self.turn_summaries, key=lambda i: i.turn_index)
-
-        if self.topic_action in (TopicAction.UPSERT_ACTIVE, TopicAction.UPSERT_EXISTING):
-            if self.target_topic_id is None:
-                raise ValueError(
-                    f"target_topic_id is required when topic_action is '{self.topic_action.value}'."
-                )
-        elif self.topic_action == TopicAction.CREATE_NEW:
-            self.target_topic_id = None
-
-        if self.secondary_topic_id is not None and self.secondary_topic_id == self.target_topic_id:
-            self.secondary_topic_id = None
-            self.secondary_bridge_note = None
-
-        return self
-
 
 class MemoryPruneBudget(BaseModel):
-    """Dynamic Top-K Pruning parameters applied to Two-Anchor normalized memory candidates."""
+    """Dynamic Top-K Pruning parameters applied to Two-Anchor normalized topic candidates."""
 
-    max_k: int = Field(ge=1, description="Maximum number of items to retain.")
-    min_score: float = Field(ge=0.0, le=1.0, description="Absolute minimum calibrated score floor.")
-    relative_ratio: float = Field(
-        ge=0.0,
-        le=1.0,
-        description="Minimum fraction of the #1 candidate score required to keep subsequent items.",
-    )
-    token_budget: int = Field(ge=1, description="Maximum combined token budget for retained items.")
+    max_k: int = Field(ge=1)
+    min_score: float = Field(ge=0.0, le=1.0)
+    relative_ratio: float = Field(ge=0.0, le=1.0)
+    token_budget: int = Field(ge=1)
 
 
 DEFAULT_TOPIC_PRUNE_BUDGET = MemoryPruneBudget(
     max_k=2,
     min_score=0.45,
     relative_ratio=0.65,
-    token_budget=1000,
+    token_budget=3500,
 )
 DEFAULT_TURN_PRUNE_BUDGET = MemoryPruneBudget(
     max_k=5,
@@ -394,21 +390,24 @@ DEFAULT_TURN_PRUNE_BUDGET = MemoryPruneBudget(
 
 
 class MemoryReadRequest(BaseModel):
-    """Input to the Memory Read LangGraph pipeline (`ConversationMemoryPort.read_context`)."""
+    """Input to the Topic Bucket v2 Memory Read LangGraph pipeline."""
 
-    user_id: UUID = Field(description="Owning user UUID for strict per-user Qdrant/DB isolation.")
-    conversation_id: UUID = Field(description="Active conversation UUID (strictly scoped).")
-    query: str = Field(default="", description="Incoming user query used for semantic topic/turn recall.")
-    route: PipelineRoute = Field(
-        default=PipelineRoute.SINGLE_STEP,
-        description="Selected pipeline route controlling memory depth and latency budget.",
-    )
+    user_id: UUID
+    conversation_id: UUID
+    query: str = Field(default="")
+    route: PipelineRoute = Field(default=PipelineRoute.SINGLE_STEP)
     recent_turns_limit: int = Field(
         default_factory=lambda: get_runtime_config().memory_config.recent_turns_limit,
         ge=1,
-        le=5,
-        description="Number of most recent active-branch turns to include in the sliding window.",
+        le=20,
     )
+    precomputed_dense_vector: list[float] | None = Field(
+        default=None,
+        repr=False,
+        description="Optional shared query dense vector to avoid duplicate embedding calls.",
+    )
+    precomputed_sparse_indices: list[int] | None = Field(default=None, repr=False)
+    precomputed_sparse_values: list[float] | None = Field(default=None, repr=False)
 
     @field_validator("query")
     @classmethod
@@ -417,65 +416,65 @@ class MemoryReadRequest(BaseModel):
 
 
 class MemoryReadContext(BaseModel):
-    """Assembled route-specific memory payload injected into the LLM prompt."""
+    """Assembled route-specific Topic Bucket v2 context for KV-cache-friendly prompt injection."""
 
-    route: PipelineRoute = Field(description="Route for which this memory context was assembled.")
+    route: PipelineRoute
+    primary_topic: TopicBrief | None = Field(
+        default=None,
+        description="Primary Topic Bucket: `summary_brief` -> Zone 1, `uncompacted_turns` -> Zone 2.",
+    )
+    secondary_topics: list[TopicBrief] = Field(
+        default_factory=list,
+        description="Optional 2nd strongly matched Topic Bucket -> Zone 3 (never busts Zone 1+2 KV cache).",
+    )
     topic_briefs: list[TopicBrief] = Field(
         default_factory=list,
-        description="0-1 active focus brief for snapshot; 0-2 dynamically pruned briefs for working routes.",
+        description="Combined list `[primary_topic, *secondary_topics]` for compatibility.",
     )
     recent_turns: list[MemoryTurnSummary] = Field(
         default_factory=list,
-        description="Up to 3 most recent active-branch turns (oldest first).",
+        description="Primary topic's uncompacted raw turns (or immediate fallback window, oldest first).",
     )
     relevant_turns: list[MemoryTurnPointer] = Field(
         default_factory=list,
-        description="0-5 dynamically pruned older turn pointers (always empty on snapshot).",
+        description="Always empty in v2 (per-turn Qdrant vectors removed; use `Turn #N` + `inspect_prev_turns`).",
     )
-    cache_hit: bool = Field(
+    topic_count: int = Field(default=0, ge=0)
+    topic_shift_suspected: bool = Field(
         default=False,
-        description="True when hot working memory was served directly from Redis.",
+        description="True when >1 topic exists, none passed min_score, and query appears to be a substantive new subject.",
     )
-    reranker_fallback_used: bool = Field(
-        default=False,
-        description="True when Qdrant RRF fallback ran without score thresholds.",
-    )
+    cache_hit: bool = Field(default=False)
+    reranker_fallback_used: bool = Field(default=False)
 
 
 class MemoryWriteRequest(BaseModel):
-    """Input to the asynchronous Memory Write LangGraph pipeline after `chat.messages` commits."""
+    """Input to the asynchronous Topic Bucket v2 Memory Write LangGraph pipeline."""
 
-    user_id: UUID = Field(description="Owning user UUID.")
-    conversation_id: UUID = Field(description="Active conversation UUID.")
-    turn_index: int = Field(ge=1, description="Chronological turn number within the active branch.")
-    user_message_id: UUID | None = Field(
-        default=None,
-        description="Persisted `chat.messages.id` for the user turn.",
-    )
-    assistant_message_id: UUID = Field(
-        description="Persisted `chat.messages.id` for the assistant turn (idempotency anchor).",
-    )
-    user_query: str = Field(min_length=1, description="Raw user prompt text.")
-    assistant_answer: str = Field(min_length=1, description="Raw assistant reply text.")
+    user_id: UUID
+    conversation_id: UUID
+    turn_index: int = Field(ge=1)
+    user_message_id: UUID | None = None
+    assistant_message_id: UUID
+    user_query: str = Field(min_length=1)
+    assistant_answer: str = Field(min_length=1)
+    route_used: str | None = Field(default=None)
+    action_trace: TurnActionTrace | None = Field(default=None)
     tool_summary: str | None = Field(
         default=None,
-        description="Optional compact trace of MCP tool calls made during this turn.",
+        description="Legacy string tool trace (automatically folded into action_trace when provided).",
     )
     cold_archive_turn_gap: int = Field(
         default_factory=lambda: get_runtime_config().memory_config.cold_archive_turn_gap,
         ge=5,
-        description="Mark untouched topics cold (`is_active=False`) after this many turns.",
     )
     compaction_token_threshold: int = Field(
         default_factory=lambda: get_runtime_config().memory_config.compaction_token_threshold,
         ge=200,
-        description="Trigger batched background summarization once uncompacted turns reach this token threshold.",
     )
-    drift_flush_threshold: float = Field(
-        default_factory=lambda: get_runtime_config().memory_config.drift_flush_threshold,
-        ge=0.0,
-        le=1.0,
-        description="Flush uncompacted turns early when similarity to the current focus topic drops below this threshold.",
+    max_uncompacted_turns: int = Field(
+        default_factory=lambda: get_runtime_config().memory_config.max_uncompacted_batch,
+        ge=5,
     )
 
     @field_validator("user_query", "assistant_answer")
@@ -488,48 +487,19 @@ class MemoryWriteRequest(BaseModel):
 
 
 class MemoryWriteResult(BaseModel):
-    """Outcome summary returned by the Memory Write LangGraph pipeline."""
+    """Outcome summary returned by the Topic Bucket v2 Memory Write LangGraph pipeline."""
 
-    skipped: bool = Field(
-        default=False,
-        description="True when turn was already recorded (idempotency or unchanged content hash).",
-    )
-    compaction_triggered: bool = Field(
-        default=False,
-        description="True when batch compaction ran; False when turn was only buffered in Redis hot state.",
-    )
-    skip_reason: str | None = Field(
-        default=None,
-        description="Reason when skipped is True.",
-    )
-    turn_id: UUID | None = Field(
-        default=None,
-        description="Persisted `memory.memory_turns.id` for the triggering turn (when compacted).",
-    )
-    compacted_turn_ids: list[UUID] = Field(
-        default_factory=list,
-        description="All `memory.memory_turns.id` rows written during this batch compaction.",
-    )
-    primary_topic_id: UUID | None = Field(
-        default=None,
-        description="Primary `memory.conversation_topics.id` updated or created.",
-    )
-    secondary_topic_id: UUID | None = Field(
-        default=None,
-        description="Optional secondary bridge topic UUID updated.",
-    )
-    topic_action_applied: TopicAction | None = Field(
-        default=None,
-        description="Final topic action persisted after semantic dedup check.",
-    )
-    dedup_converted_to_upsert: bool = Field(
-        default=False,
-        description="True when a CREATE_NEW proposal matched >= 0.85 similarity and converted to UPSERT_EXISTING.",
-    )
-    cold_archived_topic_ids: list[UUID] = Field(
-        default_factory=list,
-        description="Topic UUIDs transitioned to `is_active=False` during this write.",
-    )
+    skipped: bool = Field(default=False)
+    compaction_triggered: bool = Field(default=False)
+    skip_reason: str | None = Field(default=None)
+    turn_id: UUID | None = Field(default=None)
+    compacted_turn_ids: list[UUID] = Field(default_factory=list)
+    primary_topic_id: UUID | None = Field(default=None)
+    secondary_topic_id: UUID | None = Field(default=None)
+    topic_action_applied: TopicAction | None = Field(default=None)
+    topic_routed_via_llm: bool = Field(default=False)
+    dedup_converted_to_upsert: bool = Field(default=False)
+    cold_archived_topic_ids: list[UUID] = Field(default_factory=list)
 
 
 @runtime_checkable
@@ -545,14 +515,19 @@ __all__ = [
     "TopicAction",
     "MemoryRecordType",
     "DriftHintDecision",
-    "TopicStructuredFacts",
+    "OutboxOp",
+    "TurnToolAction",
+    "DelegatedTaskAction",
+    "HilDecisionAction",
+    "TurnActionTrace",
     "TopicBrief",
     "MemoryTurnSummary",
     "MemoryTurnPointer",
     "TopicCandidate",
     "DriftHint",
+    "TopicRouterInput",
+    "TopicRouterOutput",
     "TurnToSummarize",
-    "TurnSummaryItem",
     "SummarizerInput",
     "SummarizerOutput",
     "MemoryPruneBudget",

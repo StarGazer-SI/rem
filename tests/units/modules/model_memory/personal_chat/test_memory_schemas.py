@@ -7,83 +7,114 @@ from pydantic import ValidationError
 from modules.mcp_server.resources.turn_memory.schema import TurnDetail
 from modules.model_memory.personal_chat.schema import (
     DEFAULT_TOPIC_PRUNE_BUDGET,
-    DEFAULT_TURN_PRUNE_BUDGET,
     ConversationMemoryPort,
-    DriftHint,
-    DriftHintDecision,
+    DelegatedTaskAction,
+    HilDecisionAction,
     MemoryReadContext,
     MemoryReadRequest,
     MemoryTurnPointer,
     MemoryTurnSummary,
     MemoryWriteRequest,
+    OutboxOp,
     SummarizerInput,
     SummarizerOutput,
     TopicAction,
     TopicBrief,
     TopicCandidate,
-    TopicStructuredFacts,
-    TurnSummaryItem,
+    TopicRouterOutput,
+    TurnActionTrace,
     TurnToSummarize,
+    TurnToolAction,
 )
 from modules.router.personal_chat.schema import TurnPointer
 from shares.route_enums import PipelineRoute
 
 
-def test_summarizer_output_requires_target_topic_for_upsert() -> None:
+def test_topic_router_output_requires_target_topic_for_upsert() -> None:
     with pytest.raises(ValidationError, match="target_topic_id is required"):
-        SummarizerOutput(
-            turn_summaries=[TurnSummaryItem(turn_index=1, summary="Decided Redis 24h TTL.")],
+        TopicRouterOutput(
             topic_action=TopicAction.UPSERT_ACTIVE,
             target_topic_id=None,
             topic_title="Memory Design",
-            updated_summary_brief="Turn #1: Redis uses 24h TTL.",
+            reason="Continues active topic.",
         )
 
 
-def test_summarizer_output_normalizes_create_new_and_self_bridge() -> None:
+def test_topic_router_output_normalizes_create_new_and_self_bridge() -> None:
     tid = uuid4()
-    created = SummarizerOutput(
-        turn_summaries=[
-            TurnSummaryItem(turn_index=6, summary="Confirmed Safari bug."),
-            TurnSummaryItem(turn_index=5, summary="Started mobile viewport discussion."),
-        ],
+    created = TopicRouterOutput(
         topic_action=TopicAction.CREATE_NEW,
         target_topic_id=tid,
         topic_title="  Window Viewport  ",
-        updated_summary_brief="  Turn #5: Investigating 100dvh fix.  ",
+        reason="Shifted to CSS viewport height.",
     )
     assert created.target_topic_id is None
     assert created.topic_title == "Window Viewport"
-    assert created.updated_summary_brief == "Turn #5: Investigating 100dvh fix."
-    assert [i.turn_index for i in created.turn_summaries] == [5, 6]
 
-    self_bridge = SummarizerOutput(
-        turn_summaries=[TurnSummaryItem(turn_index=8, summary="Updated lock policy.")],
+    self_bridge = TopicRouterOutput(
         topic_action=TopicAction.UPSERT_EXISTING,
         target_topic_id=tid,
         topic_title="Memory Design",
-        updated_summary_brief="Turn #8: Lock TTL is 30s.",
         secondary_topic_id=tid,
-        secondary_bridge_note="Should be stripped since secondary == target.",
+        reason="Returned to Memory Design.",
     )
     assert self_bridge.secondary_topic_id is None
-    assert self_bridge.secondary_bridge_note is None
 
 
-def test_memory_turn_summary_is_compatible_with_mcp_turn_detail() -> None:
+def test_summarizer_output_validates_non_empty_brief() -> None:
+    out = SummarizerOutput(
+        topic_title="  Memory Architecture  ",
+        updated_summary_brief="  ### Standing Rules\n- Turn #1: Postgres is primary.  ",
+    )
+    assert out.topic_title == "Memory Architecture"
+    assert out.updated_summary_brief.startswith("### Standing Rules")
+
+    with pytest.raises(ValidationError):
+        SummarizerOutput(topic_title="Memory", updated_summary_brief="   ")
+
+
+def test_memory_turn_summary_and_action_trace_are_compatible_with_mcp_turn_detail() -> None:
+    trace = TurnActionTrace(
+        route="agentic",
+        tools=[
+            TurnToolAction(
+                tool="run_duckdb_sql",
+                target="SELECT SUM(revenue) FROM q4",
+                ok=True,
+            )
+        ],
+        delegated_tasks=[
+            DelegatedTaskAction(
+                title="Audit Q4 revenue",
+                status="succeeded",
+                outcome="Total Q4 revenue is $4.2M.",
+            )
+        ],
+        hil_decisions=[
+            HilDecisionAction(
+                action="send_email",
+                decision="approved",
+            )
+        ],
+        documents_touched=["Q4 Financial Summary"],
+    )
     turn = MemoryTurnSummary(
         turn_id=str(uuid4()),
         turn_index=4,
-        summary="Decided Redis 24h TTL and Postgres fallback.",
+        topic_id=uuid4(),
+        is_compacted=False,
+        token_count=42,
         user_query="Should we use Redis or Postgres?",
         assistant_answer="Postgres is source of truth; Redis is 24h cache.",
+        action_trace=trace,
     )
     detail = TurnDetail.model_validate(turn.model_dump(mode="json"))
     assert detail.turn_id == turn.turn_id
     assert detail.turn_index == 4
     assert detail.user_query == turn.user_query
     assert detail.assistant_answer == turn.assistant_answer
-    assert detail.summary == turn.summary
+    assert detail.action_trace is not None
+    assert detail.action_trace["route"] == "agentic"
 
 
 def test_memory_turn_pointer_is_compatible_with_router_turn_pointer() -> None:
@@ -101,15 +132,16 @@ def test_memory_turn_pointer_is_compatible_with_router_turn_pointer() -> None:
     assert router_pointer.score == pytest.approx(0.88)
 
 
-def test_topic_brief_validates_from_orm_like_attributes() -> None:
+def test_topic_brief_validates_from_orm_like_attributes_without_structured_facts() -> None:
     orm_like = SimpleNamespace(
         id=uuid4(),
         conversation_id=uuid4(),
         title="Memory Management",
-        summary_brief="Postgres + Qdrant + Redis (Turn #1).",
-        structured_facts={"decisions_approvals": ["Use Topic Buckets v2"]},
+        summary_brief="### Standing Decisions\n- Turn #1: Postgres + Qdrant + Redis.",
         turn_count=3,
         last_turn_index=4,
+        uncompacted_token_est=620,
+        needs_recompaction=False,
         is_active=True,
         is_current_focus=True,
         version=2,
@@ -117,20 +149,16 @@ def test_topic_brief_validates_from_orm_like_attributes() -> None:
     )
     brief = TopicBrief.model_validate(orm_like)
     assert brief.title == "Memory Management"
-    assert brief.structured_facts == TopicStructuredFacts(
-        decisions_approvals=["Use Topic Buckets v2"]
-    )
+    assert brief.uncompacted_token_est == 620
+    assert brief.needs_recompaction is False
     assert brief.version == 2
+    assert not hasattr(brief, "structured_facts")
 
 
-def test_summarizer_input_and_write_request_reject_blank_text() -> None:
-    hint = DriftHint(
-        decision=DriftHintDecision.LLM_DECIDE,
-        top_similarity=0.52,
-        reason="Ambiguous band.",
-    )
+def test_summarizer_input_and_write_request_reject_blank_text_and_duplicate_turns() -> None:
     with pytest.raises(ValidationError):
         SummarizerInput(
+            topic_title="Test",
             turns=[
                 TurnToSummarize(
                     turn_index=1,
@@ -138,17 +166,15 @@ def test_summarizer_input_and_write_request_reject_blank_text() -> None:
                     assistant_answer="Valid reply",
                 )
             ],
-            drift_hint=hint,
         )
 
-    # Rejects duplicate turn_index inside a batch
     with pytest.raises(ValidationError, match="duplicate turn_index"):
         SummarizerInput(
+            topic_title="Test",
             turns=[
                 TurnToSummarize(turn_index=2, user_query="Q1", assistant_answer="A1"),
                 TurnToSummarize(turn_index=2, user_query="Q2", assistant_answer="A2"),
             ],
-            drift_hint=hint,
         )
 
     with pytest.raises(ValidationError):
@@ -162,16 +188,14 @@ def test_summarizer_input_and_write_request_reject_blank_text() -> None:
         )
 
 
-def test_default_prune_budgets_and_protocol_contract() -> None:
+def test_v2_defaults_outbox_enum_and_protocol_contract() -> None:
     assert DEFAULT_TOPIC_PRUNE_BUDGET.max_k == 2
     assert DEFAULT_TOPIC_PRUNE_BUDGET.min_score == pytest.approx(0.45)
     assert DEFAULT_TOPIC_PRUNE_BUDGET.relative_ratio == pytest.approx(0.65)
-    assert DEFAULT_TOPIC_PRUNE_BUDGET.token_budget == 1000
+    assert DEFAULT_TOPIC_PRUNE_BUDGET.token_budget == 3500
 
-    assert DEFAULT_TURN_PRUNE_BUDGET.max_k == 5
-    assert DEFAULT_TURN_PRUNE_BUDGET.min_score == pytest.approx(0.35)
-    assert DEFAULT_TURN_PRUNE_BUDGET.relative_ratio == pytest.approx(0.55)
-    assert DEFAULT_TURN_PRUNE_BUDGET.token_budget == 300
+    assert OutboxOp.UPSERT_TOPIC.value == "upsert_topic"
+    assert OutboxOp.DELETE_CONVERSATION.value == "delete_conversation"
 
     req = MemoryReadRequest(
         user_id=uuid4(),
@@ -203,7 +227,7 @@ def test_default_prune_budgets_and_protocol_contract() -> None:
         assistant_message_id=uuid4(),
         user_query="Hi",
         assistant_answer="Hello!",
+        route_used="snapshot",
     )
-    assert write_req.compaction_token_threshold == 600
-    assert write_req.drift_flush_threshold == pytest.approx(0.55)
-    assert not hasattr(write_req, "compaction_batch_size")
+    assert write_req.compaction_token_threshold == 4000
+    assert write_req.route_used == "snapshot"

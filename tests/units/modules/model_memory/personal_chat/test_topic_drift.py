@@ -4,12 +4,14 @@ import pytest
 
 from modules.model_memory.personal_chat.schema import (
     DriftHintDecision,
-    SummarizerOutput,
     TopicAction,
     TopicCandidate,
-    TurnSummaryItem,
+    TopicRouterOutput,
 )
-from modules.model_memory.personal_chat.topic_drift import TopicDriftEngine
+from modules.model_memory.personal_chat.topic_drift import (
+    TopicDriftEngine,
+    is_short_referential_followup,
+)
 from utils.tokenizer import count_tokens
 
 
@@ -73,9 +75,9 @@ def test_evaluate_drift_older_topic_beats_high_focus_when_margin_clear() -> None
     assert hint.recommended_topic_id == older.topic_id
 
 
-def test_evaluate_drift_ambiguous_or_brand_new_defers_to_llm() -> None:
+def test_evaluate_drift_ambiguous_or_brand_new_defers_to_option_b_llm() -> None:
     engine = TopicDriftEngine()
-    # Ambiguous band: older >= 0.72, but margin over focus (0.04) < 0.10 and focus < 0.78
+    # Ambiguous band: older >= 0.72, but margin over focus (0.04) < return_margin (0.08) and focus < 0.78
     focus = _make_candidate("Redis Caching", 0.70, is_current_focus=True)
     older = _make_candidate("Redis Locks", 0.74, is_current_focus=False)
     hint_ambiguous = engine.evaluate_drift([focus, older])
@@ -89,52 +91,68 @@ def test_evaluate_drift_ambiguous_or_brand_new_defers_to_llm() -> None:
     assert hint_new.recommended_topic_id is None
 
 
-def test_resolve_dedup_converts_duplicate_create_new_to_upsert_existing() -> None:
+def test_resolve_dedup_routing_converts_duplicate_create_new_before_creation() -> None:
     engine = TopicDriftEngine()
     existing = _make_candidate("Memory & Redis", 0.89, is_current_focus=False)
-    proposal = SummarizerOutput(
-        turn_summaries=[TurnSummaryItem(turn_index=9, summary="Discussed Redis lock TTL.")],
+    proposal = TopicRouterOutput(
         topic_action=TopicAction.CREATE_NEW,
         target_topic_id=None,
         topic_title="Redis Caching",
-        updated_summary_brief="Turn #9: Redis lock TTL is 30s.",
         secondary_topic_id=existing.topic_id,
-        secondary_bridge_note="Self bridge should be stripped after dedup.",
+        reason="Proposed duplicate topic.",
     )
 
-    resolved, converted = engine.resolve_dedup(proposal, existing)
+    resolved, converted = engine.resolve_dedup_routing(proposal, existing)
     assert converted is True
     assert resolved.topic_action == TopicAction.UPSERT_EXISTING
     assert resolved.target_topic_id == existing.topic_id
     assert resolved.topic_title == "Memory & Redis"
     assert resolved.secondary_topic_id is None
-    assert resolved.secondary_bridge_note is None
 
 
-def test_resolve_dedup_keeps_genuinely_new_or_already_upsert_unchanged() -> None:
+def test_resolve_dedup_routing_keeps_genuinely_new_or_already_upsert_unchanged() -> None:
     engine = TopicDriftEngine()
     existing = _make_candidate("Memory & Redis", 0.62, is_current_focus=False)
-    proposal = SummarizerOutput(
-        turn_summaries=[TurnSummaryItem(turn_index=5, summary="Started mobile viewport CSS work.")],
+    proposal = TopicRouterOutput(
         topic_action=TopicAction.CREATE_NEW,
         topic_title="Window Viewport",
-        updated_summary_brief="Turn #5: Use 100dvh for mobile layout.",
+        reason="New CSS topic.",
     )
-    resolved, converted = engine.resolve_dedup(proposal, existing)
+    resolved, converted = engine.resolve_dedup_routing(proposal, existing)
     assert converted is False
     assert resolved.topic_action == TopicAction.CREATE_NEW
     assert resolved.target_topic_id is None
 
-    upsert = SummarizerOutput(
-        turn_summaries=[TurnSummaryItem(turn_index=6, summary="Added lock check.")],
+    upsert = TopicRouterOutput(
         topic_action=TopicAction.UPSERT_ACTIVE,
         target_topic_id=existing.topic_id,
         topic_title="Memory & Redis",
-        updated_summary_brief="Turn #6: Updated brief.",
+        reason="Continue active topic.",
     )
-    resolved_u, converted_u = engine.resolve_dedup(upsert, existing)
+    resolved_u, converted_u = engine.resolve_dedup_routing(upsert, existing)
     assert converted_u is False
     assert resolved_u is upsert
+
+
+def test_is_short_referential_followup_catches_confirmations_and_ignores_new_topics() -> None:
+    assert is_short_referential_followup("I approved!") is True
+    assert is_short_referential_followup("ok fine") is True
+    assert is_short_referential_followup("Yes, go ahead.") is True
+    assert is_short_referential_followup("What about that?") is True
+    assert is_short_referential_followup("Sounds good") is True
+
+    assert (
+        is_short_referential_followup(
+            "How do I configure sourdough fermentation temperature in a Dutch oven?"
+        )
+        is False
+    )
+    assert (
+        is_short_referential_followup(
+            "Explain Kubernetes horizontal pod autoscaler metrics"
+        )
+        is False
+    )
 
 
 def test_enforce_brief_budget_trims_cleanly_within_token_limit() -> None:
@@ -163,17 +181,17 @@ def test_compute_content_hash_is_deterministic_and_normalizes_newlines() -> None
     h1 = TopicDriftEngine.compute_content_hash(
         user_query="  Back to memory\r\n",
         assistant_answer="Redis TTL is 24h.\r\nPostgres is source of truth.",
-        tool_summary=None,
+        action_note=None,
     )
     h2 = TopicDriftEngine.compute_content_hash(
         user_query="Back to memory",
         assistant_answer="Redis TTL is 24h.\nPostgres is source of truth.",
-        tool_summary="",
+        action_note="",
     )
     h3 = TopicDriftEngine.compute_content_hash(
         user_query="Back to memory",
         assistant_answer="Redis TTL is 24h.\nPostgres is source of truth.",
-        tool_summary="inspect_prev_turns(turn_4)",
+        action_note="inspect_prev_turns(turn_4)",
     )
     assert len(h1) == 64
     assert h1 == h2

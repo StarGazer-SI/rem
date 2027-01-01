@@ -347,16 +347,21 @@ class ChatService:
             await self.repo.db.rollback()
             raise
 
-        # Best-effort Redis cache cleanup for deleted conversation
+        # Clean up Qdrant topic vectors + Redis cache for deleted conversation (fixes BUG-03)
         try:
-            if settings.ENABLE_REDIS:
+            if self.memory_service is not None:
+                await self.memory_service.on_conversation_delete(
+                    user_id=owner_user_id,
+                    conversation_id=conversation_id,
+                )
+            elif settings.ENABLE_REDIS:
                 await MaintainCacheKeyUtils().invalidate_conversation_memory_cache(
                     conversation_id=conversation_id,
                     include_turns=True,
                 )
         except Exception as exc:
             logger.warning(
-                "Post-delete memory cache cleanup skipped for conversation={} ({}: {}).",
+                "Post-delete memory cleanup skipped for conversation={} ({}: {}).",
                 conversation_id,
                 type(exc).__name__,
                 exc,

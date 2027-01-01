@@ -268,7 +268,12 @@ async def test_select_tools_for_thoughts_deduplicates_and_respects_max_total() -
     disabled_store = MagicMock(spec=ToolCatalogVectorStore)
     disabled_store.is_available.return_value = False
 
-    service = MCPToolRetrievalService(vector_store=disabled_store)
+    retriever = AdaptiveToolRetriever(
+        vector_store=disabled_store,
+        bypass_threshold=3,
+        max_k=3,
+    )
+    service = MCPToolRetrievalService(vector_store=disabled_store, retriever=retriever)
     res = await service.select_tools_for_thoughts(
         thoughts=[
             "Inspect the architecture diagram image",
@@ -287,6 +292,22 @@ async def test_select_tools_for_thoughts_deduplicates_and_respects_max_total() -
     assert len(names) == len(set(names))
     assert "inspect_image" in names
     assert "run_duckdb_sql" in names
+
+
+@pytest.mark.asyncio
+async def test_default_bypass_threshold_12_returns_alphabetically_sorted_tools_for_kv_cache() -> None:
+    tools = _five_tools()
+    disabled_store = MagicMock(spec=ToolCatalogVectorStore)
+    disabled_store.is_available.return_value = False
+
+    retriever = AdaptiveToolRetriever(vector_store=disabled_store)
+    assert retriever.bypass_threshold == 12
+    res = await retriever.select_tools(
+        thought_query="Anything at all",
+        authorized_tools=list(reversed(tools)),
+    )
+    assert res.bypassed_retrieval is True
+    assert [t.tool_name for t in res.tools] == sorted(t.tool_name for t in tools)
 
 
 # =====================================================================

@@ -162,6 +162,11 @@ class TurnMemoryRepository:
                 turn_index=item.turn_index,
                 user_query=item.user_query,
                 assistant_answer=item.assistant_answer,
+                action_trace=(
+                    item.action_trace.model_dump(mode="json")
+                    if item.action_trace is not None
+                    else None
+                ),
                 summary=item.summary,
             )
             try:
@@ -171,6 +176,9 @@ class TurnMemoryRepository:
 
             if canonical_uuid is not None:
                 for req_key in uuid_to_req_keys.get(canonical_uuid, ()):
+                    found[req_key] = detail
+            if item.assistant_message_id is not None:
+                for req_key in uuid_to_req_keys.get(item.assistant_message_id, ()):
                     found[req_key] = detail
             for req_key in index_to_req_keys.get(item.turn_index, ()):
                 found[req_key] = detail

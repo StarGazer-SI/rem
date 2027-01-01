@@ -261,12 +261,13 @@ def _lexical_fallback_select(
 
 
 class AdaptiveToolRetriever:
-    """Post-RBAC adaptive MCP tool retriever with `<= 3` bypass & Dynamic Top-K Pruning (`max_k = 3`).
+    """Post-RBAC adaptive MCP tool retriever with `<= bypass_threshold` bypass & Dynamic Top-K Pruning.
 
     Invariants:
     - Never retrieves tools outside the caller's post-ABAC/RBAC `authorized_tools` list.
-    - When `len(authorized_tools) <= bypass_threshold` (default `3`), returns all authorized
-      tools immediately at `0 ms` with zero Qdrant, embedding, or reranker calls.
+    - When `len(authorized_tools) <= bypass_threshold` (default `12`), returns all authorized
+      tools immediately at `0 ms` in deterministic alphabetical order (for KV-cache prefix
+      stability) with zero Qdrant, embedding, or reranker calls.
     - When `len(authorized_tools) > bypass_threshold`, queries Qdrant with a strict
       `tool_id IN authorized_tool_ids` pre-filter, reranks via `DocumentReranker`
       (Two-Anchor calibration + Dynamic Top-K Pruning capped at `max_k = 3`), and hydrates
@@ -395,10 +396,12 @@ class AdaptiveToolRetriever:
         if not ordered:
             return ToolSelectionResult()
 
-        # Rule: if <= bypass_threshold (3) tools exist after ABAC/RBAC, return all at 0 ms
+        # Rule: if <= bypass_threshold (default 12) tools exist after ABAC/RBAC, return all at 0 ms
+        # in deterministic alphabetical order so the provider's tool-definition KV prefix stays stable.
         if len(ordered) <= self.bypass_threshold:
+            canonical = sorted(ordered, key=lambda t: (t.tool_name, t.tool_id))
             return ToolSelectionResult(
-                tools=ordered,
+                tools=canonical,
                 bypassed_retrieval=True,
                 used_fallback=False,
                 queries_run=[],
@@ -478,8 +481,9 @@ class AdaptiveToolRetriever:
             return ToolSelectionResult()
 
         if len(ordered) <= self.bypass_threshold:
+            canonical = sorted(ordered, key=lambda t: (t.tool_name, t.tool_id))
             return ToolSelectionResult(
-                tools=ordered,
+                tools=canonical,
                 bypassed_retrieval=True,
                 used_fallback=False,
                 queries_run=[],
@@ -569,8 +573,15 @@ def build_context_tool_cues(
         cues.append("tabular spreadsheet Excel CSV DuckDB SQL aggregation available")
     if has_image:
         cues.append("S3 image chart architecture diagram visual inspection available")
-    if memory_context is not None and getattr(memory_context, "topic_briefs", None):
-        cues.append("conversation memory inspect previous turns available")
+    if memory_context is not None:
+        primary_topic = getattr(memory_context, "primary_topic", None)
+        topic_briefs = getattr(memory_context, "topic_briefs", None) or []
+        has_compacted_brief = bool(
+            (primary_topic is not None and (getattr(primary_topic, "summary_brief", "") or "").strip())
+            or any((getattr(b, "summary_brief", "") or "").strip() for b in topic_briefs)
+        )
+        if has_compacted_brief:
+            cues.append("conversation memory inspect previous turns available")
     return cues
 
 

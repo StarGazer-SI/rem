@@ -55,6 +55,7 @@ from modules.rag.retriever.document_reranker import DocumentReranker
 from modules.rag.retriever.document_retriever import DocumentRetriever
 from modules.rag.retriever.schema import RetrievedChunk
 from modules.router.guardrails import (
+    AUTONOMOUS_TOPIC_CONTINUITY_RULE,
     COMPLETION_FIRST_STOPPING_RULE,
     END_GOAL_CONVERGENCE_RULE,
     INTERNAL_NON_DISCLOSURE_RULE,
@@ -96,6 +97,7 @@ _RATE_LIMIT_ERROR_FALLBACK_ANSWER = (
 _GROUNDED_SYSTEM_DIRECTIVE = (
     "You are an accurate office AI assistant.\n"
     f"{SOURCE_PRIORITY_RULE}\n"
+    f"{AUTONOMOUS_TOPIC_CONTINUITY_RULE}\n"
     "Rules:\n"
     "- Ground factual claims in the provided document excerpts, figure transcripts/images, and earlier conversation context.\n"
     "- Cite document excerpts and figures using bracket numbers like [1], [2] when answering from documents; "
@@ -112,6 +114,12 @@ _GROUNDED_SYSTEM_DIRECTIVE = (
     "NEVER reply with raw Excel cell ranges or formulas like `$B$1:$BC` or `=SUM(...)`.\n"
     "- Never fabricate numbers, policies, citations, or file contents.\n"
     f"- {INTERNAL_NON_DISCLOSURE_RULE}"
+)
+
+_TOPIC_SHIFT_AUTONOMY_NOTE = (
+    "Note: The user's message below appears unrelated to the earlier topic. "
+    "Answer the new question directly and naturally, and optionally offer to either connect it "
+    "to the earlier topic or explore this new topic further."
 )
 
 _ZERO_CHUNK_HONESTY_ADDENDUM = (
@@ -452,35 +460,52 @@ class SingleStepRouter:
         *,
         include_internal_ids: bool = True,
     ) -> str:
+        """Render Topic Bucket v2 memory as flat text (used by ChildLabourer & fallback helpers)."""
         lines: list[str] = []
         mem = request.memory_context
 
         if mem is not None:
-            if mem.topic_briefs:
+            primary = getattr(mem, "primary_topic", None)
+            secondary = list(getattr(mem, "secondary_topics", None) or [])
+            briefs_to_render = []
+            if primary is not None:
+                briefs_to_render.append(primary)
+            briefs_to_render.extend(secondary)
+            if not briefs_to_render and mem.topic_briefs:
+                briefs_to_render = list(mem.topic_briefs)
+
+            compacted_briefs = [
+                b for b in briefs_to_render if (getattr(b, "summary_brief", "") or "").strip()
+            ]
+            if compacted_briefs:
                 lines.append("### Relevant Earlier Topics")
-                for brief in mem.topic_briefs:
+                for brief in compacted_briefs:
                     summary = (
                         brief.summary_brief
                         if include_internal_ids
                         else _TURN_PREFIX_RE.sub("", brief.summary_brief)
                     )
                     lines.append(f"- **{brief.title}**: {summary}")
-            if mem.recent_turns:
+
+            raw_turns = (
+                list(primary.uncompacted_turns)
+                if (primary is not None and primary.uncompacted_turns)
+                else list(mem.recent_turns)
+            )
+            if raw_turns:
                 lines.append("### Recent Conversation Context")
-                for turn in mem.recent_turns:
-                    if turn.user_query or turn.assistant_answer:
+                for turn in raw_turns:
+                    q = (turn.user_query or "").strip()
+                    a = (turn.assistant_answer or "").strip()
+                    if q or a:
                         if include_internal_ids:
                             lines.append(
                                 f"- Turn #{turn.turn_index} (id={turn.turn_id}): "
-                                f"User: {(turn.user_query or '').strip()} | "
-                                f"Assistant: {(turn.assistant_answer or '').strip()}"
+                                f"User: {q} | Assistant: {a}"
                             )
                         else:
-                            lines.append(
-                                f"- User: {(turn.user_query or '').strip()} | "
-                                f"Assistant: {(turn.assistant_answer or '').strip()}"
-                            )
-                    else:
+                            lines.append(f"- User: {q} | Assistant: {a}")
+                    elif turn.summary:
                         if include_internal_ids:
                             lines.append(
                                 f"- Turn #{turn.turn_index} (id={turn.turn_id}): {turn.summary}"
@@ -489,20 +514,8 @@ class SingleStepRouter:
                             lines.append(
                                 f"- {_TURN_PREFIX_RE.sub('', turn.summary).strip()}"
                             )
-            if mem.relevant_turns:
-                if include_internal_ids:
-                    lines.append(
-                        "### Older Relevant Turn Pointers (internal tool lookup only — never quote IDs or turn numbers)"
-                    )
-                    for ptr in mem.relevant_turns:
-                        idx_label = f"Turn #{ptr.turn_index} " if ptr.turn_index else ""
-                        lines.append(f"- {idx_label}(turn_id={ptr.turn_id}): {ptr.summary}")
-                else:
-                    lines.append("### Earlier Relevant Context")
-                    for ptr in mem.relevant_turns:
-                        lines.append(
-                            f"- {_TURN_PREFIX_RE.sub('', ptr.summary).strip()}"
-                        )
+            if getattr(mem, "topic_shift_suspected", False):
+                lines.append(_TOPIC_SHIFT_AUTONOMY_NOTE)
             return "\n".join(lines)
 
         if request.conversation_summary and request.conversation_summary.strip():
@@ -575,6 +588,189 @@ class SingleStepRouter:
             blocks.append(f"{header}\n{body}")
         return "\n\n".join(blocks)
 
+    @classmethod
+    def build_kv_messages(
+        cls,
+        *,
+        base_directive: str,
+        user_query_text: str,
+        memory_context: Any | None = None,
+        custom_instructions: str | None = None,
+        manifest_block: str = "",
+        chunks: list[RetrievedChunk] = (),  # type: ignore[assignment]
+        inline_documents: list[Any] = (),  # type: ignore[assignment]
+        inline_images: list[Any] = (),  # type: ignore[assignment]
+        retrieved_images: list[Any] = (),  # type: ignore[assignment]
+        include_internal_ids: bool = True,
+        include_zero_chunk_addendum: bool = True,
+        legacy_conversation_summary: str | None = None,
+        legacy_prev_turn_summaries: list[str] | None = None,
+        legacy_relevant_turns: list[Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Build KV-cache-friendly 3-zone messages list shared across working routes.
+
+        - **Zone 1 (`messages[0]`, system)**: Static directive + custom instructions + static
+          source manifest + primary topic's frozen `summary_brief` (mutates ONLY on 4k compaction).
+        - **Zone 2 (`messages[1..k]`, alternating user/assistant)**: Append-only uncompacted raw
+          turns belonging to the primary topic (or recent turns when no primary topic exists).
+        - **Zone 3 (trailing user message)**: All per-turn dynamic context (secondary retrieved
+          topic briefs, topic-shift autonomy note, image/zero-chunk addenda, inline docs,
+          retrieved RAG chunks, and the current user query + vision images).
+        """
+        # -------- ZONE 1: Frozen / Static System Prefix --------
+        zone1_sections: list[str] = [base_directive]
+
+        custom = (custom_instructions or "").strip()
+        if custom:
+            zone1_sections.append(f"### Custom Instructions\n{custom}")
+
+        if manifest_block:
+            zone1_sections.append(manifest_block)
+
+        primary_topic = getattr(memory_context, "primary_topic", None) if memory_context is not None else None
+        secondary_topics = (
+            list(getattr(memory_context, "secondary_topics", None) or [])
+            if memory_context is not None
+            else []
+        )
+        if primary_topic is None and memory_context is not None and getattr(memory_context, "topic_briefs", None):
+            primary_topic = memory_context.topic_briefs[0]
+            if not secondary_topics and len(memory_context.topic_briefs) > 1:
+                secondary_topics = list(memory_context.topic_briefs[1:])
+
+        if primary_topic is not None:
+            raw_brief = (getattr(primary_topic, "summary_brief", "") or "").strip()
+            if raw_brief:
+                brief_text = (
+                    raw_brief
+                    if include_internal_ids
+                    else _TURN_PREFIX_RE.sub("", raw_brief)
+                )
+                zone1_sections.append(
+                    f"## Earlier Topic Summary: {primary_topic.title}\n{brief_text}"
+                )
+        elif memory_context is None:
+            legacy_lines: list[str] = []
+            if legacy_conversation_summary and legacy_conversation_summary.strip():
+                convo = (
+                    legacy_conversation_summary.strip()
+                    if include_internal_ids
+                    else _TURN_PREFIX_RE.sub("", legacy_conversation_summary).strip()
+                )
+                legacy_lines.append(f"Conversation summary: {convo}")
+            for idx, turn_sum in enumerate(legacy_prev_turn_summaries or [], start=1):
+                if turn_sum and turn_sum.strip():
+                    if include_internal_ids:
+                        legacy_lines.append(f"Recent turn {idx}: {turn_sum.strip()}")
+                    else:
+                        legacy_lines.append(f"- {_TURN_PREFIX_RE.sub('', turn_sum).strip()}")
+            if legacy_relevant_turns:
+                if include_internal_ids:
+                    legacy_lines.append("Relevant past turn pointers (internal tool lookup only):")
+                    for ptr in legacy_relevant_turns:
+                        legacy_lines.append(f"- (turn_id={ptr.turn_id}): {ptr.summary}")
+                else:
+                    legacy_lines.append("Earlier relevant context:")
+                    for ptr in legacy_relevant_turns:
+                        legacy_lines.append(f"- {_TURN_PREFIX_RE.sub('', ptr.summary).strip()}")
+            if legacy_lines:
+                zone1_sections.append("## Earlier Conversation Context\n" + "\n".join(legacy_lines))
+
+        messages: list[dict[str, Any]] = [
+            {"role": "system", "content": "\n\n".join(zone1_sections)}
+        ]
+
+        # -------- ZONE 2: Append-Only Uncompacted Raw Turns --------
+        zone2_turns = []
+        if primary_topic is not None and getattr(primary_topic, "uncompacted_turns", None):
+            zone2_turns = list(primary_topic.uncompacted_turns)
+        elif memory_context is not None and getattr(memory_context, "recent_turns", None):
+            zone2_turns = list(memory_context.recent_turns)
+
+        for turn in zone2_turns:
+            q = (getattr(turn, "user_query", "") or "").strip()
+            a = (getattr(turn, "assistant_answer", "") or "").strip()
+            if q:
+                messages.append({"role": "user", "content": q})
+            if a:
+                messages.append({"role": "assistant", "content": a})
+
+        # -------- ZONE 3: Dynamic Per-Turn Suffix (Trailing User Message) --------
+        zone3_sections: list[str] = []
+
+        if secondary_topics:
+            sec_lines = ["### Related Earlier Topic Context"]
+            for sec in secondary_topics:
+                sec_brief = (getattr(sec, "summary_brief", "") or "").strip()
+                if sec_brief:
+                    cleaned = (
+                        sec_brief
+                        if include_internal_ids
+                        else _TURN_PREFIX_RE.sub("", sec_brief)
+                    )
+                    sec_lines.append(f"- **{sec.title}**: {cleaned}")
+                for st in list(getattr(sec, "uncompacted_turns", None) or [])[-3:]:
+                    sq = (getattr(st, "user_query", "") or "").strip()
+                    sa = (getattr(st, "assistant_answer", "") or "").strip()
+                    if sq or sa:
+                        sec_lines.append(f"  - User: {sq} | Assistant: {sa[:400]}")
+            if len(sec_lines) > 1:
+                zone3_sections.append("\n".join(sec_lines))
+
+        if memory_context is not None and getattr(memory_context, "topic_shift_suspected", False):
+            zone3_sections.append(_TOPIC_SHIFT_AUTONOMY_NOTE)
+
+        if inline_images:
+            img_names = ", ".join(img.filename for img in list(inline_images)[:5])
+            zone3_sections.append(
+                "### Directly Attached Image(s)\n"
+                f"The user attached image(s) directly in this message ({img_names}). "
+                "They are ALREADY visible in your current vision input—do NOT call image inspection "
+                "tools for directly attached images. Ignore any background document excerpts that "
+                "are unrelated to the user's question, and do NOT cite them."
+            )
+
+        if retrieved_images:
+            fig_labels = ", ".join(img.filename for img in retrieved_images)
+            zone3_sections.append(
+                "### Retrieved Document Figure Image(s)\n"
+                f"The following retrieved document figure(s) are also attached visually in your "
+                f"current vision input ({fig_labels}). Read them directly alongside their "
+                "transcribed text below, and cite their bracket numbers [N] when referencing them."
+            )
+
+        has_inline_evidence = bool(inline_documents or inline_images)
+        if include_zero_chunk_addendum and not chunks and not has_inline_evidence:
+            if manifest_block:
+                zone3_sections.append(_MANIFEST_INSPECTION_ADDENDUM)
+            else:
+                zone3_sections.append(_ZERO_CHUNK_HONESTY_ADDENDUM)
+
+        inline_docs_block = format_inline_documents_section(list(inline_documents))
+        if inline_docs_block:
+            zone3_sections.append(inline_docs_block)
+
+        chunks_block = cls._format_chunks_section(
+            list(chunks),
+            include_internal_ids=include_internal_ids,
+        )
+        if chunks_block:
+            zone3_sections.append(chunks_block)
+
+        zone3_sections.append(user_query_text)
+        combined_user_text = "\n\n".join(zone3_sections)
+        combined_images = [*list(inline_images), *list(retrieved_images)]
+        messages.append(
+            {
+                "role": "user",
+                "content": build_multimodal_user_content(
+                    combined_user_text,
+                    combined_images,
+                ),
+            }
+        )
+        return messages
+
     def _build_system_prompt(
         self,
         request: SingleStepRequest,
@@ -583,6 +779,7 @@ class SingleStepRouter:
         manifest_block: str = "",
         include_internal_ids: bool = True,
     ) -> str:
+        """Legacy flat-prompt builder retained for backward compatibility with helper callers/tests."""
         sections: list[str] = [_GROUNDED_SYSTEM_DIRECTIVE]
 
         has_inline_evidence = bool(request.inline_documents or request.inline_images)
@@ -730,7 +927,11 @@ class SingleStepRouter:
                         )
                     )
                     recent_hints = (
-                        [t.summary for t in req.memory_context.recent_turns[-3:] if t.summary]
+                        [
+                            (t.user_query or t.summary or "").strip()[:160]
+                            for t in req.memory_context.recent_turns[-3:]
+                            if (t.user_query or t.summary or "").strip()
+                        ]
                         if req.memory_context is not None
                         else list(req.prev_turn_summaries[-3:])
                     )
@@ -804,30 +1005,26 @@ class SingleStepRouter:
 
             has_tools = bool(selected_openai_tools)
             manifest_block = manifest.to_prompt_block(include_internal_ids=has_tools)
-            system_prompt = router._build_system_prompt(
-                req,
-                chunks,
-                manifest_block=manifest_block,
-                include_internal_ids=has_tools,
-            )
             retrieved_images = await resolve_retrieved_chunk_images(
                 chunks,
                 existing_images=req.inline_images,
             )
-            combined_images = [*req.inline_images, *retrieved_images]
-            if retrieved_images:
-                fig_labels = ", ".join(img.filename for img in retrieved_images)
-                system_prompt += (
-                    "\n\n### Retrieved Document Figure Image(s)\n"
-                    f"The following retrieved document figure(s) are also attached visually in your "
-                    f"current vision input ({fig_labels}). Read them directly alongside their "
-                    "transcribed text above, and cite their bracket numbers [N] when referencing them."
-                )
-            user_content = build_multimodal_user_content(req.query, combined_images)
-            messages: list[dict[str, Any]] = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": user_content},
-            ]
+            messages = router.build_kv_messages(
+                base_directive=_GROUNDED_SYSTEM_DIRECTIVE,
+                user_query_text=req.query,
+                memory_context=req.memory_context,
+                custom_instructions=req.custom_instructions,
+                manifest_block=manifest_block,
+                chunks=chunks,
+                inline_documents=req.inline_documents,
+                inline_images=req.inline_images,
+                retrieved_images=retrieved_images,
+                include_internal_ids=has_tools,
+                include_zero_chunk_addendum=True,
+                legacy_conversation_summary=req.conversation_summary,
+                legacy_prev_turn_summaries=req.prev_turn_summaries,
+                legacy_relevant_turns=req.relevant_turns,
+            )
             return {
                 "chunks": chunks,
                 "selected_openai_tools": selected_openai_tools,

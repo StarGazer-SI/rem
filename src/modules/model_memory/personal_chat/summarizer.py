@@ -8,9 +8,7 @@ from openai import (
     APIConnectionError,
     APITimeoutError,
     AsyncOpenAI,
-    BadRequestError,
     InternalServerError,
-    LengthFinishReasonError,
     RateLimitError,
 )
 from pydantic import BaseModel, ConfigDict, Field
@@ -21,88 +19,102 @@ from tenacity import (
     wait_random_exponential,
 )
 
-from clients.openai_client import get_llm_client, optional_reasoning_kwargs
+from clients.openai_client import get_llm_client, parse_structured_completion
 from core.runtime_config import get_runtime_config
-from core.settings import settings
 from modules.model_memory.personal_chat.schema import (
     SummarizerInput,
     SummarizerOutput,
     TopicAction,
     TopicCandidate,
-    TopicStructuredFacts,
-    TurnSummaryItem,
+    TopicRouterInput,
+    TopicRouterOutput,
     TurnToSummarize,
 )
 
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_TRANSIENT_ERRORS = (
+    APIConnectionError,
+    APITimeoutError,
+    RateLimitError,
+    InternalServerError,
+)
 
-_SYSTEM_INSTRUCTION = (
-    "Compress the batch of uncompacted office chat turns into memory and route them to the right Topic Bucket.\n"
+_TOPIC_ROUTER_SYSTEM_PROMPT = (
+    "You route one completed office chat turn into the right Topic Bucket.\n"
     "Rules:\n"
-    "- Emit one 1-2 sentence summary in turn_summaries for EVERY turn_index in turns, preserving exact numbers, dates, filenames, SQL tables, and IDs.\n"
-    "- Merge all turns in the batch into updated_summary_brief within max_brief_tokens, prioritizing: key facts, topic-scoped preferences/rules, "
-    "decisions/approvals, open items, exact identifiers, superseded corrections (replace stale facts), and active artifacts. "
-    "Cite key points with `Turn #N:` (e.g. `Turn #4: Redis lock uses NX EX 30`). Drop filler.\n"
-    "- Follow drift_hint unless clearly contradicted; use create_new for a genuinely new subject.\n"
-    "- Copy target_topic_id and secondary_topic_id verbatim from candidate_topics or return null; never invent UUIDs. "
-    "Set secondary_topic_id only when the batch explicitly bridges two topics."
+    "- Short confirmations, approvals, rejections, or follow-ups (e.g. 'I approved!', 'ok fine', "
+    "'do it', 'yes', 'compare that', 'fix the third one') ALWAYS belong to the current focus topic "
+    "(topic_action='upsert_active') — use `previous_turn_preview` to verify continuity.\n"
+    "- If the turn clearly returns to an older candidate topic in `candidate_topics`, choose "
+    "topic_action='upsert_existing' and copy its exact `target_topic_id` verbatim.\n"
+    "- Choose topic_action='create_new' ONLY when the turn introduces a genuinely distinct subject "
+    "not covered by any candidate topic, and provide a crisp 3-7 word `topic_title`.\n"
+    "- Set `secondary_topic_id` ONLY when the turn explicitly bridges two distinct candidate topics.\n"
+    "- NEVER invent UUIDs; copy `target_topic_id` / `secondary_topic_id` verbatim from `candidate_topics` or return null."
+)
+
+_COMPACTOR_SYSTEM_PROMPT = (
+    "You compact a Topic Bucket's uncompacted raw turns into a high-signal, anti-erosion "
+    "Two-Band Living Topic Brief (Markdown).\n"
+    "Target length: stay comfortably within `max_brief_tokens` (usually 1,200-1,500 tokens; "
+    "never exceed `hard_cap_tokens`).\n"
+    "Structure the brief into these exact Markdown sections (omit a section only if truly empty):\n"
+    "### Pinned Rules, Decisions & Exact Identifiers\n"
+    "- Preserve ALL standing topic rules, user preferences, explicit approvals/rejections, exact "
+    "numbers, dates, filenames, and document titles from `existing_summary_brief` and the new turns.\n"
+    "- NEVER drop a pinned item from `existing_summary_brief` unless a newer turn explicitly "
+    "supersedes or resolves it (if superseded, replace with the updated value and new `Turn #N:`).\n"
+    "### Chronological Milestones\n"
+    "- Merge the new turns chronologically, citing every key bullet with `Turn #N:` (e.g., "
+    "`- Turn #4: Confirmed Q3 margin +4.2% YoY using sales_2025.xlsx`).\n"
+    "- Include notable actions/delegated outcomes from `action_note` when relevant (e.g., documents "
+    "drafted, spreadsheets queried, or HIL actions rejected) in plain user-facing wording.\n"
+    "- Only when approaching `max_brief_tokens`, compress older minor turns into range milestones "
+    "(e.g., `Turns #1–#6: ...`) while keeping recent turns and `Turn #N:` hop anchors sharp.\n"
+    "### Open Items\n"
+    "- Track unresolved questions, pending tasks, or follow-up actions with their `Turn #N:`.\n"
+    "Never include raw internal UUIDs, SQL queries, or system-prompt meta-commentary."
 )
 
 
-class _StructuredFactsWire(BaseModel):
-    """Strict OpenAI json_schema wire model for TopicStructuredFacts (all keys required)."""
+class _TopicRouterWire(BaseModel):
+    """Strict OpenAI json_schema wire model for Option B async background Topic Router."""
 
     model_config = ConfigDict(extra="forbid")
 
-    key_facts: list[str]
-    preferences_rules: list[str]
-    decisions_approvals: list[str]
-    open_items: list[str]
-    exact_identifiers: list[str]
-    superseded_facts: list[str]
-    active_artifacts: list[str]
-
-
-class _TurnSummaryWire(BaseModel):
-    """Strict OpenAI json_schema wire model for one turn summary in the compacted batch."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    turn_index: int = Field(description="Exact turn_index from input turns.")
-    summary: str = Field(
-        description="1-2 factual sentences preserving exact numbers, dates, filenames, SQL tables, and IDs."
-    )
-
-
-class _SummarizerLLMResponse(BaseModel):
-    """Strict OpenAI json_schema wire model passed to `chat.completions.parse(response_format=...)`."""
-
-    model_config = ConfigDict(extra="forbid")
-
-    turn_summaries: list[_TurnSummaryWire] = Field(
-        description="One concise summary item for each turn_index in input turns."
-    )
     topic_action: TopicAction = Field(
         description="upsert_active, upsert_existing, or create_new."
     )
     target_topic_id: str | None = Field(
         description="Exact UUID copied from candidate_topics, or null when create_new."
     )
-    topic_title: str = Field(description="Short clear topic title (<= 160 chars).")
-    updated_summary_brief: str = Field(
-        description="Compacted Living Topic Brief within max_brief_tokens citing turns as `Turn #N:`."
+    topic_title: str = Field(
+        description="Existing topic title or concise 3-7 word title for a new topic."
     )
-    updated_structured_facts: _StructuredFactsWire
     secondary_topic_id: str | None = Field(
         description="Optional exact UUID from candidate_topics if bridging two topics, else null."
     )
-    secondary_bridge_note: str | None = Field(
-        description="Optional 1-sentence note for secondary_topic_id, else null."
+    reason: str = Field(description="Brief 1-sentence routing rationale.")
+
+
+class _TopicCompactorWire(BaseModel):
+    """Strict OpenAI json_schema wire model for Two-Band Topic Bucket compaction."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    topic_title: str = Field(
+        description="Refined concise topic title (<= 160 chars)."
+    )
+    updated_summary_brief: str = Field(
+        description="Two-Band Markdown Living Topic Brief with inline `Turn #N:` hop anchors."
     )
 
 
 class MemorySummarizerEngine:
-    """Pure async LLM sub-engine compacting a batch of 1..N uncompacted turns via OpenAI Structured Outputs."""
+    """Async LLM engine powering Option B Topic Routing and Two-Band Per-Topic Compaction.
+
+    Reads runtime config dynamically per call so Admin System Config updates hot-reload cleanly.
+    """
 
     def __init__(
         self,
@@ -112,201 +124,173 @@ class MemorySummarizerEngine:
         timeout: float | None = None,
         client: AsyncOpenAI | None = None,
     ) -> None:
-        cfg = get_runtime_config()
-        m_cfg = cfg.memory_config
         self.client = client if client is not None else get_llm_client()
-        self.model_name = (
-            model_name if model_name is not None else cfg.models_active.resolved_router_model
+        self._model_override = model_name
+        self._temp_override = temperature
+        self._max_tokens_override = max_tokens
+        self._timeout_override = timeout
+
+    def _resolve_model(self) -> str:
+        return (
+            self._model_override
+            if self._model_override is not None
+            else get_runtime_config().models_active.resolved_router_model
         )
-        self.temperature = (
-            temperature if temperature is not None else m_cfg.summarizer_temperature
+
+    def _resolve_temperature(self) -> float:
+        return (
+            self._temp_override
+            if self._temp_override is not None
+            else get_runtime_config().memory_config.summarizer_temperature
         )
-        self.max_tokens = (
-            max_tokens if max_tokens is not None else m_cfg.summarizer_max_tokens
+
+    def _resolve_max_tokens(self) -> int:
+        return (
+            self._max_tokens_override
+            if self._max_tokens_override is not None
+            else max(2500, get_runtime_config().memory_config.summarizer_max_tokens)
         )
-        self.timeout = (
-            timeout if timeout is not None else m_cfg.summarizer_timeout_sec
+
+    def _resolve_timeout(self) -> float:
+        return (
+            self._timeout_override
+            if self._timeout_override is not None
+            else get_runtime_config().memory_config.summarizer_timeout_sec
         )
 
     @retry(
-        retry=retry_if_exception_type(
-            (
-                APIConnectionError,
-                APITimeoutError,
-                RateLimitError,
-                InternalServerError,
-            )
-        ),
-        wait=wait_random_exponential(min=1, max=15),
+        retry=retry_if_exception_type(_TRANSIENT_ERRORS),
+        wait=wait_random_exponential(min=1, max=12),
         stop=stop_after_attempt(3),
         reraise=True,
     )
-    async def _parse_structured(
+    async def _structured_call(
         self,
-        user_prompt: str,
         *,
-        max_tokens_override: int | None = None,
-    ) -> Any:
-        return await self.client.chat.completions.parse(
-            model=self.model_name,
-            temperature=self.temperature,
-            max_tokens=max_tokens_override or self.max_tokens,
-            timeout=self.timeout,
-            response_format=_SummarizerLLMResponse,
-            messages=[
-                {"role": "system", "content": _SYSTEM_INSTRUCTION},
-                {"role": "user", "content": user_prompt},
-            ],
-            **optional_reasoning_kwargs(),
+        system_prompt: str,
+        user_payload: dict[str, Any],
+        wire_cls: type[BaseModel],
+        fallback_keys: str,
+        max_tokens: int,
+    ) -> BaseModel:
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+        ]
+        fallback_prompt = f"{system_prompt}\nReturn ONLY valid JSON with keys: {fallback_keys}."
+        parsed, raw = await parse_structured_completion(
+            self.client,
+            model=self._resolve_model(),
+            messages=messages,
+            response_format=wire_cls,
+            fallback_system_instruction=fallback_prompt,
+            temperature=self._resolve_temperature(),
+            max_tokens=max_tokens,
+            timeout=self._resolve_timeout(),
         )
+        if parsed is not None:
+            return parsed
+        cleaned = _JSON_FENCE_RE.sub("", (raw or "").strip()).strip()
+        if not cleaned:
+            raise ValueError(f"Empty JSON returned for {wire_cls.__name__}.")
+        return wire_cls.model_validate(json.loads(cleaned))
 
-    @retry(
-        retry=retry_if_exception_type(
-            (
-                APIConnectionError,
-                APITimeoutError,
-                RateLimitError,
-                InternalServerError,
-            )
-        ),
-        wait=wait_random_exponential(min=1, max=15),
-        stop=stop_after_attempt(3),
-        reraise=True,
-    )
-    async def _chat_json_fallback(self, user_prompt: str) -> Any:
-        schema_keys = ", ".join(_SummarizerLLMResponse.model_fields.keys())
-        return await self.client.chat.completions.create(
-            model=self.model_name,
-            temperature=self.temperature,
-            max_tokens=self.max_tokens,
-            timeout=self.timeout,
-            response_format={"type": "json_object"},
-            messages=[
+    # ------------------------------------------------------------------
+    # Option B: Async Background Topic Router
+    # ------------------------------------------------------------------
+
+    async def route_turn(self, input_data: TopicRouterInput) -> TopicRouterOutput:
+        """Classify an ambiguous or short turn into an existing Topic Bucket or CREATE_NEW."""
+        payload: dict[str, Any] = {
+            "turn_index": input_data.turn_index,
+            "user_query": input_data.user_query[:1000],
+            "assistant_answer": input_data.assistant_answer[:1000],
+            "action_note": input_data.action_note,
+            "previous_turn_preview": input_data.previous_turn_preview,
+            "drift_hint": {
+                "decision": input_data.drift_hint.decision.value,
+                "top_similarity": round(input_data.drift_hint.top_similarity, 4),
+                "reason": input_data.drift_hint.reason,
+            },
+            "candidate_topics": [
                 {
-                    "role": "system",
-                    "content": f"{_SYSTEM_INSTRUCTION}\nReturn valid JSON with keys: {schema_keys}.",
-                },
-                {"role": "user", "content": user_prompt},
+                    "topic_id": str(c.topic_id),
+                    "title": c.title,
+                    "is_current_focus": c.is_current_focus,
+                    "similarity_score": round(c.similarity_score, 4),
+                    "summary_excerpt": (c.summary_brief or c.uncompacted_preview)[:500],
+                }
+                for c in input_data.candidate_topics
             ],
-        )
-
-    async def summarize(self, input_data: SummarizerInput) -> SummarizerOutput:
-        """Compact a batch of 1..N uncompacted turns + candidate topics into a validated SummarizerOutput."""
-        user_prompt = self._build_user_prompt(input_data)
-        turn_range = f"{input_data.turns[0].turn_index}..{input_data.turns[-1].turn_index}"
-
+        }
         try:
-            raw_dict = await self._invoke_llm_for_dict(user_prompt)
-            return self._sanitize_and_validate(raw_dict, input_data)
+            wire = await self._structured_call(
+                system_prompt=_TOPIC_ROUTER_SYSTEM_PROMPT,
+                user_payload=payload,
+                wire_cls=_TopicRouterWire,
+                fallback_keys="topic_action, target_topic_id, topic_title, secondary_topic_id, reason",
+                max_tokens=400,
+            )
+            return self._sanitize_router_output(wire.model_dump(), input_data)
         except Exception as exc:
             logger.warning(
-                "MemorySummarizerEngine failed on turns %s (%s: %s). Using deterministic fallback.",
+                "Option B Topic Router failed on turn %d (%s: %s); using safe fallback.",
+                input_data.turn_index,
+                type(exc).__name__,
+                exc,
+            )
+            return self._fallback_router_output(input_data)
+
+    # ------------------------------------------------------------------
+    # Per-Topic Two-Band Anti-Erosion Compactor
+    # ------------------------------------------------------------------
+
+    async def compact_topic(self, input_data: SummarizerInput) -> SummarizerOutput:
+        """Compact one Topic Bucket's uncompacted raw turns into its Two-Band Living Topic Brief."""
+        payload: dict[str, Any] = {
+            "topic_title": input_data.topic_title,
+            "max_brief_tokens": input_data.max_brief_tokens,
+            "hard_cap_tokens": input_data.hard_cap_tokens,
+            "existing_summary_brief": input_data.existing_summary_brief,
+            "turns": [
+                {
+                    "turn_index": t.turn_index,
+                    "user_query": t.user_query,
+                    "assistant_answer": t.assistant_answer,
+                    **({"action_note": t.action_note} if t.action_note else {}),
+                }
+                for t in input_data.turns
+            ],
+        }
+        turn_range = f"{input_data.turns[0].turn_index}..{input_data.turns[-1].turn_index}"
+        try:
+            wire = await self._structured_call(
+                system_prompt=_COMPACTOR_SYSTEM_PROMPT,
+                user_payload=payload,
+                wire_cls=_TopicCompactorWire,
+                fallback_keys="topic_title, updated_summary_brief",
+                max_tokens=max(self._resolve_max_tokens(), input_data.hard_cap_tokens + 600),
+            )
+            raw_title = (getattr(wire, "topic_title", "") or "").strip() or input_data.topic_title
+            raw_brief = (getattr(wire, "updated_summary_brief", "") or "").strip()
+            if not raw_brief:
+                raise ValueError("Compactor returned blank updated_summary_brief.")
+            return SummarizerOutput(
+                topic_title=raw_title[:160],
+                updated_summary_brief=raw_brief,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Two-Band Topic Compactor failed on turns %s (%s: %s); using deterministic fallback.",
                 turn_range,
                 type(exc).__name__,
                 exc,
             )
-            return self._build_fallback_output(input_data)
+            return self._fallback_compaction_output(input_data)
 
-    async def _invoke_llm_for_dict(self, user_prompt: str) -> dict[str, Any]:
-        """Use native Structured Outputs (`parse`), recovering from length truncation or schema rejection."""
-        try:
-            try:
-                completion = await self._parse_structured(user_prompt)
-            except LengthFinishReasonError:
-                expanded = min(
-                    max(self.max_tokens * 2, 3000),
-                    max(1024, int(settings.LLM_STRUCTURED_MAX_TOKENS_CAP)),
-                )
-                if expanded <= self.max_tokens:
-                    raise
-                logger.info(
-                    "Summarizer hit LengthFinishReasonError at max_tokens=%d; retrying with max_tokens=%d.",
-                    self.max_tokens,
-                    expanded,
-                )
-                completion = await self._parse_structured(
-                    user_prompt,
-                    max_tokens_override=expanded,
-                )
-            message = completion.choices[0].message if completion.choices else None
-            if message is None:
-                raise ValueError("LLM returned empty choices.")
-
-            parsed_obj = getattr(message, "parsed", None)
-            if parsed_obj is not None:
-                return (
-                    parsed_obj.model_dump()
-                    if isinstance(parsed_obj, BaseModel)
-                    else dict(parsed_obj)
-                )
-
-            raw_content = getattr(message, "content", None)
-            if raw_content and raw_content.strip():
-                return self._parse_json_payload(raw_content)
-
-            raise ValueError("LLM returned neither parsed object nor JSON content.")
-        except BadRequestError as exc:
-            logger.warning(
-                "Provider rejected json_schema structured output (%s); falling back to json_object.",
-                exc,
-            )
-            completion = await self._chat_json_fallback(user_prompt)
-            raw_content = (
-                completion.choices[0].message.content
-                if completion.choices and completion.choices[0].message
-                else None
-            )
-            if not raw_content or not raw_content.strip():
-                raise ValueError("LLM json_object fallback returned empty content.") from exc
-            return self._parse_json_payload(raw_content)
-
-    @staticmethod
-    def _build_user_prompt(input_data: SummarizerInput) -> str:
-        candidates_payload = [
-            {
-                "topic_id": str(c.topic_id),
-                "title": c.title,
-                "is_current_focus": c.is_current_focus,
-                "similarity_score": round(c.similarity_score, 4),
-                "turn_count": c.turn_count,
-                "summary_brief": c.summary_brief,
-                "structured_facts": c.structured_facts.model_dump(),
-            }
-            for c in input_data.candidate_topics
-        ]
-        turns_payload = [
-            {
-                "turn_index": t.turn_index,
-                "user_query": t.user_query,
-                "assistant_answer": t.assistant_answer,
-                "tool_summary": t.tool_summary,
-            }
-            for t in input_data.turns
-        ]
-        payload: dict[str, Any] = {
-            "max_brief_tokens": input_data.max_brief_tokens,
-            "drift_hint": {
-                "decision": input_data.drift_hint.decision.value,
-                "recommended_topic_id": (
-                    str(input_data.drift_hint.recommended_topic_id)
-                    if input_data.drift_hint.recommended_topic_id is not None
-                    else None
-                ),
-                "top_similarity": round(input_data.drift_hint.top_similarity, 4),
-                "reason": input_data.drift_hint.reason,
-            },
-            "candidate_topics": candidates_payload,
-            "turns": turns_payload,
-        }
-        return json.dumps(payload, ensure_ascii=False)
-
-    @staticmethod
-    def _parse_json_payload(raw_content: str) -> dict[str, Any]:
-        cleaned = _JSON_FENCE_RE.sub("", raw_content.strip()).strip()
-        data = json.loads(cleaned)
-        if not isinstance(data, dict):
-            raise ValueError("Summarizer JSON output must be an object.")
-        return data
+    # ------------------------------------------------------------------
+    # Validation & Deterministic Fallbacks
+    # ------------------------------------------------------------------
 
     @staticmethod
     def _parse_valid_candidate_uuid(
@@ -321,163 +305,89 @@ class MemorySummarizerEngine:
             return None
         return parsed if parsed in valid_by_id else None
 
-    def _sanitize_turn_summaries(
-        self,
-        raw_items: Any,
-        input_turns: list[TurnToSummarize],
-    ) -> list[dict[str, Any]]:
-        """Keep only valid input turn_indices and backfill any turn omitted by the LLM."""
-        expected_by_index = {t.turn_index: t for t in input_turns}
-        parsed_by_index: dict[int, str] = {}
-
-        if isinstance(raw_items, list):
-            for item in raw_items:
-                if not isinstance(item, dict):
-                    continue
-                idx = item.get("turn_index")
-                summary = str(item.get("summary") or "").strip()
-                if isinstance(idx, int) and idx in expected_by_index and summary:
-                    parsed_by_index.setdefault(idx, summary)
-
-        sanitized: list[dict[str, Any]] = []
-        for turn in input_turns:
-            summary = parsed_by_index.get(turn.turn_index) or self._extractive_turn_summary(turn)
-            sanitized.append({"turn_index": turn.turn_index, "summary": summary})
-        return sanitized
-
-    def _sanitize_and_validate(
+    def _sanitize_router_output(
         self,
         raw_data: dict[str, Any],
-        input_data: SummarizerInput,
-    ) -> SummarizerOutput:
-        data = dict(raw_data)
-        valid_by_id: dict[UUID, TopicCandidate] = {
-            c.topic_id: c for c in input_data.candidate_topics
-        }
-        focus_candidate = next(
-            (c for c in input_data.candidate_topics if c.is_current_focus),
-            None,
-        )
-
-        # Guarantee 1-to-1 coverage of every turn_index in the batch
-        data["turn_summaries"] = self._sanitize_turn_summaries(
-            data.get("turn_summaries"),
-            input_data.turns,
-        )
-
-        raw_action = (
-            data["topic_action"].value
-            if isinstance(data.get("topic_action"), TopicAction)
-            else str(data.get("topic_action", "")).strip().lower()
-        )
-        try:
-            action = TopicAction(raw_action)
-        except ValueError:
-            action = (
-                TopicAction.UPSERT_ACTIVE
-                if focus_candidate is not None
-                else TopicAction.CREATE_NEW
-            )
-        data["topic_action"] = action
-
-        # Sanitize target_topic_id against real candidate UUIDs
-        valid_target = self._parse_valid_candidate_uuid(
-            data.get("target_topic_id"), valid_by_id
-        )
-        if action in (TopicAction.UPSERT_ACTIVE, TopicAction.UPSERT_EXISTING):
-            if valid_target is None:
-                hint_id = input_data.drift_hint.recommended_topic_id
-                if hint_id is not None and hint_id in valid_by_id:
-                    valid_target = hint_id
-                elif action == TopicAction.UPSERT_ACTIVE and focus_candidate is not None:
-                    valid_target = focus_candidate.topic_id
-                else:
-                    action = TopicAction.CREATE_NEW
-                    data["topic_action"] = action
-            data["target_topic_id"] = valid_target
-        else:
-            data["target_topic_id"] = None
-
-        # Sanitize secondary_topic_id against real candidate UUIDs
-        valid_secondary = self._parse_valid_candidate_uuid(
-            data.get("secondary_topic_id"), valid_by_id
-        )
-        if valid_secondary is None or valid_secondary == data["target_topic_id"]:
-            data["secondary_topic_id"] = None
-            data["secondary_bridge_note"] = None
-        else:
-            data["secondary_topic_id"] = valid_secondary
-
-        raw_title = str(data.get("topic_title") or "").strip()
-        if not raw_title:
-            if valid_target is not None and valid_target in valid_by_id:
-                raw_title = valid_by_id[valid_target].title
-            else:
-                raw_title = self._derive_title_from_query(input_data.turns[0].user_query)
-        data["topic_title"] = raw_title[:160]
-
-        if data.get("updated_structured_facts") is None:
-            data["updated_structured_facts"] = TopicStructuredFacts().model_dump()
-
-        return SummarizerOutput.model_validate(data)
-
-    def _build_fallback_output(self, input_data: SummarizerInput) -> SummarizerOutput:
-        """Deterministic extractive fallback covering every turn in the batch."""
-        fallback_items = [
-            TurnSummaryItem(
-                turn_index=t.turn_index,
-                summary=self._extractive_turn_summary(t),
-            )
-            for t in input_data.turns
-        ]
-        bullets = "\n".join(
-            f"- Turn #{item.turn_index}: {item.summary}" for item in fallback_items
-        )
-
+        input_data: TopicRouterInput,
+    ) -> TopicRouterOutput:
         valid_by_id = {c.topic_id: c for c in input_data.candidate_topics}
         focus = next((c for c in input_data.candidate_topics if c.is_current_focus), None)
-        hint_id = input_data.drift_hint.recommended_topic_id
 
-        target: TopicCandidate | None = None
-        if hint_id is not None and hint_id in valid_by_id:
-            target = valid_by_id[hint_id]
-        elif focus is not None:
-            target = focus
+        raw_action = raw_data.get("topic_action")
+        action = (
+            raw_action
+            if isinstance(raw_action, TopicAction)
+            else TopicAction(str(raw_action or "create_new").strip().lower())
+        )
+        target_id = self._parse_valid_candidate_uuid(
+            raw_data.get("target_topic_id"), valid_by_id
+        )
+        if action in (TopicAction.UPSERT_ACTIVE, TopicAction.UPSERT_EXISTING):
+            if target_id is None:
+                if action == TopicAction.UPSERT_ACTIVE and focus is not None:
+                    target_id = focus.topic_id
+                else:
+                    action = TopicAction.CREATE_NEW
+        else:
+            target_id = None
 
-        if target is not None:
-            action = (
-                TopicAction.UPSERT_ACTIVE
-                if target.is_current_focus
-                else TopicAction.UPSERT_EXISTING
-            )
-            prefix = target.summary_brief.strip()
-            updated_brief = f"{prefix}\n{bullets}" if prefix else bullets
-            return SummarizerOutput(
-                turn_summaries=fallback_items,
-                topic_action=action,
-                target_topic_id=target.topic_id,
-                topic_title=target.title,
-                updated_summary_brief=updated_brief,
-                updated_structured_facts=target.structured_facts,
-            )
+        secondary_id = self._parse_valid_candidate_uuid(
+            raw_data.get("secondary_topic_id"), valid_by_id
+        )
+        if secondary_id == target_id:
+            secondary_id = None
 
-        return SummarizerOutput(
-            turn_summaries=fallback_items,
-            topic_action=TopicAction.CREATE_NEW,
-            target_topic_id=None,
-            topic_title=self._derive_title_from_query(input_data.turns[0].user_query),
-            updated_summary_brief=bullets,
-            updated_structured_facts=TopicStructuredFacts(),
+        title = str(raw_data.get("topic_title") or "").strip()
+        if not title:
+            if target_id is not None and target_id in valid_by_id:
+                title = valid_by_id[target_id].title
+            else:
+                title = self._derive_title_from_query(input_data.user_query)
+
+        return TopicRouterOutput(
+            topic_action=action,
+            target_topic_id=target_id,
+            topic_title=title[:160],
+            secondary_topic_id=secondary_id,
+            reason=str(raw_data.get("reason") or "").strip()[:240],
         )
 
-    @classmethod
-    def _extractive_turn_summary(cls, turn: TurnToSummarize) -> str:
-        q_clip = cls._clip_sentence(turn.user_query, max_chars=120)
-        a_clip = cls._clip_sentence(turn.assistant_answer, max_chars=160)
-        return f"User asked: {q_clip} Assistant replied: {a_clip}"
+    def _fallback_router_output(self, input_data: TopicRouterInput) -> TopicRouterOutput:
+        focus = next((c for c in input_data.candidate_topics if c.is_current_focus), None)
+        if focus is not None:
+            return TopicRouterOutput(
+                topic_action=TopicAction.UPSERT_ACTIVE,
+                target_topic_id=focus.topic_id,
+                topic_title=focus.title,
+                reason="Fallback to active focus topic after router LLM error.",
+            )
+        return TopicRouterOutput(
+            topic_action=TopicAction.CREATE_NEW,
+            target_topic_id=None,
+            topic_title=self._derive_title_from_query(input_data.user_query),
+            reason="Fallback initial topic bucket.",
+        )
+
+    def _fallback_compaction_output(self, input_data: SummarizerInput) -> SummarizerOutput:
+        bullets: list[str] = []
+        for turn in input_data.turns:
+            q_clip = self._clip(turn.user_query, 140)
+            a_clip = self._clip(turn.assistant_answer, 180)
+            line = f"- Turn #{turn.turn_index}: User asked: {q_clip} | Assistant: {a_clip}"
+            if turn.action_note:
+                line += f" ({self._clip(turn.action_note, 100)})"
+            bullets.append(line)
+
+        new_block = "\n".join(bullets)
+        existing = input_data.existing_summary_brief.strip()
+        combined = f"{existing}\n{new_block}" if existing else f"### Chronological Milestones\n{new_block}"
+        return SummarizerOutput(
+            topic_title=input_data.topic_title,
+            updated_summary_brief=combined,
+        )
 
     @staticmethod
-    def _clip_sentence(text: str, max_chars: int) -> str:
+    def _clip(text: str, max_chars: int) -> str:
         compact = " ".join(text.split())
         if len(compact) <= max_chars:
             return compact

@@ -6,18 +6,41 @@ from core.runtime_config import get_runtime_config
 from modules.model_memory.personal_chat.schema import (
     DriftHint,
     DriftHintDecision,
-    SummarizerOutput,
     TopicAction,
     TopicCandidate,
+    TopicRouterOutput,
 )
 from utils.tokenizer import count_tokens
 
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _ELLIPSIS = "..."
 
+# Detects short/referential replies that depend on the current focus topic
+# (e.g. "I approved!", "ok fine", "compare that with Q4", "make it a table").
+_ANAPHORIC_TOKENS_RE = re.compile(
+    r"\b(?:it|that|this|those|these|them|they|he|she|above|previous|earlier|same|"
+    r"continue|proceed|approved?|reject(?:ed)?|ok(?:ay)?|fine|yes|yep|yeah|sure|no|"
+    r"nope|go\s+ahead|do\s+it|looks\s+good|sounds\s+good|thanks|thank\s+you|fix\s+it|"
+    r"update\s+it|expand|elaborate|more\s+details?|why|how\s+so)\b",
+    re.IGNORECASE,
+)
+
+
+def is_short_referential_followup(query: str) -> bool:
+    """Return True if ``query`` looks like a short confirmation or anaphoric follow-up."""
+    cleaned = (query or "").strip()
+    if not cleaned:
+        return True
+    words = cleaned.split()
+    if len(words) <= 5:
+        return True
+    if len(words) <= 14 and bool(_ANAPHORIC_TOKENS_RE.search(cleaned)):
+        return True
+    return False
+
 
 class TopicDriftEngine:
-    """Pure in-memory referee for Topic Bucket hysteresis, semantic dedup, and brief budgeting."""
+    """Pure in-memory referee for Topic Bucket v2 hysteresis, dedup, and brief budgeting."""
 
     def __init__(
         self,
@@ -27,47 +50,64 @@ class TopicDriftEngine:
         dedup_threshold: float | None = None,
         default_max_brief_tokens: int | None = None,
     ) -> None:
-        m_cfg = get_runtime_config().memory_config
-        active_sticky_threshold = (
-            active_sticky_threshold
-            if active_sticky_threshold is not None
-            else m_cfg.active_sticky_threshold
-        )
-        return_topic_threshold = (
-            return_topic_threshold
-            if return_topic_threshold is not None
-            else m_cfg.return_topic_threshold
-        )
-        return_margin = (
-            return_margin if return_margin is not None else m_cfg.return_margin
-        )
-        dedup_threshold = (
-            dedup_threshold if dedup_threshold is not None else m_cfg.dedup_threshold
-        )
-        default_max_brief_tokens = (
-            default_max_brief_tokens
-            if default_max_brief_tokens is not None
-            else m_cfg.default_max_brief_tokens
-        )
+        self._active_sticky_override = active_sticky_threshold
+        self._return_topic_override = return_topic_threshold
+        self._return_margin_override = return_margin
+        self._dedup_override = dedup_threshold
+        self._default_max_brief_override = default_max_brief_tokens
+
         for name, val in (
             ("active_sticky_threshold", active_sticky_threshold),
             ("return_topic_threshold", return_topic_threshold),
             ("return_margin", return_margin),
             ("dedup_threshold", dedup_threshold),
         ):
-            if not 0.0 <= val <= 1.0:
+            if val is not None and not 0.0 <= val <= 1.0:
                 raise ValueError(f"{name} must be between 0.0 and 1.0 (got {val}).")
-        if default_max_brief_tokens < 1:
+        if default_max_brief_tokens is not None and default_max_brief_tokens < 1:
             raise ValueError(
                 f"default_max_brief_tokens must be >= 1 (got {default_max_brief_tokens})."
             )
 
-        self.active_sticky_threshold = active_sticky_threshold
-        self.return_topic_threshold = return_topic_threshold
-        self.return_margin = return_margin
-        self.dedup_threshold = dedup_threshold
-        self.default_max_brief_tokens = default_max_brief_tokens
+    @property
+    def active_sticky_threshold(self) -> float:
+        return (
+            self._active_sticky_override
+            if self._active_sticky_override is not None
+            else get_runtime_config().memory_config.active_sticky_threshold
+        )
 
+    @property
+    def return_topic_threshold(self) -> float:
+        return (
+            self._return_topic_override
+            if self._return_topic_override is not None
+            else get_runtime_config().memory_config.return_topic_threshold
+        )
+
+    @property
+    def return_margin(self) -> float:
+        return (
+            self._return_margin_override
+            if self._return_margin_override is not None
+            else get_runtime_config().memory_config.return_margin
+        )
+
+    @property
+    def dedup_threshold(self) -> float:
+        return (
+            self._dedup_override
+            if self._dedup_override is not None
+            else get_runtime_config().memory_config.dedup_threshold
+        )
+
+    @property
+    def default_max_brief_tokens(self) -> int:
+        return (
+            self._default_max_brief_override
+            if self._default_max_brief_override is not None
+            else get_runtime_config().memory_config.default_max_brief_tokens
+        )
 
     def evaluate_drift(self, candidates: list[TopicCandidate]) -> DriftHint:
         """Compute a deterministic hysteresis hint from up to 4 candidate topics."""
@@ -108,7 +148,7 @@ class TopicDriftEngine:
                     ),
                 )
 
-        # Hysteresis stickiness: stay on the active focus topic to prevent thrashing.
+        # Hysteresis stickiness: stay on active focus topic to prevent topic thrashing.
         if focus is not None and focus.similarity_score >= self.active_sticky_threshold:
             return DriftHint(
                 decision=DriftHintDecision.UPSERT_ACTIVE,
@@ -126,17 +166,20 @@ class TopicDriftEngine:
             top_similarity=top_similarity,
             reason=(
                 f"Ambiguous drift or new subject (top similarity {top_similarity:.2f}); "
-                "deferring topic decision to summarizer."
+                "deferring topic routing to async Option B Topic Router."
             ),
         )
 
-
-    def resolve_dedup(
+    def resolve_dedup_routing(
         self,
-        output: SummarizerOutput,
+        output: TopicRouterOutput,
         nearest_existing_topic: TopicCandidate | None,
-    ) -> tuple[SummarizerOutput, bool]:
-        """Convert a near-duplicate CREATE_NEW proposal into UPSERT_EXISTING."""
+    ) -> tuple[TopicRouterOutput, bool]:
+        """Convert a near-duplicate CREATE_NEW routing decision into UPSERT_EXISTING.
+
+        Because dedup now runs during routing (BEFORE compaction), the existing topic's
+        summary_brief is NEVER overwritten — the new turn simply appends to its raw block!
+        """
         if output.topic_action != TopicAction.CREATE_NEW:
             return output, False
         if nearest_existing_topic is None:
@@ -144,20 +187,30 @@ class TopicDriftEngine:
         if nearest_existing_topic.similarity_score < self.dedup_threshold:
             return output, False
 
-        payload = output.model_dump()
-        payload["topic_action"] = TopicAction.UPSERT_EXISTING
-        payload["target_topic_id"] = nearest_existing_topic.topic_id
-        payload["topic_title"] = nearest_existing_topic.title
-        return SummarizerOutput.model_validate(payload), True
-
+        return (
+            TopicRouterOutput(
+                topic_action=TopicAction.UPSERT_EXISTING,
+                target_topic_id=nearest_existing_topic.topic_id,
+                topic_title=nearest_existing_topic.title,
+                secondary_topic_id=output.secondary_topic_id
+                if output.secondary_topic_id != nearest_existing_topic.topic_id
+                else None,
+                reason=(
+                    f"Semantic dedup ({nearest_existing_topic.similarity_score:.2f} >= "
+                    f"{self.dedup_threshold:.2f}) routed into existing topic "
+                    f"'{nearest_existing_topic.title}'."
+                ),
+            ),
+            True,
+        )
 
     def enforce_brief_budget(
         self,
         summary_brief: str,
         max_tokens: int | None = None,
     ) -> str:
-        """Trim a Living Topic Brief cleanly at line/sentence/word boundaries to stay within max_tokens."""
-        limit = max_tokens if max_tokens is not None else self.default_max_brief_tokens
+        """Trim a Two-Band Living Topic Brief cleanly at line/sentence/word boundaries."""
+        limit = max_tokens if max_tokens is not None else max(self.default_max_brief_tokens, 2000)
         if limit < 1:
             raise ValueError(f"max_tokens must be >= 1 (got {limit}).")
 
@@ -165,7 +218,6 @@ class TopicDriftEngine:
         if not cleaned or count_tokens(cleaned) <= limit:
             return cleaned
 
-        # 1. Preserve bullet/paragraph line boundaries first.
         lines = [line.rstrip() for line in cleaned.splitlines() if line.strip()]
         if len(lines) > 1:
             kept_lines: list[str] = []
@@ -178,7 +230,6 @@ class TopicDriftEngine:
             if kept_lines:
                 return "\n".join(kept_lines)
 
-        # 2. Fall back to sentence boundaries on single-block text.
         sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(cleaned) if s.strip()]
         if len(sentences) > 1:
             kept_sentences: list[str] = []
@@ -191,7 +242,6 @@ class TopicDriftEngine:
             if kept_sentences:
                 return " ".join(kept_sentences)
 
-        # 3. Binary-search word truncation for oversized single sentences.
         words = cleaned.split()
         if len(words) > 1:
             low, high = 1, len(words)
@@ -207,7 +257,6 @@ class TopicDriftEngine:
             if best:
                 return best
 
-        # 4. Character fallback for a single giant token/string.
         low, high = 1, len(cleaned)
         best = ""
         while low <= high:
@@ -220,12 +269,11 @@ class TopicDriftEngine:
                 high = mid - 1
         return best
 
-
     @staticmethod
     def compute_content_hash(
         user_query: str,
         assistant_answer: str,
-        tool_summary: str | None = None,
+        action_note: str | None = None,
     ) -> str:
         """Compute a deterministic SHA-256 hex digest for turn deduplication/idempotency."""
 
@@ -236,8 +284,8 @@ class TopicDriftEngine:
 
         canonical = json.dumps(
             {
+                "action": _norm(action_note),
                 "assistant": _norm(assistant_answer),
-                "tools": _norm(tool_summary),
                 "user": _norm(user_query),
             },
             sort_keys=True,
@@ -247,4 +295,4 @@ class TopicDriftEngine:
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-__all__ = ["TopicDriftEngine"]
+__all__ = ["TopicDriftEngine", "is_short_referential_followup"]

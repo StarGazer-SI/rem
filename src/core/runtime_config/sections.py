@@ -320,7 +320,7 @@ class AgentGuardrailsConfig(BaseModel):
     hil_approval_ttl_sec: int = Field(default=3600, ge=60, le=86400)
     cowork_autosave_coalesce_sec: int = Field(default=600, ge=10, le=86400)
 
-    mcp_tool_bypass_threshold: int = Field(default=3, ge=0, le=50)
+    mcp_tool_bypass_threshold: int = Field(default=12, ge=0, le=50)
     mcp_tool_retrieval_max_k: int = Field(default=3, ge=1, le=30)
     mcp_tool_retrieval_min_score: float = Field(default=0.25, ge=0.0, le=1.0)
     mcp_tool_recall_top_k: int = Field(default=12, ge=1, le=100)
@@ -405,16 +405,16 @@ class MemoryConfig(BaseModel):
 
     active_sticky_threshold: float = Field(default=0.78, ge=0.0, le=1.0)
     return_topic_threshold: float = Field(default=0.72, ge=0.0, le=1.0)
-    return_margin: float = Field(default=0.10, ge=0.0, le=1.0)
+    return_margin: float = Field(default=0.08, ge=0.0, le=1.0)
     dedup_threshold: float = Field(default=0.85, ge=0.0, le=1.0)
-    default_max_brief_tokens: int = Field(default=500, ge=50, le=8000)
+    default_max_brief_tokens: int = Field(default=1500, ge=100, le=8000)
 
     topic_prune: MemoryPruneBudgetConfig = Field(
         default_factory=lambda: MemoryPruneBudgetConfig(
             max_k=2,
             min_score=0.45,
             relative_ratio=0.65,
-            token_budget=1000,
+            token_budget=3500,
         )
     )
     turn_prune: MemoryPruneBudgetConfig = Field(
@@ -425,13 +425,13 @@ class MemoryConfig(BaseModel):
             token_budget=300,
         )
     )
-    recent_turns_limit: int = Field(default=3, ge=1, le=5)
+    recent_turns_limit: int = Field(default=3, ge=1, le=20)
     cold_archive_turn_gap: int = Field(default=50, ge=5, le=1000)
-    compaction_token_threshold: int = Field(default=600, ge=200, le=16000)
+    compaction_token_threshold: int = Field(default=4000, ge=200, le=32000)
     drift_flush_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
     topic_candidate_limit: int = Field(default=4, ge=1, le=20)
     turn_candidate_limit: int = Field(default=10, ge=1, le=50)
-    max_uncompacted_batch: int = Field(default=10, ge=1, le=100)
+    max_uncompacted_batch: int = Field(default=40, ge=1, le=100)
 
     summarizer_temperature: float = Field(default=0.1, ge=0.0, le=2.0)
     summarizer_max_tokens: int = Field(default=2500, ge=256, le=32768)

@@ -29,7 +29,10 @@ from core.runtime_config import get_runtime_config
 from core.settings import settings
 from modules.model_memory.personal_chat.schema import MemoryTurnSummary
 from modules.personal_chat.agent.thought_sanitizer import StreamingThoughtSanitizer
-from modules.router.guardrails import INTERNAL_NON_DISCLOSURE_RULE
+from modules.router.guardrails import (
+    AUTONOMOUS_TOPIC_CONTINUITY_RULE,
+    INTERNAL_NON_DISCLOSURE_RULE,
+)
 from modules.router.personal_chat.multimodal import (
     DEFAULT_ATTACHMENT_PROMPT,
     build_multimodal_user_content,
@@ -50,6 +53,7 @@ _BASE_INSTRUCTION = (
     "When conversation history or summaries exist, use them to "
     "personalize follow-ups; otherwise, respond naturally without "
     "assuming prior context.\n"
+    f"{AUTONOMOUS_TOPIC_CONTINUITY_RULE}\n"
     f"{INTERNAL_NON_DISCLOSURE_RULE}"
 )
 _FALLBACK_REPLY = "Hello! How can I help you today?"
@@ -96,16 +100,18 @@ class SnapshotRouter:
         temperature: float = 0.3,
         has_images: bool = False,
         model_name: str | None = None,
+        history_messages: list[dict[str, Any]] | None = None,
     ) -> ChatCompletion:
+        messages: list[dict[str, Any]] = [{"role": "system", "content": instruction}]
+        if history_messages:
+            messages.extend(history_messages)
+        messages.append({"role": "user", "content": user_content})
         return await self.client.chat.completions.create(
             model=model_name or self.model_name,
             temperature=temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,
-            messages=[
-                {"role": "system", "content": instruction},
-                {"role": "user", "content": user_content},
-            ],
+            messages=messages,
             **optional_reasoning_kwargs(),
         )
 
@@ -129,40 +135,68 @@ class SnapshotRouter:
         temperature: float = 0.3,
         has_images: bool = False,
         model_name: str | None = None,
+        history_messages: list[dict[str, Any]] | None = None,
     ) -> Any:
+        messages: list[dict[str, Any]] = [{"role": "system", "content": instruction}]
+        if history_messages:
+            messages.extend(history_messages)
+        messages.append({"role": "user", "content": user_content})
         return await create_chat_stream_with_fallback(
             self.client,
             model=model_name or self.model_name,
             temperature=temperature,
             max_tokens=self.max_tokens,
             timeout=self.timeout,
-            messages=[
-                {"role": "system", "content": instruction},
-                {"role": "user", "content": user_content},
-            ],
+            messages=messages,
             enable_thinking=False,
         )
 
+    @staticmethod
+    def _build_zone2_history_messages(
+        recent_turns: list[MemoryTurnSummary] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Zone 2: Append-only chronological raw user/assistant turns for KV-cache reuse."""
+        messages: list[dict[str, Any]] = []
+        for turn in (recent_turns or [])[-3:]:
+            q = (turn.user_query or "").strip()
+            a = (turn.assistant_answer or "").strip()
+            if q:
+                messages.append({"role": "user", "content": q})
+            if a:
+                messages.append({"role": "assistant", "content": a})
+        return messages
+
     def _build_instruction(self, request: SnapshotRequest) -> str:
+        """Zone 1 (Frozen System Prefix): Base directive + custom instructions + frozen topic summary."""
         sections: list[str] = [_BASE_INSTRUCTION]
 
         custom = (request.custom_instructions or "").strip()
         if custom:
             sections.append(f"Custom Instructions:\n{custom}")
 
+        # Only include frozen conversation_summary (and legacy string summaries when raw recent_turns are absent)
+        has_raw_recent = any(
+            (t.user_query or t.assistant_answer) for t in (request.recent_turns or [])
+        )
         history = self._build_history(
-            prev_turn_summaries=request.prev_turn_summaries,
+            prev_turn_summaries=None if has_raw_recent else request.prev_turn_summaries,
             conversation_summary=request.conversation_summary,
-            recent_turns=request.recent_turns,
+            recent_turns=None if has_raw_recent else request.recent_turns,
         )
         if history:
-            sections.append(f"History:\n{history}")
-
-        inline_docs_block = format_inline_documents_section(request.inline_documents)
-        if inline_docs_block:
-            sections.append(inline_docs_block)
+            sections.append(f"Earlier Topic Context:\n{history}")
 
         return "\n\n".join(sections)
+
+    @staticmethod
+    def _build_zone3_user_content(request: SnapshotRequest) -> str | list[dict[str, Any]]:
+        """Zone 3 (Dynamic Suffix): Optional inline documents + current query & images."""
+        inline_docs_block = format_inline_documents_section(request.inline_documents)
+        base_query = request.query or DEFAULT_ATTACHMENT_PROMPT
+        combined_text = (
+            f"{inline_docs_block}\n\n{base_query}" if inline_docs_block else base_query
+        )
+        return build_multimodal_user_content(combined_text, request.inline_images)
 
     async def snapshot(self, request: SnapshotRequest) -> SnapshotResponse:
         """Answer short conversational or direct-image queries quickly."""
@@ -179,20 +213,21 @@ class SnapshotRouter:
 
         logger.info("Routed in snapshot. Answering real quick.")
         instruction = self._build_instruction(request)
-        user_content = build_multimodal_user_content(
-            request.query or DEFAULT_ATTACHMENT_PROMPT,
-            request.inline_images,
-        )
+        history_messages = self._build_zone2_history_messages(request.recent_turns)
+        user_content = self._build_zone3_user_content(request)
         active_model = request.model_name or self.model_name
 
         try:
-            response = await self._chat(
-                user_content=user_content,
-                instruction=instruction,
-                temperature=self.temperature,
-                has_images=has_images,
-                model_name=active_model,
-            )
+            chat_kwargs: dict[str, Any] = {
+                "user_content": user_content,
+                "instruction": instruction,
+                "temperature": self.temperature,
+                "has_images": has_images,
+                "model_name": active_model,
+            }
+            if history_messages:
+                chat_kwargs["history_messages"] = history_messages
+            response = await self._chat(**chat_kwargs)
             answer = (
                 (response.choices[0].message.content or "").strip()
                 if response.choices
@@ -241,22 +276,23 @@ class SnapshotRouter:
 
         logger.info("Streaming snapshot response.")
         instruction = self._build_instruction(request)
-        user_content = build_multimodal_user_content(
-            request.query or DEFAULT_ATTACHMENT_PROMPT,
-            request.inline_images,
-        )
+        history_messages = self._build_zone2_history_messages(request.recent_turns)
+        user_content = self._build_zone3_user_content(request)
         active_model = request.model_name or self.model_name
         parts: list[str] = []
 
         try:
             thought_sanitizer = StreamingThoughtSanitizer()
-            stream = await self._chat_stream(
-                user_content=user_content,
-                instruction=instruction,
-                temperature=self.temperature,
-                has_images=has_images,
-                model_name=active_model,
-            )
+            stream_kwargs: dict[str, Any] = {
+                "user_content": user_content,
+                "instruction": instruction,
+                "temperature": self.temperature,
+                "has_images": has_images,
+                "model_name": active_model,
+            }
+            if history_messages:
+                stream_kwargs["history_messages"] = history_messages
+            stream = await self._chat_stream(**stream_kwargs)
             async for chunk in stream:
                 choices = getattr(chunk, "choices", None) or []
                 if not choices:

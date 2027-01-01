@@ -138,7 +138,7 @@ class TestSnapshotRouter:
         sys_msg_1 = mock_openai_client.chat.completions.create.await_args.kwargs[
             "messages"
         ][0]["content"]
-        assert "History:\n- Discussed remote work policy." in sys_msg_1
+        assert "Earlier Topic Context:\n- Discussed remote work policy." in sys_msg_1
         assert "Last turn:" not in sys_msg_1
         assert "Previous turn:" not in sys_msg_1
 
@@ -242,10 +242,15 @@ class TestSnapshotRouter:
         assert events[-1].event == "done"
         assert events[-1].data["model_answer"] == "Hello from stream!"
 
-        sys_prompt = mock_openai_client.chat.completions.create.await_args.kwargs[
+        sent_messages = mock_openai_client.chat.completions.create.await_args.kwargs[
             "messages"
-        ][0]["content"]
+        ]
+        sys_prompt = sent_messages[0]["content"]
         assert "Keep answers under 1 sentence." in sys_prompt
         assert "Turn #1:" not in sys_prompt
-        assert "User: Q1 | Assistant: A1" in sys_prompt
-        assert "User: Q3 | Assistant: A3" in sys_prompt
+        # Zone 2: raw turns emitted as append-only alternating user/assistant messages for KV-cache hits
+        assert sent_messages[1] == {"role": "user", "content": "Q1"}
+        assert sent_messages[2] == {"role": "assistant", "content": "A1"}
+        assert sent_messages[5] == {"role": "user", "content": "Q3"}
+        assert sent_messages[6] == {"role": "assistant", "content": "A3"}
+        assert sent_messages[7] == {"role": "user", "content": "Quick recap?"}

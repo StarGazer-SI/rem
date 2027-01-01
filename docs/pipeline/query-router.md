@@ -27,10 +27,10 @@ flowchart LR
 
 | Route (`PipelineRoute`) | Intended Workload | Memory & Tool Scope | Example Query |
 | --- | --- | --- | --- |
-| **`snapshot`** | Greetings, rephrasing, general knowledge, simple math, everyday advice | Hot focus brief + last 3 turns only (no Qdrant/RAG/tools) | *"What is 25 * 4?"* |
-| **`single_step`** | Direct lookup in internal company policies, handbooks, or uploaded files | Topic Buckets + Dynamic Top-K Pruning + single-pass RAG | *"What's the company policy for remote work?"* |
-| **`multi_step`** | Comparing or synthesizing across multiple documents, revisions, or MCP tools | Single cyclical `ChildLabourer` (`Plan → Discover → Act → Observe → Verify`), no HIL/sub-agents | *"Compare the 2022 and 2024 remote work policies"* |
-| **`agentic`** | Autonomous multi-step workflows, collaborative doc drafting, external actions/HIL | Supervisor + parallel LangGraph `Send()` `ChildLabourer`s + Turn Tracker + native HIL `interrupt()` | *"Find the travel policy, draft a guide, and email it to me"* |
+| **`snapshot`** | Greetings, rephrasing, general knowledge, simple math, everyday advice | Zone 1 frozen focus brief + Zone 2 up to 3 recent raw turns only (no Qdrant/RAG/tools) | *"What is 25 * 4?"* |
+| **`single_step`** | Direct lookup in internal company policies, handbooks, or uploaded files | Topic Bucket v2 (0ms `<= 1` topic short-circuit or Topic-Only Dynamic Topic RAG + 3-Zone KV-cache prompt) + single-pass RAG | *"What's the company policy for remote work?"* |
+| **`multi_step`** | Comparing or synthesizing across multiple documents, revisions, or MCP tools | Topic Bucket v2 + Single cyclical `ChildLabourer` (`Plan → Discover → Act → Observe → Verify`), no HIL/sub-agents | *"Compare the 2022 and 2024 remote work policies"* |
+| **`agentic`** | Autonomous multi-step workflows, collaborative doc drafting, external actions/HIL | Topic Bucket v2 + Supervisor + parallel LangGraph `Send()` `ChildLabourer`s + Turn Tracker + native HIL `interrupt()` | *"Find the travel policy, draft a guide, and email it to me"* |
 
 Every routing call produces a validated decision containing `route`, clamped `confidence` (`0.0–1.0`), `reason`, `needs_clarification`, and `fallback_used`.
 
@@ -50,7 +50,7 @@ Short greetings and pleasantries (loaded from `public/greetings.txt`, overrideab
 
 - **Zero Extra Model Footprint:** Reuses `get_llm_client()` (`LLM_PROVIDER_URL`, `MAIN_LLM_MODEL_NAME`) with no local ONNX/PyTorch weights to download or pin in RAM—running identically across cloud APIs and self-hosted OpenAI-compatible servers.
 - **Structured Outputs + Fallback:** Requests a compact, schema-enforced JSON routing decision (`chat.completions.parse` with automatic `json_object` fallback for providers without strict `json_schema` support) at low temperature (`0.0–0.1`) and tight token cap.
-- **Lightweight Context Awareness:** Accepts optional active conversation focus/recent turn context so short follow-ups (e.g., *"Compare that with last quarter"*) escalate cleanly instead of being misclassified as standalone `snapshot` queries.
+- **Lightweight Context Awareness (~2ms Redis Hot Routing Hints):** Before invoking `classify()`, the top-level graph automatically calls `PersonalMemoryService.get_hot_routing_hints(conversation_id)` (~2ms Redis lookup, 0ms fail-open) to populate `focus_topic_title` and `recent_turn_hints` on `RoutingRequest`, ensuring short follow-ups (e.g., *"Compare that with last quarter"*, *"ok fine"*) stay in the right execution tier instead of being misclassified as standalone `snapshot` queries.
 - **Transient Resilience:** Retries transient transport/rate-limit errors (`tenacity`) with bounded timeout so routing never stalls SSE startup.
 
 ---

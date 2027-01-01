@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
-from uuid import UUID, uuid4
+from uuid import uuid4
 
 import pytest
 from qdrant_client.models import (
@@ -17,7 +17,6 @@ from core.settings import settings
 from modules.model_memory.personal_chat.schema import (
     MemoryTurnSummary,
     TopicBrief,
-    TopicStructuredFacts,
 )
 from modules.model_memory.personal_chat.vector_store import PersonalMemoryVectorStore
 
@@ -46,6 +45,7 @@ def _make_mock_qdrant_client(*, exists: bool = True) -> SimpleNamespace:
         upsert=AsyncMock(),
         query_points=AsyncMock(return_value=SimpleNamespace(points=[])),
         set_payload=AsyncMock(),
+        delete=AsyncMock(),
     )
 
 
@@ -69,7 +69,7 @@ def test_user_memory_collection_name_isolation_and_validation() -> None:
 
 
 @pytest.mark.asyncio
-async def test_ensure_collection_creates_dense_sparse_and_payload_indexes() -> None:
+async def test_ensure_collection_creates_topic_only_dense_sparse_and_indexes() -> None:
     user_id = uuid4()
     mock_client = _make_mock_qdrant_client(exists=False)
     embedder = _FakeEmbedder(dim=8)
@@ -91,7 +91,6 @@ async def test_ensure_collection_creates_dense_sparse_and_payload_indexes() -> N
     assert create_kwargs["vectors_config"]["dense"].distance == Distance.COSINE
     assert create_kwargs["sparse_vectors_config"]["bm25"].modifier == Modifier.IDF
 
-    assert mock_client.create_payload_index.await_count == 4
     indexed = {
         call.kwargs["field_name"]: call.kwargs["field_schema"]
         for call in mock_client.create_payload_index.call_args_list
@@ -99,8 +98,7 @@ async def test_ensure_collection_creates_dense_sparse_and_payload_indexes() -> N
     assert indexed == {
         "conversation_id": PayloadSchemaType.UUID,
         "record_type": PayloadSchemaType.KEYWORD,
-        "topic_ids": PayloadSchemaType.UUID,
-        "is_active_branch": PayloadSchemaType.BOOL,
+        "topic_id": PayloadSchemaType.UUID,
     }
 
     # Second call hits in-process cache without redundant RPCs
@@ -109,12 +107,10 @@ async def test_ensure_collection_creates_dense_sparse_and_payload_indexes() -> N
 
 
 @pytest.mark.asyncio
-async def test_upsert_topic_and_turns_write_named_vectors_and_payloads() -> None:
+async def test_upsert_topic_embeds_title_brief_and_uncompacted_turns() -> None:
     user_id = uuid4()
     conv_id = uuid4()
     topic_id = uuid4()
-    turn_id_1 = uuid4()
-    turn_id_2 = uuid4()
 
     mock_client = _make_mock_qdrant_client(exists=True)
     embedder = _FakeEmbedder(dim=4)
@@ -131,16 +127,29 @@ async def test_upsert_topic_and_turns_write_named_vectors_and_payloads() -> None
         conversation_id=conv_id,
         title="Redis Lock TTL",
         summary_brief="Turn #1: Set lock TTL to 90s.",
-        structured_facts=TopicStructuredFacts(exact_identifiers=["90s"]),
         turn_count=2,
         last_turn_index=2,
         is_active=True,
         is_current_focus=True,
         version=3,
         last_touched_at=datetime.now(timezone.utc),
+        uncompacted_turns=[
+            MemoryTurnSummary(
+                turn_id=str(uuid4()),
+                turn_index=2,
+                user_query="Add Lua atomic unlock script?",
+                assistant_answer="Yes, release only if lock token matches.",
+            )
+        ],
     )
     returned_topic_id = await store.upsert_topic(user_id, topic)
     assert returned_topic_id == topic_id
+
+    # Verify embedded text includes both summary_brief and recent uncompacted turn
+    embedded_text = embedder.embed_calls[0][0]
+    assert "Redis Lock TTL" in embedded_text
+    assert "Set lock TTL to 90s" in embedded_text
+    assert "Lua atomic unlock" in embedded_text
 
     topic_points = mock_client.upsert.call_args.kwargs["points"]
     assert len(topic_points) == 1
@@ -149,35 +158,11 @@ async def test_upsert_topic_and_turns_write_named_vectors_and_payloads() -> None
     assert isinstance(topic_points[0].vector["bm25"], SparseVector)
     assert topic_points[0].payload["record_type"] == "topic"
     assert topic_points[0].payload["conversation_id"] == str(conv_id)
-    assert topic_points[0].payload["is_active_branch"] is True
-
-    turns = [
-        MemoryTurnSummary(
-            turn_id=str(turn_id_1),
-            turn_index=1,
-            summary="Agreed on 90s Redis lock TTL.",
-            topic_ids=[topic_id],
-        ),
-        MemoryTurnSummary(
-            turn_id=str(turn_id_2),
-            turn_index=2,
-            summary="Added Lua token-safe lock release.",
-            topic_ids=[topic_id],
-        ),
-    ]
-    returned_turn_ids = await store.upsert_turns(user_id, conv_id, turns)
-    assert returned_turn_ids == [turn_id_1, turn_id_2]
-
-    turn_points = mock_client.upsert.call_args.kwargs["points"]
-    assert len(turn_points) == 2
-    assert turn_points[0].payload["record_type"] == "turn"
-    assert turn_points[0].payload["topic_ids"] == [str(topic_id)]
-    assert turn_points[0].payload["primary_topic_id"] == str(topic_id)
-    assert turn_points[1].payload["turn_index"] == 2
+    assert "structured_facts" not in topic_points[0].payload
 
 
 @pytest.mark.asyncio
-async def test_search_topic_candidates_uses_pure_dense_cosine_not_rrf() -> None:
+async def test_search_topic_candidates_uses_pure_dense_and_reuses_precomputed_vector() -> None:
     user_id = uuid4()
     conv_id = uuid4()
     t1 = uuid4()
@@ -208,6 +193,7 @@ async def test_search_topic_candidates_uses_pure_dense_cosine_not_rrf() -> None:
     )
 
     assert candidates == [(t1, 1.0), (t2, 0.0)]
+    assert embedder.query_calls == ["How should we configure Redis locks?"]
     call_kwargs = mock_client.query_points.call_args.kwargs
     assert call_kwargs["using"] == "dense"
     assert "prefetch" not in call_kwargs
@@ -219,12 +205,10 @@ async def test_search_topic_candidates_uses_pure_dense_cosine_not_rrf() -> None:
 
 
 @pytest.mark.asyncio
-async def test_search_memory_for_read_hybrid_rrf_and_must_not_exclusion() -> None:
+async def test_search_topics_for_read_hybrid_rrf_and_stopword_fallback() -> None:
     user_id = uuid4()
     conv_id = uuid4()
     topic_id = uuid4()
-    turn_id = uuid4()
-    excluded_id = str(uuid4())
 
     mock_client = _make_mock_qdrant_client(exists=True)
     topic_point = SimpleNamespace(
@@ -235,7 +219,6 @@ async def test_search_memory_for_read_hybrid_rrf_and_must_not_exclusion() -> Non
             "conversation_id": str(conv_id),
             "title": "PostgreSQL Migration",
             "summary_brief": "Turn #2: Approved Alembic schema.",
-            "structured_facts": {"decisions_approvals": ["Approved Alembic schema"]},
             "turn_count": 3,
             "last_turn_index": 5,
             "is_active": True,
@@ -243,20 +226,7 @@ async def test_search_memory_for_read_hybrid_rrf_and_must_not_exclusion() -> Non
             "version": 2,
         },
     )
-    turn_point = SimpleNamespace(
-        id=str(turn_id),
-        score=0.025,
-        payload={
-            "turn_id": str(turn_id),
-            "turn_index": 2,
-            "summary": "Approved Alembic migration b856c50a4382.",
-            "primary_topic_id": str(topic_id),
-        },
-    )
-    mock_client.query_points.side_effect = [
-        SimpleNamespace(points=[topic_point]),
-        SimpleNamespace(points=[turn_point]),
-    ]
+    mock_client.query_points.return_value = SimpleNamespace(points=[topic_point])
 
     store = PersonalMemoryVectorStore(
         embedder=_FakeEmbedder(dim=4),
@@ -266,13 +236,11 @@ async def test_search_memory_for_read_hybrid_rrf_and_must_not_exclusion() -> Non
         sparse_query_fn=lambda texts: ([[11, 22]], [[0.7, 0.3]]),
     )
 
-    topics, turns = await store.search_memory_for_read(
+    topics = await store.search_topics_for_read(
         user_id,
         conv_id,
-        "Alembic migration b856c50a4382",
-        exclude_turn_ids=[excluded_id],
+        "Alembic migration b2d4e6f80912",
         topic_limit=4,
-        turn_limit=10,
     )
 
     assert len(topics) == 1
@@ -280,64 +248,31 @@ async def test_search_memory_for_read_hybrid_rrf_and_must_not_exclusion() -> Non
     assert topics[0].title == "PostgreSQL Migration"
     assert topics[0].score == pytest.approx(0.031)
 
-    assert len(turns) == 1
-    assert turns[0].turn_id == str(turn_id)
-    assert turns[0].topic_id == topic_id
-    assert turns[0].turn_index == 2
+    call_kwargs = mock_client.query_points.call_args.kwargs
+    assert isinstance(call_kwargs["query"], RrfQuery)
+    assert call_kwargs["query"].rrf.k == 60
+    assert call_kwargs["query"].rrf.weights == [1.3, 0.7]
 
-    # Verify both concurrent queries used Hybrid RRF (k=60, weights=[1.3, 0.7])
-    assert mock_client.query_points.await_count == 2
-    topic_call_kwargs = mock_client.query_points.call_args_list[0].kwargs
-    turn_call_kwargs = mock_client.query_points.call_args_list[1].kwargs
-    assert isinstance(topic_call_kwargs["query"], RrfQuery)
-    assert topic_call_kwargs["query"].rrf.k == 60
-    assert topic_call_kwargs["query"].rrf.weights == [1.3, 0.7]
-
-    # Verify must_not exclusion applied to turn prefetch filters
-    turn_prefetch_filter = turn_call_kwargs["prefetch"][0].filter
-    assert turn_prefetch_filter.must_not is not None
-    assert isinstance(turn_prefetch_filter.must_not[0], HasIdCondition)
-    assert turn_prefetch_filter.must_not[0].has_id == [excluded_id]
-
-
-@pytest.mark.asyncio
-async def test_search_memory_for_read_stopword_only_falls_back_to_dense() -> None:
-    user_id = uuid4()
-    conv_id = uuid4()
-    mock_client = _make_mock_qdrant_client(exists=True)
-    mock_client.query_points.side_effect = [
-        SimpleNamespace(points=[]),
-        SimpleNamespace(points=[]),
-    ]
-
-    store = PersonalMemoryVectorStore(
+    # Stopword-only BM25 falls back cleanly to pure dense
+    mock_client.query_points.reset_mock()
+    mock_client.query_points.return_value = SimpleNamespace(points=[])
+    store_sw = PersonalMemoryVectorStore(
         embedder=_FakeEmbedder(dim=4),
         client=mock_client,
         sparse_enabled=True,
-        # Simulate stopword-only BM25 output -> empty sparse indices
         sparse_query_fn=lambda texts: ([[]], [[]]),
     )
-
-    topics, turns = await store.search_memory_for_read(
-        user_id,
-        conv_id,
-        "what about that",
-    )
-
-    assert topics == []
-    assert turns == []
-    assert mock_client.query_points.await_count == 2
-    for call in mock_client.query_points.call_args_list:
-        assert call.kwargs["using"] == "dense"
-        assert "prefetch" not in call.kwargs
+    topics_sw = await store_sw.search_topics_for_read(user_id, conv_id, "what about that")
+    assert topics_sw == []
+    assert mock_client.query_points.call_args.kwargs["using"] == "dense"
+    assert "prefetch" not in mock_client.query_points.call_args.kwargs
 
 
 @pytest.mark.asyncio
-async def test_set_turns_branch_active_updates_scoped_payload() -> None:
+async def test_update_topic_flags_and_delete_conversation_points() -> None:
     user_id = uuid4()
     conv_id = uuid4()
     t1 = uuid4()
-    t2 = uuid4()
 
     mock_client = _make_mock_qdrant_client(exists=True)
     store = PersonalMemoryVectorStore(
@@ -346,20 +281,27 @@ async def test_set_turns_branch_active_updates_scoped_payload() -> None:
         sparse_enabled=False,
     )
 
-    count = await store.set_turns_branch_active(
+    await store.update_topic_flags(
         user_id,
         conv_id,
-        [t1, str(t2), t1],  # duplicate t1 should be deduplicated
+        t1,
         is_active=False,
+        is_current_focus=False,
+        version=2,
     )
-
-    assert count == 2
     mock_client.set_payload.assert_awaited_once()
     kwargs = mock_client.set_payload.call_args.kwargs
-    assert kwargs["collection_name"] == settings.user_memory_collection_name(user_id)
-    assert kwargs["payload"] == {"is_active_branch": False}
-    must_conds = kwargs["points"].must
+    assert kwargs["payload"] == {
+        "is_active": False,
+        "is_current_focus": False,
+        "version": 2,
+    }
     assert any(
-        isinstance(c, HasIdCondition) and set(c.has_id) == {str(t1), str(t2)}
-        for c in must_conds
+        isinstance(c, HasIdCondition) and c.has_id == [str(t1)]
+        for c in kwargs["points"].must
     )
+
+    await store.delete_conversation_points(user_id, conv_id)
+    mock_client.delete.assert_awaited_once()
+    del_kwargs = mock_client.delete.call_args.kwargs
+    assert del_kwargs["collection_name"] == settings.user_memory_collection_name(user_id)

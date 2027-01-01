@@ -184,17 +184,22 @@ async def test_single_step_streams_retrieval_tokens_citations_and_done(
     assert len(done["citations"]) == 1
     assert done["citations"][0]["chunk_id"] == str(chunk_id)
 
-    # Verify MemoryReadContext + custom_instructions + chunks were injected (without leaking internal Turn #/IDs when tool-less)
-    sys_msg = openai_client.chat.completions.create.await_args.kwargs["messages"][0][
-        "content"
-    ]
+    # Verify 3-Zone KV-cache layout:
+    # Zone 1 (messages[0]) = static directive + custom_instructions + frozen primary topic summary_brief
+    # Zone 3 (messages[-1]) = dynamic retrieved chunks + current user query (never mutating Zone 1!)
+    sent_messages = openai_client.chat.completions.create.await_args.kwargs["messages"]
+    sys_msg = sent_messages[0]["content"]
+    user_msg = sent_messages[-1]["content"]
     assert "Respond in crisp bullet points." in sys_msg
     assert "HR Policy Review" in sys_msg
     assert "User asked about hybrid work rules." in sys_msg
     assert "Turn #2:" not in sys_msg
     assert str(chunk_id) not in sys_msg
-    assert "Remote work is permitted up to 3 days per week." in sys_msg
+    assert str(chunk_id) not in user_msg
+    assert "Remote work is permitted up to 3 days per week." in user_msg
+    assert "Remote work is permitted up to 3 days per week." not in sys_msg
     assert _ZERO_CHUNK_HONESTY_ADDENDUM not in sys_msg
+    assert _ZERO_CHUNK_HONESTY_ADDENDUM not in user_msg
 
 
 @pytest.mark.anyio
@@ -230,10 +235,11 @@ async def test_single_step_zero_chunks_injects_honesty_rule_and_marks_ungrounded
     assert res.grounded is False
     assert res.citations == []
     assert "No internal document matched" in res.model_answer
-    sys_msg = openai_client.chat.completions.create.await_args.kwargs["messages"][0][
-        "content"
-    ]
-    assert _ZERO_CHUNK_HONESTY_ADDENDUM in sys_msg
+    sent_messages = openai_client.chat.completions.create.await_args.kwargs["messages"]
+    user_msg = sent_messages[-1]["content"]
+    assert _ZERO_CHUNK_HONESTY_ADDENDUM in user_msg
+    # Zero-chunk addendum stays in Zone 3 so Zone 1 remains KV-cache stable
+    assert _ZERO_CHUNK_HONESTY_ADDENDUM not in sent_messages[0]["content"]
 
 
 @pytest.mark.anyio

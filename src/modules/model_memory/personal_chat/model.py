@@ -29,7 +29,7 @@ MEMORY_SCHEMA = "memory"
 
 
 class ConversationTopic(Base, TimestampMixin):
-    """Topic Bucket within a conversation storing a bounded Living Topic Brief and cold-archival state."""
+    """Topic Bucket within a conversation storing a Two-Band Living Topic Brief and Qdrant sync state."""
 
     __tablename__ = "conversation_topics"
     __table_args__ = (
@@ -71,13 +71,13 @@ class ConversationTopic(Base, TimestampMixin):
         server_default=text("''"),
         nullable=False,
     )
-    structured_facts: Mapped[dict[str, Any]] = mapped_column(
-        JSONB,
-        default=dict,
-        server_default=text("'{}'::jsonb"),
+    turn_count: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
         nullable=False,
     )
-    turn_count: Mapped[int] = mapped_column(
+    uncompacted_token_est: Mapped[int] = mapped_column(
         Integer,
         default=0,
         server_default=text("0"),
@@ -105,10 +105,22 @@ class ConversationTopic(Base, TimestampMixin):
         server_default=text("false"),
         nullable=False,
     )
+    needs_recompaction: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
+    )
     version: Mapped[int] = mapped_column(
         Integer,
         default=1,
         server_default=text("1"),
+        nullable=False,
+    )
+    qdrant_synced_version: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
         nullable=False,
     )
     last_touched_at: Mapped[datetime] = mapped_column(
@@ -125,16 +137,15 @@ class ConversationTopic(Base, TimestampMixin):
         viewonly=True,
     )
     owner: Mapped["User"] = relationship("User", foreign_keys=[owner_user_id], viewonly=True)
-    turn_links: Mapped[list["MemoryTurnTopic"]] = relationship(
-        "MemoryTurnTopic",
+    turns: Mapped[list["MemoryTurn"]] = relationship(
+        "MemoryTurn",
+        foreign_keys="MemoryTurn.topic_id",
         back_populates="topic",
-        cascade="all, delete-orphan",
-        passive_deletes=True,
     )
 
 
 class MemoryTurn(Base, TimestampMixin):
-    """Durable per-turn memory record anchoring TurnPointers and Redis->Postgres inspect_prev_turns fallback."""
+    """Per-turn raw memory ledger with topic ownership, compaction state, and compact action_trace."""
 
     __tablename__ = "memory_turns"
     __table_args__ = (
@@ -150,10 +161,21 @@ class MemoryTurn(Base, TimestampMixin):
             "is_active_branch",
             desc("turn_index"),
         ),
+        Index(
+            "ix_mem_turns_topic_uncompacted",
+            "topic_id",
+            "is_active_branch",
+            "is_compacted",
+            "turn_index",
+        ),
+        Index(
+            "ix_mem_turns_secondary_topic",
+            "secondary_topic_id",
+            postgresql_where=text("secondary_topic_id IS NOT NULL"),
+        ),
         Index("ix_mem_turns_owner", "owner_user_id"),
         Index("ix_mem_turns_user_msg", "user_message_id"),
         Index("ix_mem_turns_asst_msg", "assistant_message_id"),
-        Index("ix_mem_turns_qdrant", "qdrant_point_id"),
         Index("ix_mem_turns_hash", "conversation_id", "original_content_hash"),
         {"schema": MEMORY_SCHEMA},
     )
@@ -169,6 +191,16 @@ class MemoryTurn(Base, TimestampMixin):
         ForeignKey("auth.users.id", ondelete="CASCADE"),
         nullable=False,
     )
+    topic_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{MEMORY_SCHEMA}.conversation_topics.id", ondelete="SET NULL"),
+        nullable=True,
+    )
+    secondary_topic_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        ForeignKey(f"{MEMORY_SCHEMA}.conversation_topics.id", ondelete="SET NULL"),
+        nullable=True,
+    )
     user_message_id: Mapped[UUID | None] = mapped_column(
         PGUUID(as_uuid=True),
         ForeignKey("chat.messages.id", ondelete="SET NULL"),
@@ -180,11 +212,11 @@ class MemoryTurn(Base, TimestampMixin):
         nullable=True,
     )
     turn_index: Mapped[int] = mapped_column(Integer, nullable=False)
-    summary: Mapped[str] = mapped_column(Text, nullable=False)
-    original_content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
-    qdrant_point_id: Mapped[UUID | None] = mapped_column(
-        PGUUID(as_uuid=True),
-        nullable=True,
+    is_compacted: Mapped[bool] = mapped_column(
+        Boolean,
+        default=False,
+        server_default=text("false"),
+        nullable=False,
     )
     is_active_branch: Mapped[bool] = mapped_column(
         Boolean,
@@ -192,6 +224,19 @@ class MemoryTurn(Base, TimestampMixin):
         server_default=text("true"),
         nullable=False,
     )
+    token_count: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
+    )
+    action_trace: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+        nullable=False,
+    )
+    original_content_hash: Mapped[str] = mapped_column(String(64), nullable=False)
 
     # Relationships
     conversation: Mapped["Conversation"] = relationship(
@@ -200,6 +245,16 @@ class MemoryTurn(Base, TimestampMixin):
         viewonly=True,
     )
     owner: Mapped["User"] = relationship("User", foreign_keys=[owner_user_id], viewonly=True)
+    topic: Mapped["ConversationTopic | None"] = relationship(
+        "ConversationTopic",
+        foreign_keys=[topic_id],
+        back_populates="turns",
+    )
+    secondary_topic: Mapped["ConversationTopic | None"] = relationship(
+        "ConversationTopic",
+        foreign_keys=[secondary_topic_id],
+        viewonly=True,
+    )
     user_message: Mapped["Message | None"] = relationship(
         "Message",
         foreign_keys=[user_message_id],
@@ -210,51 +265,43 @@ class MemoryTurn(Base, TimestampMixin):
         foreign_keys=[assistant_message_id],
         viewonly=True,
     )
-    topic_links: Mapped[list["MemoryTurnTopic"]] = relationship(
-        "MemoryTurnTopic",
-        back_populates="turn",
-        cascade="all, delete-orphan",
-        passive_deletes=True,
-    )
 
 
-class MemoryTurnTopic(Base, TimestampMixin):
-    """Junction table linking a MemoryTurn to its primary Topic Bucket and optional secondary bridge topic."""
+class MemorySyncOutbox(Base, TimestampMixin):
+    """Transactional outbox ensuring PostgreSQL -> Qdrant eventual consistency on mutations/deletes."""
 
-    __tablename__ = "memory_turn_topics"
+    __tablename__ = "sync_outbox"
     __table_args__ = (
-        Index("ix_mem_turn_topics_topic", "topic_id", "is_primary"),
-        Index(
-            "ix_mem_turn_topics_primary",
-            "turn_id",
-            unique=True,
-            postgresql_where=text("is_primary = true"),
-        ),
+        Index("ix_mem_outbox_conv_created", "conversation_id", "created_at"),
+        Index("ix_mem_outbox_created", "created_at"),
         {"schema": MEMORY_SCHEMA},
     )
 
-    turn_id: Mapped[UUID] = mapped_column(
+    id: Mapped[uuid_pk]
+    owner_user_id: Mapped[UUID] = mapped_column(
         PGUUID(as_uuid=True),
-        ForeignKey(f"{MEMORY_SCHEMA}.memory_turns.id", ondelete="CASCADE"),
-        primary_key=True,
-    )
-    topic_id: Mapped[UUID] = mapped_column(
-        PGUUID(as_uuid=True),
-        ForeignKey(f"{MEMORY_SCHEMA}.conversation_topics.id", ondelete="CASCADE"),
-        primary_key=True,
-    )
-    is_primary: Mapped[bool] = mapped_column(
-        Boolean,
-        default=True,
-        server_default=text("true"),
         nullable=False,
     )
-
-    # Relationships
-    turn: Mapped["MemoryTurn"] = relationship("MemoryTurn", back_populates="topic_links")
-    topic: Mapped["ConversationTopic"] = relationship(
-        "ConversationTopic",
-        back_populates="turn_links",
+    conversation_id: Mapped[UUID] = mapped_column(
+        PGUUID(as_uuid=True),
+        nullable=False,
+    )
+    topic_id: Mapped[UUID | None] = mapped_column(
+        PGUUID(as_uuid=True),
+        nullable=True,
+    )
+    op: Mapped[str] = mapped_column(String(32), nullable=False)
+    payload: Mapped[dict[str, Any]] = mapped_column(
+        JSONB,
+        default=dict,
+        server_default=text("'{}'::jsonb"),
+        nullable=False,
+    )
+    attempts: Mapped[int] = mapped_column(
+        Integer,
+        default=0,
+        server_default=text("0"),
+        nullable=False,
     )
 
 
@@ -262,5 +309,5 @@ __all__ = [
     "MEMORY_SCHEMA",
     "ConversationTopic",
     "MemoryTurn",
-    "MemoryTurnTopic",
+    "MemorySyncOutbox",
 ]

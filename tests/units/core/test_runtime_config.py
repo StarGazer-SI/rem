@@ -247,19 +247,22 @@ class TestMilestoneTwoSectionsAndWiring:
             db_overrides=None,
             env_settings=Settings(_env_file=None),
         )
-        # Memory defaults match current tested codebase constants
+        # Memory defaults match Topic Bucket v2 constants
         m = bundle.memory_config
         assert m.active_sticky_threshold == 0.78
         assert m.return_topic_threshold == 0.72
-        assert m.return_margin == 0.10
+        assert m.return_margin == 0.08
         assert m.dedup_threshold == 0.85
-        assert m.default_max_brief_tokens == 500
+        assert m.default_max_brief_tokens == 1500
         assert m.topic_prune.max_k == 2 and m.topic_prune.min_score == 0.45
+        assert m.topic_prune.token_budget == 3500
         assert m.turn_prune.max_k == 5 and m.turn_prune.min_score == 0.35
         assert m.recent_turns_limit == 3
         assert m.cold_archive_turn_gap == 50
-        assert m.compaction_token_threshold == 600
+        assert m.compaction_token_threshold == 4000
+        assert m.max_uncompacted_batch == 40
         assert m.drift_flush_threshold == 0.55
+        assert bundle.agent_guardrails.mcp_tool_bypass_threshold == 12
 
         # Chunking & dedup defaults match current tested codebase constants
         c = bundle.rag_chunking

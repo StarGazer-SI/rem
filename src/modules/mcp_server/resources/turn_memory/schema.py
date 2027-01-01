@@ -1,3 +1,5 @@
+from typing import Any
+
 from pydantic import BaseModel, Field
 
 
@@ -9,7 +11,7 @@ class ValidatedTurnLookup(BaseModel):
 
 
 class TurnDetail(BaseModel):
-    """Stored details of a previous conversation turn."""
+    """Stored raw details + action_trace of a previous conversation turn."""
 
     turn_id: str = Field(description="Unique identifier of the conversation turn.")
     turn_index: int | None = Field(
@@ -25,9 +27,13 @@ class TurnDetail(BaseModel):
         default=None,
         description="Assistant response produced in that turn.",
     )
+    action_trace: dict[str, Any] | None = Field(
+        default=None,
+        description="Compact tools, delegated sub-task outcomes, and HIL decisions executed on that turn.",
+    )
     summary: str | None = Field(
         default=None,
-        description="Compact summary of that turn if stored.",
+        description="Optional legacy summary if present.",
     )
 
 

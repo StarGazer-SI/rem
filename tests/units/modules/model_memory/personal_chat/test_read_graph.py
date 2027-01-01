@@ -8,41 +8,50 @@ import pytest
 from modules.model_memory.personal_chat.read_graph import build_memory_read_graph
 from modules.model_memory.personal_chat.schema import (
     MemoryReadRequest,
-    MemoryTurnPointer,
     MemoryTurnSummary,
     TopicBrief,
-    TopicStructuredFacts,
 )
 from shares.route_enums import PipelineRoute
 
 
-def _make_topic_orm(*, topic_id=None, conv_id=None, title="Redis Locking", brief="Turn #1: NX EX 30."):
+def _make_topic_orm(
+    *,
+    topic_id=None,
+    conv_id=None,
+    title="Redis Locking",
+    brief="Turn #1: NX EX 30.",
+    is_current_focus=True,
+):
     return SimpleNamespace(
         id=topic_id or uuid4(),
         conversation_id=conv_id or uuid4(),
         title=title,
         summary_brief=brief,
-        structured_facts={"key_facts": ["NX EX 30"]},
         turn_count=2,
         last_turn_index=2,
+        uncompacted_token_est=120,
+        needs_recompaction=False,
         is_active=True,
-        is_current_focus=True,
+        is_current_focus=is_current_focus,
         version=1,
+        qdrant_synced_version=1,
         last_touched_at=datetime.now(timezone.utc),
     )
 
 
 def _make_mocks():
     repo = SimpleNamespace(
+        count_conversation_topics=AsyncMock(return_value=1),
         get_focus_topic=AsyncMock(return_value=None),
         get_topics_by_ids=AsyncMock(return_value=[]),
         get_recent_active_turns=AsyncMock(return_value=[]),
+        get_uncompacted_turns_for_topic=AsyncMock(return_value=[]),
     )
     vector_store = SimpleNamespace(
-        search_memory_for_read=AsyncMock(return_value=([], [])),
+        search_topics_for_read=AsyncMock(return_value=[]),
     )
     pruner = SimpleNamespace(
-        prune=AsyncMock(return_value=([], [], False)),
+        prune_topics=AsyncMock(return_value=([], False)),
     )
     cache = SimpleNamespace(
         get_memory_focus_topic=AsyncMock(return_value=None),
@@ -70,7 +79,6 @@ async def test_snapshot_cache_hit_skips_postgres_qdrant_and_pruner() -> None:
     cached_turn = MemoryTurnSummary(
         turn_id=turn_id,
         turn_index=1,
-        summary="Approved Topic Buckets.",
         user_query="Let's use Topic Buckets.",
         assistant_answer="Approved.",
     )
@@ -97,34 +105,35 @@ async def test_snapshot_cache_hit_skips_postgres_qdrant_and_pruner() -> None:
     ctx = out["result"]
     assert ctx.route == PipelineRoute.SNAPSHOT
     assert ctx.cache_hit is True
-    assert len(ctx.topic_briefs) == 1
-    assert ctx.topic_briefs[0].id == topic_id
+    assert ctx.primary_topic is not None
+    assert ctx.primary_topic.id == topic_id
     assert len(ctx.recent_turns) == 1
-    assert ctx.relevant_turns == []
     assert ctx.reranker_fallback_used is False
 
     repo.get_focus_topic.assert_not_awaited()
-    repo.get_recent_active_turns.assert_not_awaited()
-    vector_store.search_memory_for_read.assert_not_awaited()
-    pruner.prune.assert_not_awaited()
+    vector_store.search_topics_for_read.assert_not_awaited()
+    pruner.prune_topics.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_snapshot_cache_miss_falls_back_to_postgres_and_rewarms_redis() -> None:
+async def test_working_route_single_topic_short_circuits_qdrant_and_reranker() -> None:
+    """When <= 1 topic exists in the conversation, skip Qdrant & Reranker at 0ms."""
     user_id = uuid4()
     conv_id = uuid4()
-    topic_orm = _make_topic_orm(conv_id=conv_id)
-    pg_turn = MemoryTurnSummary(
+    topic_orm = _make_topic_orm(conv_id=conv_id, title="Q4 Revenue")
+    uncomp_turn = MemoryTurnSummary(
         turn_id=str(uuid4()),
         turn_index=2,
-        summary="Turn #2 summary",
-        user_query="Check lock TTL",
-        assistant_answer="TTL is 30s.",
+        topic_id=topic_orm.id,
+        user_query="What was Q4 revenue?",
+        assistant_answer="$4.2M.",
     )
 
     repo, vector_store, pruner, cache = _make_mocks()
+    repo.count_conversation_topics.return_value = 1
     repo.get_focus_topic.return_value = topic_orm
-    repo.get_recent_active_turns.return_value = [pg_turn]
+    repo.get_uncompacted_turns_for_topic.return_value = [uncomp_turn]
+    repo.get_recent_active_turns.return_value = [uncomp_turn]
 
     graph = build_memory_read_graph(
         repository=repo,
@@ -137,75 +146,81 @@ async def test_snapshot_cache_miss_falls_back_to_postgres_and_rewarms_redis() ->
             "request": MemoryReadRequest(
                 user_id=user_id,
                 conversation_id=conv_id,
-                query="ok",
-                route=PipelineRoute.SNAPSHOT,
+                query="Break that down by region.",
+                route=PipelineRoute.SINGLE_STEP,
             )
         }
     )
 
     ctx = out["result"]
-    assert ctx.cache_hit is False
-    assert len(ctx.topic_briefs) == 1
-    assert ctx.topic_briefs[0].id == topic_orm.id
-    assert len(ctx.recent_turns) == 1
-    cache.cache_memory_hot_state.assert_awaited_once()
-    vector_store.search_memory_for_read.assert_not_awaited()
-    pruner.prune.assert_not_awaited()
+    assert ctx.topic_count == 1
+    assert ctx.primary_topic is not None
+    assert ctx.primary_topic.id == topic_orm.id
+    assert len(ctx.primary_topic.uncompacted_turns) == 1
+    assert ctx.topic_shift_suspected is False
+    vector_store.search_topics_for_read.assert_not_awaited()
+    pruner.prune_topics.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_working_route_excludes_recent_turns_hydrates_stale_topic_and_prunes() -> None:
+async def test_working_route_multi_topic_runs_dynamic_topic_rag_and_hydrates_uncompacted_turns() -> None:
     user_id = uuid4()
     conv_id = uuid4()
-    topic_id = uuid4()
-    recent_turn_id = str(uuid4())
-    older_turn_id = str(uuid4())
+    topic_a_id = uuid4()
+    topic_b_id = uuid4()
 
     repo, vector_store, pruner, cache = _make_mocks()
-    recent_turn = MemoryTurnSummary(
-        turn_id=recent_turn_id,
-        turn_index=5,
-        summary="Recent turn 5",
-        user_query="Latest?",
-        assistant_answer="Done.",
-    )
-    cache.get_memory_recent_turns.return_value = [recent_turn.model_dump(mode="json")]
+    repo.count_conversation_topics.return_value = 2
 
-    # Qdrant returns a topic with an empty brief (needs PG hydration) + 1 recent duplicate + 1 older turn
-    qdrant_topic = TopicBrief(
-        id=topic_id,
-        conversation_id=conv_id,
-        title="PostgreSQL",
-        summary_brief="",
-        score=0.032,
-    )
-    qdrant_dup_recent = MemoryTurnPointer(turn_id=recent_turn_id, summary="Recent turn 5", score=0.04)
-    qdrant_older = MemoryTurnPointer(
-        turn_id=older_turn_id,
-        turn_index=2,
-        summary="Turn #2 set alembic head.",
-        topic_id=topic_id,
-        score=0.028,
-    )
-    vector_store.search_memory_for_read.return_value = (
-        [qdrant_topic],
-        [qdrant_dup_recent, qdrant_older],
-    )
-
-    hydrated_orm = _make_topic_orm(
-        topic_id=topic_id,
+    topic_a_orm = _make_topic_orm(
+        topic_id=topic_a_id,
         conv_id=conv_id,
-        title="PostgreSQL",
-        brief="Turn #2: Alembic head b856c50a4382 applied.",
+        title="PostgreSQL Migration",
+        brief="Turn #2: Alembic head b2d4e6f80912 applied.",
+        is_current_focus=False,
     )
-    repo.get_topics_by_ids.return_value = [hydrated_orm]
+    topic_b_orm = _make_topic_orm(
+        topic_id=topic_b_id,
+        conv_id=conv_id,
+        title="Redis Lock",
+        brief="Turn #4: Lock TTL 30s.",
+        is_current_focus=True,
+    )
+    uncomp_a = [
+        MemoryTurnSummary(
+            turn_id=str(uuid4()),
+            turn_index=3,
+            topic_id=topic_a_id,
+            user_query="Did we add ix_mem_turns_topic_uncompacted?",
+            assistant_answer="Yes, partial index on (topic_id, turn_index).",
+        )
+    ]
 
-    async def _pass_through_prune(query, candidate_topics, candidate_turns):
-        return candidate_topics, candidate_turns, True
+    qdrant_hit_a = TopicBrief(
+        id=topic_a_id,
+        conversation_id=conv_id,
+        title="PostgreSQL Migration",
+        summary_brief="",
+        score=0.035,
+    )
+    vector_store.search_topics_for_read.return_value = [qdrant_hit_a]
+    repo.get_topics_by_ids.return_value = [topic_a_orm]
+    repo.get_focus_topic.return_value = topic_b_orm
+    repo.get_uncompacted_turns_for_topic.return_value = uncomp_a
+    pruner.prune_topics.return_value = (
+        [
+            TopicBrief(
+                id=topic_a_id,
+                conversation_id=conv_id,
+                title=topic_a_orm.title,
+                summary_brief=topic_a_orm.summary_brief,
+                uncompacted_turns=uncomp_a,
+                score=0.92,
+            )
+        ],
+        False,
+    )
 
-    pruner.prune.side_effect = _pass_through_prune
-
-    # Test configurable repository injection (service pattern)
     graph = build_memory_read_graph(
         vector_store=vector_store,
         pruner=pruner,
@@ -216,7 +231,7 @@ async def test_working_route_excludes_recent_turns_hydrates_stale_topic_and_prun
             "request": MemoryReadRequest(
                 user_id=user_id,
                 conversation_id=conv_id,
-                query="Which alembic revision did we apply?",
+                query="Which alembic revision and index did we apply?",
                 route=PipelineRoute.SINGLE_STEP,
             )
         },
@@ -224,38 +239,38 @@ async def test_working_route_excludes_recent_turns_hydrates_stale_topic_and_prun
     )
 
     ctx = out["result"]
-    assert ctx.route == PipelineRoute.SINGLE_STEP
-    assert ctx.cache_hit is True
-    assert ctx.reranker_fallback_used is True
-    assert len(ctx.topic_briefs) == 1
-    assert "b856c50a4382" in ctx.topic_briefs[0].summary_brief
-    assert ctx.topic_briefs[0].score == pytest.approx(0.032)
-
-    # Recent turn was passed to Qdrant exclude_turn_ids and stripped from relevant_turns
-    vs_kwargs = vector_store.search_memory_for_read.call_args.kwargs
-    assert vs_kwargs["exclude_turn_ids"] == [recent_turn_id]
-    assert [p.turn_id for p in ctx.relevant_turns] == [older_turn_id]
+    assert ctx.topic_count == 2
+    assert ctx.primary_topic is not None
+    assert ctx.primary_topic.id == topic_a_id
+    assert "b2d4e6f80912" in ctx.primary_topic.summary_brief
+    assert len(ctx.primary_topic.uncompacted_turns) == 1
+    assert ctx.topic_shift_suspected is False
 
 
 @pytest.mark.asyncio
-async def test_working_route_brand_new_subject_and_qdrant_error_degrade_cleanly() -> None:
+async def test_multi_topic_unrelated_query_flags_topic_shift_while_short_confirmation_keeps_focus() -> None:
     user_id = uuid4()
     conv_id = uuid4()
-    repo, vector_store, pruner, cache = _make_mocks()
-
-    recent_turn = MemoryTurnSummary(
+    focus_orm = _make_topic_orm(conv_id=conv_id, title="Qdrant Setup", brief="Turn #1: RRF k=60.")
+    focus_turn = MemoryTurnSummary(
         turn_id=str(uuid4()),
-        turn_index=1,
-        summary="Talked about Qdrant.",
+        turn_index=2,
+        topic_id=focus_orm.id,
+        user_query="Should we enable sparse BM25?",
+        assistant_answer="Yes, please confirm.",
     )
-    cache.get_memory_recent_turns.return_value = [recent_turn.model_dump(mode="json")]
 
-    # Case 1: Pruner rejects all candidates on unrelated brand-new subject -> 0 briefs, 0 pointers
-    vector_store.search_memory_for_read.return_value = (
-        [TopicBrief(id=uuid4(), conversation_id=conv_id, title="Qdrant", summary_brief="Vector DB.")],
-        [MemoryTurnPointer(turn_id=str(uuid4()), summary="Qdrant setup.")],
-    )
-    pruner.prune.return_value = ([], [], False)
+    repo, vector_store, pruner, cache = _make_mocks()
+    repo.count_conversation_topics.return_value = 3
+    repo.get_focus_topic.return_value = focus_orm
+    repo.get_uncompacted_turns_for_topic.return_value = [focus_turn]
+    repo.get_recent_active_turns.return_value = [focus_turn]
+    vector_store.search_topics_for_read.return_value = [
+        TopicBrief(id=focus_orm.id, conversation_id=conv_id, title="Qdrant Setup", summary_brief="RRF")
+    ]
+    repo.get_topics_by_ids.return_value = [focus_orm]
+    # Pruner drops all topics (low similarity!)
+    pruner.prune_topics.return_value = ([], False)
 
     graph = build_memory_read_graph(
         repository=repo,
@@ -263,34 +278,37 @@ async def test_working_route_brand_new_subject_and_qdrant_error_degrade_cleanly(
         pruner=pruner,
         cache_utils=cache,
     )
-    out = await graph.ainvoke(
+
+    # Case 1: Brand-new unrelated query -> keeps focus topic for continuity AND sets topic_shift_suspected=True
+    # so the model can autonomously answer the new topic or offer to connect/expand!
+    out_shift = await graph.ainvoke(
         {
             "request": MemoryReadRequest(
                 user_id=user_id,
                 conversation_id=conv_id,
-                query="How do I bake sourdough bread?",
+                query="How do I bake sourdough bread with a Dutch oven?",
                 route=PipelineRoute.AGENTIC,
             )
         }
     )
-    ctx = out["result"]
-    assert ctx.topic_briefs == []
-    assert ctx.relevant_turns == []
-    assert len(ctx.recent_turns) == 1
+    ctx_shift = out_shift["result"]
+    assert ctx_shift.primary_topic is not None
+    assert ctx_shift.primary_topic.id == focus_orm.id
+    assert ctx_shift.topic_shift_suspected is True
+    assert len(ctx_shift.recent_turns) == 1
 
-    # Case 2: Qdrant raises RuntimeError -> graceful degradation with recent turns preserved
-    vector_store.search_memory_for_read.side_effect = RuntimeError("qdrant unavailable")
-    out_degraded = await graph.ainvoke(
+    # Case 2: Short referential confirmation ("I approved!") -> attaches focus topic, NOT a shift!
+    out_confirm = await graph.ainvoke(
         {
             "request": MemoryReadRequest(
                 user_id=user_id,
                 conversation_id=conv_id,
-                query="Check Qdrant status",
-                route=PipelineRoute.MULTI_STEP,
+                query="I approved!",
+                route=PipelineRoute.SINGLE_STEP,
             )
         }
     )
-    ctx_degraded = out_degraded["result"]
-    assert ctx_degraded.topic_briefs == []
-    assert ctx_degraded.relevant_turns == []
-    assert len(ctx_degraded.recent_turns) == 1
+    ctx_confirm = out_confirm["result"]
+    assert ctx_confirm.primary_topic is not None
+    assert ctx_confirm.primary_topic.id == focus_orm.id
+    assert ctx_confirm.topic_shift_suspected is False

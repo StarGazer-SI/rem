@@ -8,22 +8,25 @@ from loguru import logger
 from core.runtime_config import get_runtime_config
 from modules.model_memory.personal_chat.model import ConversationTopic
 from modules.model_memory.personal_chat.repository import (
-    CompactedTurnInsert,
     PersonalMemoryRepository,
-    UncompactedTurnRecord,
+    RawTurnInsert,
 )
 from modules.model_memory.personal_chat.schema import (
     DriftHint,
+    DriftHintDecision,
     MemoryTurnSummary,
     MemoryWriteRequest,
     MemoryWriteResult,
+    OutboxOp,
     SummarizerInput,
-    SummarizerOutput,
     TopicAction,
     TopicBrief,
     TopicCandidate,
-    TopicStructuredFacts,
+    TopicRouterInput,
+    TopicRouterOutput,
+    TurnActionTrace,
     TurnToSummarize,
+    TurnToolAction,
 )
 from modules.model_memory.personal_chat.summarizer import MemorySummarizerEngine
 from modules.model_memory.personal_chat.topic_drift import TopicDriftEngine
@@ -33,60 +36,49 @@ from utils.tokenizer import count_tokens
 
 
 class MemoryWriteState(TypedDict, total=False):
-    """Typed state flowing through the compiled Memory Write LangGraph."""
+    """Typed state flowing through the compiled Topic Bucket v2 Memory Write LangGraph."""
 
     request: MemoryWriteRequest
-    route_decision: Literal["already_recorded", "below_threshold", "trigger_compaction"]
-    uncompacted_turns: list[UncompactedTurnRecord]
-    batch_to_compact: list[UncompactedTurnRecord]
-    focus_topic: TopicBrief | None
-    focus_similarity: float | None
-    uncompacted_tokens: int
-    trigger_reason: str | None
+    route_decision: Literal["already_recorded", "route_turn"]
+    turn_text: str
+    turn_tokens: int
+    action_trace_dict: dict[str, Any]
+    action_note: str | None
+    previous_turn_preview: str | None
     candidate_topics: list[TopicCandidate]
     drift_hint: DriftHint
-    summarizer_output: SummarizerOutput
+    routing_output: TopicRouterOutput
+    topic_routed_via_llm: bool
     dedup_converted_to_upsert: bool
+    persisted_turn_id: UUID
     persisted_topic: TopicBrief
-    persisted_secondary_topic: TopicBrief | None
-    persisted_turns: list[MemoryTurnSummary]
+    uncompacted_turns: list[MemoryTurnSummary]
+    needs_compaction: bool
+    compacted_turn_ids: list[UUID]
     cold_archived_topic_ids: list[UUID]
     result: MemoryWriteResult
 
 
-def _topic_orm_to_brief(topic: ConversationTopic) -> TopicBrief:
-    raw_facts = topic.structured_facts if isinstance(topic.structured_facts, dict) else {}
+def _topic_orm_to_brief(
+    topic: ConversationTopic,
+    *,
+    uncompacted_turns: list[MemoryTurnSummary] | None = None,
+) -> TopicBrief:
     return TopicBrief(
         id=topic.id,
         conversation_id=topic.conversation_id,
         title=topic.title,
         summary_brief=topic.summary_brief or "",
-        structured_facts=TopicStructuredFacts.model_validate(raw_facts),
         turn_count=topic.turn_count,
+        uncompacted_token_est=topic.uncompacted_token_est,
         last_turn_index=topic.last_turn_index,
         is_active=topic.is_active,
         is_current_focus=topic.is_current_focus,
+        needs_recompaction=topic.needs_recompaction,
         version=topic.version,
+        qdrant_synced_version=topic.qdrant_synced_version,
         last_touched_at=topic.last_touched_at,
-    )
-
-
-def _topic_orm_to_candidate(
-    topic: ConversationTopic,
-    *,
-    similarity_score: float,
-) -> TopicCandidate:
-    raw_facts = topic.structured_facts if isinstance(topic.structured_facts, dict) else {}
-    clamped = max(0.0, min(1.0, float(similarity_score)))
-    return TopicCandidate(
-        topic_id=topic.id,
-        title=topic.title,
-        summary_brief=topic.summary_brief or "",
-        structured_facts=TopicStructuredFacts.model_validate(raw_facts),
-        is_current_focus=topic.is_current_focus,
-        similarity_score=clamped,
-        turn_count=topic.turn_count,
-        version=topic.version,
+        uncompacted_turns=list(uncompacted_turns or []),
     )
 
 
@@ -104,15 +96,51 @@ def _resolve_repository(
     return repo
 
 
-def _format_turn_text(
-    turn: UncompactedTurnRecord,
-    *,
-    tool_summary: str | None = None,
-) -> str:
-    parts = [f"User: {turn.user_query}", f"Assistant: {turn.assistant_answer}"]
-    if tool_summary:
-        parts.append(f"Tools: {tool_summary}")
+def _resolve_action_trace(req: MemoryWriteRequest) -> tuple[dict[str, Any], str | None]:
+    trace = req.action_trace
+    if trace is None and (req.route_used or req.tool_summary):
+        tools: list[TurnToolAction] = []
+        if req.tool_summary and req.tool_summary.strip():
+            tools.append(
+                TurnToolAction(
+                    tool="workspace_action",
+                    note=req.tool_summary.strip()[:240],
+                    ok=True,
+                )
+            )
+        trace = TurnActionTrace(route=req.route_used, tools=tools)
+    elif trace is not None and req.route_used and not trace.route:
+        trace = trace.model_copy(update={"route": req.route_used})
+
+    if trace is None:
+        return {}, None
+    note = trace.to_compact_note().strip() or None
+    return trace.model_dump(mode="json"), note
+
+
+def _format_turn_text(user_query: str, assistant_answer: str, action_note: str | None) -> str:
+    parts = [f"User: {user_query}", f"Assistant: {assistant_answer}"]
+    if action_note:
+        parts.append(f"Actions: {action_note}")
     return "\n".join(parts)
+
+
+def _build_uncompacted_preview(turns: list[MemoryTurnSummary], *, max_chars: int = 1600) -> str:
+    """Compact excerpt of a topic's uncompacted raw turns for Turn-1 Qdrant topic searchability."""
+    if not turns:
+        return ""
+    lines: list[str] = []
+    for t in turns[-6:]:
+        q = " ".join((t.user_query or "").split())[:180]
+        a = " ".join((t.assistant_answer or "").split())[:200]
+        lines.append(f"Turn #{t.turn_index}: {q} -> {a}")
+    return "\n".join(lines)[:max_chars]
+
+
+def _derive_initial_title(query: str) -> str:
+    words = (query or "").strip().split()
+    title = " ".join(words[:7]).strip(" ?!.,;:")
+    return title[:80] if title else "General Discussion"
 
 
 def build_memory_write_graph(
@@ -122,35 +150,28 @@ def build_memory_write_graph(
     drift_engine: TopicDriftEngine | None = None,
     summarizer: MemorySummarizerEngine | None = None,
     cache_utils: MaintainCacheKeyUtils | None = None,
-    max_uncompacted_batch: int | None = None,
-    max_brief_tokens: int | None = None,
 ):
-    """Build and compile the background batch-compaction Memory Write LangGraph ``StateGraph``.
+    """Build and compile the Topic Bucket v2 Memory Write LangGraph ``StateGraph``.
 
-    Compaction triggers ONLY when:
-    1. Combined uncompacted active-branch turns reach ``request.compaction_token_threshold`` (600), OR
-    2. Latest turn's dense cosine similarity to the current focus topic drops below
-       ``request.drift_flush_threshold`` (0.55).
+    Lifecycle per completed turn:
+    1. Idempotency check (`assistant_message_id` uniqueness).
+    2. Semantic per-topic routing:
+       - 0 existing topics -> create initial Topic Bucket immediately.
+       - Hysteresis match (Focus >= 0.78 or Older >= 0.72 + margin) -> attach (0 LLM calls).
+       - Ambiguous / short confirmation ("I approved!", "ok fine") -> Option B async Topic
+         Router LLM with previous-turn context + semantic dedup (>= 0.85) BEFORE creation!
+    3. Persist raw `MemoryTurn` row (`is_compacted=False`, `topic_id`, `action_trace`,
+       `token_count`) + update target topic + cold-archive stale topics + enqueue outbox.
+    4. Per-topic compaction triggers ONLY when THAT topic's uncompacted raw turns reach
+       `compaction_token_threshold` (4,000 tokens) or spam safety cap / `needs_recompaction`.
+    5. Drain transactional outbox to Qdrant + refresh Redis hot cache & `inspect_prev_turns`.
     """
-    m_cfg = get_runtime_config().memory_config
-    max_uncompacted_batch = (
-        max_uncompacted_batch
-        if max_uncompacted_batch is not None
-        else m_cfg.max_uncompacted_batch
-    )
-    max_brief_tokens = (
-        max_brief_tokens
-        if max_brief_tokens is not None
-        else m_cfg.default_max_brief_tokens
-    )
     eff_vector_store = vector_store or PersonalMemoryVectorStore()
-    eff_drift = drift_engine or TopicDriftEngine(
-        default_max_brief_tokens=max_brief_tokens
-    )
+    eff_drift = drift_engine or TopicDriftEngine()
     eff_summarizer = summarizer or MemorySummarizerEngine()
     eff_cache = cache_utils or MaintainCacheKeyUtils()
 
-    async def check_idempotency_and_trigger(
+    async def check_idempotency_and_prepare(
         state: MemoryWriteState,
         config: RunnableConfig | None = None,
     ) -> dict[str, Any]:
@@ -170,179 +191,76 @@ def build_memory_write_graph(
                 ),
             }
 
-        uncompacted = list(
-            await repo.get_uncompacted_turns(
-                owner_user_id=req.user_id,
-                conversation_id=req.conversation_id,
-                max_turns=max_uncompacted_batch,
-            )
-        )
-        known_asst_ids = {t.assistant_message_id for t in uncompacted}
-        if req.assistant_message_id not in known_asst_ids:
-            uncompacted.append(
-                UncompactedTurnRecord(
-                    turn_index=req.turn_index,
-                    user_message_id=req.user_message_id,
-                    assistant_message_id=req.assistant_message_id,
-                    user_query=req.user_query,
-                    assistant_answer=req.assistant_answer,
-                )
-            )
-        uncompacted.sort(key=lambda t: t.turn_index)
-        uncompacted = uncompacted[-max_uncompacted_batch:]
+        action_trace_dict, action_note = _resolve_action_trace(req)
+        turn_text = _format_turn_text(req.user_query, req.assistant_answer, action_note)
+        turn_tokens = max(1, count_tokens(turn_text))
 
-        total_tokens = sum(
-            count_tokens(
-                _format_turn_text(
-                    turn,
-                    tool_summary=(
-                        req.tool_summary
-                        if turn.assistant_message_id == req.assistant_message_id
-                        else None
-                    ),
-                )
-            )
-            for turn in uncompacted
+        # Load the single most recent prior turn so Option B can disambiguate "ok fine" / "I approved!"
+        prior_turns = await repo.get_recent_active_turns(
+            owner_user_id=req.user_id,
+            conversation_id=req.conversation_id,
+            limit=1,
         )
+        previous_preview: str | None = None
+        if prior_turns:
+            prev = prior_turns[-1]
+            pq = " ".join((prev.user_query or "").split())[:220]
+            pa = " ".join((prev.assistant_answer or "").split())[:320]
+            previous_preview = f"Turn #{prev.turn_index} | User: {pq} | Assistant: {pa}"
+
+        return {
+            "route_decision": "route_turn",
+            "turn_text": turn_text,
+            "turn_tokens": turn_tokens,
+            "action_trace_dict": action_trace_dict,
+            "action_note": action_note,
+            "previous_turn_preview": previous_preview,
+        }
+
+    def route_after_check(
+        state: MemoryWriteState,
+    ) -> Literal["already_recorded", "route_turn"]:
+        return state["route_decision"]
+
+    async def route_turn_to_topic(
+        state: MemoryWriteState,
+        config: RunnableConfig | None = None,
+    ) -> dict[str, Any]:
+        req = state["request"]
+        repo = _resolve_repository(config, repository)
+        turn_text = state["turn_text"]
 
         focus_orm = await repo.get_focus_topic(
             owner_user_id=req.user_id,
             conversation_id=req.conversation_id,
         )
-        focus_brief = _topic_orm_to_brief(focus_orm) if focus_orm is not None else None
 
-        if total_tokens >= req.compaction_token_threshold:
+        # First turn in conversation -> create initial Topic Bucket immediately (0 LLM calls)
+        if focus_orm is None:
             return {
-                "route_decision": "trigger_compaction",
-                "uncompacted_turns": uncompacted,
-                "batch_to_compact": uncompacted,
-                "focus_topic": focus_brief,
-                "focus_similarity": None,
-                "uncompacted_tokens": total_tokens,
-                "trigger_reason": "token_threshold",
+                "candidate_topics": [],
+                "routing_output": TopicRouterOutput(
+                    topic_action=TopicAction.CREATE_NEW,
+                    target_topic_id=None,
+                    topic_title=_derive_initial_title(req.user_query),
+                    reason="Initial topic bucket for conversation.",
+                ),
+                "topic_routed_via_llm": False,
+                "dedup_converted_to_upsert": False,
             }
 
-        # Secondary trigger: embedding similarity drift vs current focus topic (< 0.55)
-        focus_similarity: float | None = None
-        if focus_brief is not None:
-            latest_turn = uncompacted[-1]
-            latest_text = _format_turn_text(
-                latest_turn,
-                tool_summary=(
-                    req.tool_summary
-                    if latest_turn.assistant_message_id == req.assistant_message_id
-                    else None
-                ),
-            )
-            try:
-                topic_hits = await eff_vector_store.search_topic_candidates(
-                    user_id=req.user_id,
-                    conversation_id=req.conversation_id,
-                    text=latest_text,
-                    limit=4,
-                )
-            except Exception as exc:
-                logger.warning(
-                    "Drift-flush Qdrant check failed for conversation={} ({}: {}); "
-                    "deferring compaction.",
-                    req.conversation_id,
-                    type(exc).__name__,
-                    exc,
-                )
-                topic_hits = []
-
-            if topic_hits:
-                focus_similarity = next(
-                    (score for tid, score in topic_hits if tid == focus_brief.id),
-                    0.0,
-                )
-                if focus_similarity < req.drift_flush_threshold:
-                    # Flush prior uncompacted turns cleanly into the old topic before the
-                    # drifted turn starts a new topic; if only this 1 turn is pending, compact it.
-                    batch = uncompacted[:-1] if len(uncompacted) > 1 else uncompacted
-                    return {
-                        "route_decision": "trigger_compaction",
-                        "uncompacted_turns": uncompacted,
-                        "batch_to_compact": batch,
-                        "focus_topic": focus_brief,
-                        "focus_similarity": focus_similarity,
-                        "uncompacted_tokens": total_tokens,
-                        "trigger_reason": "drift_flush",
-                    }
-
-        return {
-            "route_decision": "below_threshold",
-            "uncompacted_turns": uncompacted,
-            "focus_topic": focus_brief,
-            "focus_similarity": focus_similarity,
-            "uncompacted_tokens": total_tokens,
-            "trigger_reason": None,
-        }
-
-    def route_after_check(
-        state: MemoryWriteState,
-    ) -> Literal["already_recorded", "below_threshold", "trigger_compaction"]:
-        return state["route_decision"]
-
-    async def refresh_hot_buffer_only(
-        state: MemoryWriteState,
-        config: RunnableConfig | None = None,
-    ) -> dict[str, Any]:
-        req = state["request"]
-        repo = _resolve_repository(config, repository)
-        focus_brief = state.get("focus_topic")
-
-        recent_turns = await repo.get_recent_active_turns(
-            owner_user_id=req.user_id,
-            conversation_id=req.conversation_id,
-            limit=3,
-        )
-        await eff_cache.cache_memory_hot_state(
-            conversation_id=req.conversation_id,
-            focus_topic_payload=(
-                focus_brief.model_dump(mode="json") if focus_brief else None
-            ),
-            recent_turns_payload=[t.model_dump(mode="json") for t in recent_turns],
-        )
-        return {
-            "result": MemoryWriteResult(
-                skipped=False,
-                compaction_triggered=False,
-            )
-        }
-
-    async def fetch_topic_candidates(
-        state: MemoryWriteState,
-        config: RunnableConfig | None = None,
-    ) -> dict[str, Any]:
-        req = state["request"]
-        repo = _resolve_repository(config, repository)
-        batch = state["batch_to_compact"]
-        focus_brief = state.get("focus_topic")
-
-        batch_text = "\n\n".join(
-            _format_turn_text(
-                turn,
-                tool_summary=(
-                    req.tool_summary
-                    if turn.assistant_message_id == req.assistant_message_id
-                    else None
-                ),
-            )
-            for turn in batch
-        )
-
+        # Cosine search existing Topic Buckets in Qdrant
         try:
             qdrant_hits = await eff_vector_store.search_topic_candidates(
                 user_id=req.user_id,
                 conversation_id=req.conversation_id,
-                text=batch_text,
+                text=turn_text,
                 limit=4,
             )
         except Exception as exc:
             logger.warning(
-                "Topic candidate cosine search failed for conversation={} ({}: {}); "
-                "falling back to focus topic only.",
+                "Qdrant cosine topic search failed for conv={} ({}: {}); "
+                "using focus topic candidate only.",
                 req.conversation_id,
                 type(exc).__name__,
                 exc,
@@ -350,388 +268,478 @@ def build_memory_write_graph(
             qdrant_hits = []
 
         sim_by_id: dict[UUID, float] = {tid: score for tid, score in qdrant_hits}
-        ordered_ids: list[UUID] = []
-
-        if focus_brief is not None:
-            ordered_ids.append(focus_brief.id)
+        ordered_ids: list[UUID] = [focus_orm.id]
         for tid, _ in qdrant_hits:
             if tid not in ordered_ids and len(ordered_ids) < 4:
                 ordered_ids.append(tid)
 
-        hydrated = (
-            await repo.get_topics_by_ids(
-                owner_user_id=req.user_id,
-                conversation_id=req.conversation_id,
-                topic_ids=ordered_ids,
-            )
-            if ordered_ids
-            else []
-        )
-        candidates = [
-            _topic_orm_to_candidate(
-                topic_row,
-                similarity_score=sim_by_id.get(topic_row.id, 0.0),
-            )
-            for topic_row in hydrated
-        ]
-        return {"candidate_topics": candidates}
-
-    def evaluate_drift(state: MemoryWriteState) -> dict[str, Any]:
-        candidates = state.get("candidate_topics") or []
-        hint = eff_drift.evaluate_drift(candidates)
-        return {"drift_hint": hint}
-
-    async def summarize_batch(state: MemoryWriteState) -> dict[str, Any]:
-        req = state["request"]
-        batch = state["batch_to_compact"]
-        candidates = state.get("candidate_topics") or []
-        drift_hint = state["drift_hint"]
-
-        turns_input = [
-            TurnToSummarize(
-                turn_index=turn.turn_index,
-                user_query=(turn.user_query or "").strip() or "(no user query)",
-                assistant_answer=(turn.assistant_answer or "").strip()
-                or "(no assistant answer)",
-                tool_summary=(
-                    req.tool_summary
-                    if turn.assistant_message_id == req.assistant_message_id
-                    else None
-                ),
-            )
-            for turn in batch
-        ]
-        summarizer_input = SummarizerInput(
-            turns=turns_input,
-            candidate_topics=candidates,
-            drift_hint=drift_hint,
-            max_brief_tokens=max_brief_tokens,
-        )
-        output = await eff_summarizer.summarize(summarizer_input)
-
-        capped_brief = eff_drift.enforce_brief_budget(
-            output.updated_summary_brief,
-            max_tokens=max_brief_tokens,
-        )
-        if capped_brief and capped_brief != output.updated_summary_brief:
-            output = output.model_copy(update={"updated_summary_brief": capped_brief})
-
-        return {
-            "summarizer_output": output,
-            "dedup_converted_to_upsert": False,
-        }
-
-    def route_after_summarize(
-        state: MemoryWriteState,
-    ) -> Literal["dedup", "commit"]:
-        output = state["summarizer_output"]
-        if output.topic_action == TopicAction.CREATE_NEW:
-            return "dedup"
-        return "commit"
-
-    async def semantic_dedup(
-        state: MemoryWriteState,
-        config: RunnableConfig | None = None,
-    ) -> dict[str, Any]:
-        req = state["request"]
-        repo = _resolve_repository(config, repository)
-        output = state["summarizer_output"]
-        candidates = list(state.get("candidate_topics") or [])
-
-        proposal_text = f"{output.topic_title}\n{output.updated_summary_brief}".strip()
-        try:
-            nearest_hits = await eff_vector_store.search_topic_candidates(
-                user_id=req.user_id,
-                conversation_id=req.conversation_id,
-                text=proposal_text,
-                limit=1,
-            )
-        except Exception as exc:
-            logger.warning(
-                "Semantic dedup search failed for conversation={} ({}: {}); "
-                "proceeding with CREATE_NEW.",
-                req.conversation_id,
-                type(exc).__name__,
-                exc,
-            )
-            nearest_hits = []
-
-        if not nearest_hits:
-            return {
-                "summarizer_output": output,
-                "dedup_converted_to_upsert": False,
-            }
-
-        nearest_id, nearest_score = nearest_hits[0]
-        hydrated = await repo.get_topics_by_ids(
+        hydrated_rows = await repo.get_topics_by_ids(
             owner_user_id=req.user_id,
             conversation_id=req.conversation_id,
-            topic_ids=[nearest_id],
+            topic_ids=ordered_ids,
         )
-        if not hydrated:
+
+        candidates: list[TopicCandidate] = []
+        for row in hydrated_rows:
+            preview = ""
+            if not (row.summary_brief or "").strip():
+                raw_turns = await repo.get_uncompacted_turns_for_topic(
+                    owner_user_id=req.user_id,
+                    conversation_id=req.conversation_id,
+                    topic_id=row.id,
+                    max_turns=4,
+                )
+                preview = _build_uncompacted_preview(raw_turns, max_chars=500)
+            candidates.append(
+                TopicCandidate(
+                    topic_id=row.id,
+                    title=row.title,
+                    summary_brief=row.summary_brief or "",
+                    uncompacted_preview=preview,
+                    is_current_focus=row.is_current_focus,
+                    similarity_score=sim_by_id.get(row.id, 0.0),
+                    turn_count=row.turn_count,
+                    version=row.version,
+                )
+            )
+
+        drift_hint = eff_drift.evaluate_drift(candidates)
+
+        # Fast path: high-confidence hysteresis match (0 LLM calls!)
+        if (
+            drift_hint.decision == DriftHintDecision.UPSERT_ACTIVE
+            and drift_hint.recommended_topic_id is not None
+        ):
+            target = next(c for c in candidates if c.topic_id == drift_hint.recommended_topic_id)
             return {
-                "summarizer_output": output,
+                "candidate_topics": candidates,
+                "drift_hint": drift_hint,
+                "routing_output": TopicRouterOutput(
+                    topic_action=TopicAction.UPSERT_ACTIVE,
+                    target_topic_id=target.topic_id,
+                    topic_title=target.title,
+                    reason=drift_hint.reason,
+                ),
+                "topic_routed_via_llm": False,
                 "dedup_converted_to_upsert": False,
             }
 
-        nearest_candidate = _topic_orm_to_candidate(
-            hydrated[0],
-            similarity_score=nearest_score,
-        )
-        resolved_output, converted = eff_drift.resolve_dedup(output, nearest_candidate)
+        if (
+            drift_hint.decision == DriftHintDecision.UPSERT_EXISTING
+            and drift_hint.recommended_topic_id is not None
+        ):
+            target = next(c for c in candidates if c.topic_id == drift_hint.recommended_topic_id)
+            return {
+                "candidate_topics": candidates,
+                "drift_hint": drift_hint,
+                "routing_output": TopicRouterOutput(
+                    topic_action=TopicAction.UPSERT_EXISTING,
+                    target_topic_id=target.topic_id,
+                    topic_title=target.title,
+                    reason=drift_hint.reason,
+                ),
+                "topic_routed_via_llm": False,
+                "dedup_converted_to_upsert": False,
+            }
 
-        if converted and all(c.topic_id != nearest_candidate.topic_id for c in candidates):
-            candidates.append(nearest_candidate)
+        # Option B: Ambiguous similarity / short confirmation -> async background Topic Router LLM
+        router_output = await eff_summarizer.route_turn(
+            TopicRouterInput(
+                turn_index=req.turn_index,
+                user_query=req.user_query,
+                assistant_answer=req.assistant_answer,
+                action_note=state.get("action_note"),
+                previous_turn_preview=state.get("previous_turn_preview"),
+                candidate_topics=candidates,
+                drift_hint=drift_hint,
+            )
+        )
+
+        # Semantic dedup BEFORE bucket creation (fixes BUG-01 cleanly: never overwrites briefs!)
+        dedup_converted = False
+        if router_output.topic_action == TopicAction.CREATE_NEW:
+            proposal_text = f"{router_output.topic_title}\n{req.user_query[:300]}".strip()
+            try:
+                dedup_hits = await eff_vector_store.search_topic_candidates(
+                    user_id=req.user_id,
+                    conversation_id=req.conversation_id,
+                    text=proposal_text,
+                    limit=1,
+                )
+            except Exception:
+                dedup_hits = []
+
+            if dedup_hits:
+                nearest_id, nearest_score = dedup_hits[0]
+                nearest_rows = await repo.get_topics_by_ids(
+                    owner_user_id=req.user_id,
+                    conversation_id=req.conversation_id,
+                    topic_ids=[nearest_id],
+                )
+                if nearest_rows:
+                    nr = nearest_rows[0]
+                    nearest_cand = TopicCandidate(
+                        topic_id=nr.id,
+                        title=nr.title,
+                        summary_brief=nr.summary_brief or "",
+                        is_current_focus=nr.is_current_focus,
+                        similarity_score=nearest_score,
+                        turn_count=nr.turn_count,
+                        version=nr.version,
+                    )
+                    router_output, dedup_converted = eff_drift.resolve_dedup_routing(
+                        router_output, nearest_cand
+                    )
+                    if dedup_converted and all(c.topic_id != nr.id for c in candidates):
+                        candidates.append(nearest_cand)
 
         return {
-            "summarizer_output": resolved_output,
-            "dedup_converted_to_upsert": converted,
             "candidate_topics": candidates,
+            "drift_hint": drift_hint,
+            "routing_output": router_output,
+            "topic_routed_via_llm": True,
+            "dedup_converted_to_upsert": dedup_converted,
         }
 
-    async def commit_postgres(
+    async def persist_turn_and_check_compaction(
         state: MemoryWriteState,
         config: RunnableConfig | None = None,
     ) -> dict[str, Any]:
         req = state["request"]
         repo = _resolve_repository(config, repository)
-        batch = state["batch_to_compact"]
-        output = state["summarizer_output"]
+        routing = state["routing_output"]
+        turn_tokens = int(state["turn_tokens"])
         candidates = state.get("candidate_topics") or []
 
         expected_version: int | None = None
-        if output.target_topic_id is not None:
+        if routing.target_topic_id is not None:
             for cand in candidates:
-                if cand.topic_id == output.target_topic_id:
+                if cand.topic_id == routing.target_topic_id:
                     expected_version = cand.version
                     break
 
-        latest_turn_index = max(turn.turn_index for turn in batch)
-        summaries_by_index = {
-            item.turn_index: item.summary for item in output.turn_summaries
-        }
-
         try:
-            topic_orm = await repo.upsert_topic_bucket(
-                owner_user_id=req.user_id,
-                conversation_id=req.conversation_id,
-                action=output.topic_action,
-                title=output.topic_title,
-                summary_brief=output.updated_summary_brief,
-                structured_facts=output.updated_structured_facts,
-                added_turn_count=len(batch),
-                latest_turn_index=latest_turn_index,
-                target_topic_id=output.target_topic_id,
-                expected_version=expected_version,
-            )
-
-            secondary_orm: ConversationTopic | None = None
-            if (
-                output.secondary_topic_id is not None
-                and output.secondary_topic_id != topic_orm.id
-                and output.secondary_bridge_note
-            ):
-                secondary_orm = await repo.append_secondary_bridge_note(
+            if routing.topic_action == TopicAction.CREATE_NEW or routing.target_topic_id is None:
+                topic_orm = await repo.create_topic_bucket(
                     owner_user_id=req.user_id,
                     conversation_id=req.conversation_id,
-                    topic_id=output.secondary_topic_id,
-                    note=output.secondary_bridge_note,
-                    turn_index=latest_turn_index,
+                    title=routing.topic_title,
+                    summary_brief="",
+                    initial_turn_index=req.turn_index,
+                    uncompacted_token_est=turn_tokens,
+                    set_focus=True,
+                )
+            else:
+                topic_orm = await repo.touch_topic_with_uncompacted_turn(
+                    owner_user_id=req.user_id,
+                    conversation_id=req.conversation_id,
+                    topic_id=routing.target_topic_id,
+                    added_tokens=turn_tokens,
+                    latest_turn_index=req.turn_index,
+                    set_focus=True,
+                    expected_version=expected_version,
                 )
 
-            inserts: list[CompactedTurnInsert] = []
-            for turn in batch:
-                tool_trace = (
-                    req.tool_summary
-                    if turn.assistant_message_id == req.assistant_message_id
-                    else None
-                )
-                turn_summary = summaries_by_index.get(
-                    turn.turn_index,
-                    f"Turn #{turn.turn_index}: {turn.user_query[:120]}",
-                )
-                inserts.append(
-                    CompactedTurnInsert(
-                        turn_index=turn.turn_index,
-                        user_message_id=turn.user_message_id,
-                        assistant_message_id=turn.assistant_message_id,
-                        summary=turn_summary,
-                        original_content_hash=eff_drift.compute_content_hash(
-                            user_query=turn.user_query,
-                            assistant_answer=turn.assistant_answer,
-                            tool_summary=tool_trace,
-                        ),
-                    )
-                )
-
-            inserted_rows = await repo.bulk_insert_compacted_turns(
+            turn_row = await repo.insert_raw_turn(
                 owner_user_id=req.user_id,
                 conversation_id=req.conversation_id,
-                turns=inserts,
-                primary_topic_id=topic_orm.id,
-                secondary_topic_id=(
-                    secondary_orm.id
-                    if secondary_orm is not None
-                    else output.secondary_topic_id
+                item=RawTurnInsert(
+                    turn_index=req.turn_index,
+                    topic_id=topic_orm.id,
+                    secondary_topic_id=routing.secondary_topic_id,
+                    user_message_id=req.user_message_id,
+                    assistant_message_id=req.assistant_message_id,
+                    token_count=turn_tokens,
+                    action_trace=state.get("action_trace_dict") or {},
+                    original_content_hash=eff_drift.compute_content_hash(
+                        user_query=req.user_query,
+                        assistant_answer=req.assistant_answer,
+                        action_note=state.get("action_note"),
+                    ),
                 ),
             )
 
             archived_ids = await repo.cold_archive_stale_topics(
                 owner_user_id=req.user_id,
                 conversation_id=req.conversation_id,
-                current_turn_index=latest_turn_index,
+                current_turn_index=req.turn_index,
                 turn_gap=req.cold_archive_turn_gap,
             )
 
+            uncompacted_turns = await repo.get_uncompacted_turns_for_topic(
+                owner_user_id=req.user_id,
+                conversation_id=req.conversation_id,
+                topic_id=topic_orm.id,
+                max_turns=max(req.max_uncompacted_turns, 40),
+            )
             await repo.db.commit()
         except Exception:
             await repo.db.rollback()
             raise
 
-        linked_topic_ids = [topic_orm.id]
-        if (
-            output.secondary_topic_id is not None
-            and output.secondary_topic_id != topic_orm.id
-        ):
-            linked_topic_ids.append(output.secondary_topic_id)
+        # Hydrate latest turn content if chat.messages wasn't joined (e.g. unit test without messages)
+        hydrated_uncompacted: list[MemoryTurnSummary] = []
+        for t in uncompacted_turns:
+            if t.turn_id == str(turn_row.id) and (not t.user_query or not t.assistant_answer):
+                hydrated_uncompacted.append(
+                    t.model_copy(
+                        update={
+                            "user_query": t.user_query or req.user_query,
+                            "assistant_answer": t.assistant_answer or req.assistant_answer,
+                        }
+                    )
+                )
+            else:
+                hydrated_uncompacted.append(t)
 
-        persisted_turns: list[MemoryTurnSummary] = []
-        for row, src_turn in zip(inserted_rows, batch):
-            persisted_turns.append(
-                MemoryTurnSummary(
-                    turn_id=str(row.id),
-                    turn_index=row.turn_index,
-                    summary=row.summary,
-                    user_query=src_turn.user_query,
-                    assistant_answer=src_turn.assistant_answer,
-                    user_message_id=row.user_message_id,
-                    assistant_message_id=row.assistant_message_id,
-                    topic_ids=list(linked_topic_ids),
-                    created_at=row.created_at,
+        uncompacted_tokens = sum(
+            t.token_count if t.token_count > 0 else count_tokens(
+                _format_turn_text(
+                    t.user_query or "",
+                    t.assistant_answer or "",
+                    t.action_trace.to_compact_note() if t.action_trace else None,
                 )
             )
+            for t in hydrated_uncompacted
+        )
+
+        # Per-topic compaction fires strictly at 4,000 tokens (or spam safety guard / branch rebuild)
+        needs_compaction = bool(
+            uncompacted_tokens >= req.compaction_token_threshold
+            or len(hydrated_uncompacted) >= req.max_uncompacted_turns
+            or (topic_orm.needs_recompaction and len(hydrated_uncompacted) >= 2)
+        )
 
         return {
-            "persisted_topic": _topic_orm_to_brief(topic_orm),
-            "persisted_secondary_topic": (
-                _topic_orm_to_brief(secondary_orm) if secondary_orm is not None else None
+            "persisted_turn_id": turn_row.id,
+            "persisted_topic": _topic_orm_to_brief(
+                topic_orm, uncompacted_turns=hydrated_uncompacted
             ),
-            "persisted_turns": persisted_turns,
+            "uncompacted_turns": hydrated_uncompacted,
+            "needs_compaction": needs_compaction,
+            "compacted_turn_ids": [],
             "cold_archived_topic_ids": archived_ids,
         }
 
-    async def sync_qdrant_and_redis(
+    def route_after_persist(
+        state: MemoryWriteState,
+    ) -> Literal["compact_topic", "sync_outbox"]:
+        return "compact_topic" if state.get("needs_compaction") else "sync_outbox"
+
+    async def compact_target_topic(
         state: MemoryWriteState,
         config: RunnableConfig | None = None,
     ) -> dict[str, Any]:
         req = state["request"]
         repo = _resolve_repository(config, repository)
-        output = state["summarizer_output"]
-        persisted_topic = state["persisted_topic"]
-        persisted_secondary = state.get("persisted_secondary_topic")
-        persisted_turns = state.get("persisted_turns") or []
-        archived_ids = state.get("cold_archived_topic_ids") or []
+        topic = state["persisted_topic"]
+        uncompacted = state.get("uncompacted_turns") or []
+        if not uncompacted:
+            return {"compacted_turn_ids": []}
 
-        # Sync vectors to per-user Qdrant collection (non-fatal if Qdrant transiently blips)
-        try:
-            await eff_vector_store.upsert_topic(req.user_id, persisted_topic)
-            if persisted_secondary is not None:
-                await eff_vector_store.upsert_topic(req.user_id, persisted_secondary)
-            if persisted_turns:
-                await eff_vector_store.upsert_turns(
-                    req.user_id,
-                    req.conversation_id,
-                    persisted_turns,
-                )
-        except Exception as exc:
-            logger.warning(
-                "Qdrant sync failed after Postgres commit for conversation={} ({}: {}).",
-                req.conversation_id,
-                type(exc).__name__,
-                exc,
+        m_cfg = get_runtime_config().memory_config
+        target_brief_tokens = max(500, int(m_cfg.default_max_brief_tokens))
+        hard_cap_tokens = max(target_brief_tokens + 500, 2000)
+
+        turns_input = [
+            TurnToSummarize(
+                turn_index=t.turn_index,
+                user_query=(t.user_query or "").strip() or "(no user query)",
+                assistant_answer=(t.assistant_answer or "").strip() or "(no assistant answer)",
+                action_note=(
+                    t.action_trace.to_compact_note()
+                    if t.action_trace and not t.action_trace.is_empty()
+                    else None
+                ),
             )
+            for t in uncompacted
+        ]
 
-        # Refresh Redis hot working memory + individual turn details (24h TTL)
+        compacted = await eff_summarizer.compact_topic(
+            SummarizerInput(
+                topic_id=topic.id,
+                topic_title=topic.title,
+                existing_summary_brief="" if topic.needs_recompaction else topic.summary_brief,
+                turns=turns_input,
+                max_brief_tokens=target_brief_tokens,
+                hard_cap_tokens=hard_cap_tokens,
+            )
+        )
+        capped_brief = eff_drift.enforce_brief_budget(
+            compacted.updated_summary_brief,
+            max_tokens=hard_cap_tokens,
+        )
+
+        compacted_ids = [UUID(t.turn_id) for t in uncompacted]
+        latest_idx = max(t.turn_index for t in uncompacted)
+
+        try:
+            updated_orm = await repo.apply_topic_compaction(
+                owner_user_id=req.user_id,
+                conversation_id=req.conversation_id,
+                topic_id=topic.id,
+                title=compacted.topic_title,
+                summary_brief=capped_brief,
+                compacted_turn_ids=compacted_ids,
+                latest_turn_index=latest_idx,
+                expected_version=topic.version,
+                rebuilt_full_brief=topic.needs_recompaction,
+            )
+            await repo.db.commit()
+        except Exception:
+            await repo.db.rollback()
+            raise
+
+        return {
+            "persisted_topic": _topic_orm_to_brief(updated_orm, uncompacted_turns=[]),
+            "uncompacted_turns": [],
+            "compacted_turn_ids": compacted_ids,
+        }
+
+    async def sync_outbox_and_redis(
+        state: MemoryWriteState,
+        config: RunnableConfig | None = None,
+    ) -> dict[str, Any]:
+        req = state["request"]
+        repo = _resolve_repository(config, repository)
+        persisted_topic = state["persisted_topic"]
+        uncompacted = state.get("uncompacted_turns") or []
+        compacted_ids = state.get("compacted_turn_ids") or []
+        routing = state["routing_output"]
+
+        # Best-effort immediate drain of transactional outbox for this conversation
+        pending_entries = await repo.list_pending_outbox(
+            conversation_id=req.conversation_id,
+            limit=30,
+        )
+        succeeded_ids: list[UUID] = []
+        failed_ids: list[UUID] = []
+
+        for entry in pending_entries:
+            try:
+                if entry.op == OutboxOp.DELETE_CONVERSATION.value:
+                    await eff_vector_store.delete_conversation_points(
+                        entry.owner_user_id,
+                        entry.conversation_id,
+                    )
+                elif entry.topic_id is not None:
+                    rows = await repo.get_topics_by_ids(
+                        owner_user_id=entry.owner_user_id,
+                        conversation_id=entry.conversation_id,
+                        topic_ids=[entry.topic_id],
+                    )
+                    if rows:
+                        row = rows[0]
+                        if entry.op == OutboxOp.UPDATE_TOPIC_FLAGS.value:
+                            await eff_vector_store.update_topic_flags(
+                                entry.owner_user_id,
+                                entry.conversation_id,
+                                row.id,
+                                is_active=row.is_active,
+                                is_current_focus=row.is_current_focus,
+                                version=row.version,
+                            )
+                        else:
+                            t_uncompacted = await repo.get_uncompacted_turns_for_topic(
+                                owner_user_id=entry.owner_user_id,
+                                conversation_id=entry.conversation_id,
+                                topic_id=row.id,
+                                max_turns=8,
+                            )
+                            brief_obj = _topic_orm_to_brief(row, uncompacted_turns=t_uncompacted)
+                            preview = _build_uncompacted_preview(t_uncompacted)
+                            await eff_vector_store.upsert_topic(
+                                entry.owner_user_id,
+                                brief_obj,
+                                uncompacted_preview=preview,
+                            )
+                        await repo.mark_topic_qdrant_synced(
+                            topic_id=row.id,
+                            synced_version=row.version,
+                        )
+                succeeded_ids.append(entry.id)
+            except Exception as exc:
+                logger.warning(
+                    "Outbox sync op={} topic={} failed ({}: {}); will retry automatically.",
+                    entry.op,
+                    entry.topic_id,
+                    type(exc).__name__,
+                    exc,
+                )
+                failed_ids.append(entry.id)
+
+        try:
+            if succeeded_ids:
+                await repo.delete_outbox_entries(succeeded_ids)
+            if failed_ids:
+                await repo.bump_outbox_attempts(failed_ids)
+            await repo.db.commit()
+        except Exception:
+            await repo.db.rollback()
+
+        # Refresh Redis hot cache (focus topic + recent turns + individual turn detail for inspect_prev_turns)
         recent_turns = await repo.get_recent_active_turns(
             owner_user_id=req.user_id,
             conversation_id=req.conversation_id,
             limit=3,
         )
+        turn_id = state["persisted_turn_id"]
+        latest_turn_payload = {
+            "turn_id": str(turn_id),
+            "turn_index": req.turn_index,
+            "user_query": req.user_query,
+            "assistant_answer": req.assistant_answer,
+            "action_trace": state.get("action_trace_dict") or None,
+        }
         await eff_cache.cache_memory_hot_state(
             conversation_id=req.conversation_id,
             focus_topic_payload=persisted_topic.model_dump(mode="json"),
             recent_turns_payload=[t.model_dump(mode="json") for t in recent_turns],
-        )
-        if persisted_turns:
-            await eff_cache.cache_memory_turn_details(
-                conversation_id=req.conversation_id,
-                turns=[t.model_dump(mode="json") for t in persisted_turns],
-            )
-
-        compacted_ids = [UUID(t.turn_id) for t in persisted_turns]
-        trigger_turn_id = next(
-            (
-                UUID(t.turn_id)
-                for t in persisted_turns
-                if t.assistant_message_id == req.assistant_message_id
-            ),
-            None,
+            turn_payload=latest_turn_payload,
         )
 
         return {
             "result": MemoryWriteResult(
                 skipped=False,
-                compaction_triggered=True,
-                turn_id=trigger_turn_id,
+                compaction_triggered=bool(compacted_ids),
+                turn_id=turn_id,
                 compacted_turn_ids=compacted_ids,
                 primary_topic_id=persisted_topic.id,
-                secondary_topic_id=(
-                    persisted_secondary.id
-                    if persisted_secondary is not None
-                    else output.secondary_topic_id
-                ),
-                topic_action_applied=output.topic_action,
-                dedup_converted_to_upsert=bool(
-                    state.get("dedup_converted_to_upsert", False)
-                ),
-                cold_archived_topic_ids=archived_ids,
+                secondary_topic_id=routing.secondary_topic_id,
+                topic_action_applied=routing.topic_action,
+                topic_routed_via_llm=bool(state.get("topic_routed_via_llm", False)),
+                dedup_converted_to_upsert=bool(state.get("dedup_converted_to_upsert", False)),
+                cold_archived_topic_ids=list(state.get("cold_archived_topic_ids") or []),
             )
         }
 
     graph = StateGraph(MemoryWriteState)
-    graph.add_node("check_idempotency_and_trigger", check_idempotency_and_trigger)
-    graph.add_node("refresh_hot_buffer_only", refresh_hot_buffer_only)
-    graph.add_node("fetch_topic_candidates", fetch_topic_candidates)
-    graph.add_node("evaluate_drift", evaluate_drift)
-    graph.add_node("summarize_batch", summarize_batch)
-    graph.add_node("semantic_dedup", semantic_dedup)
-    graph.add_node("commit_postgres", commit_postgres)
-    graph.add_node("sync_qdrant_and_redis", sync_qdrant_and_redis)
+    graph.add_node("check_idempotency_and_prepare", check_idempotency_and_prepare)
+    graph.add_node("route_turn_to_topic", route_turn_to_topic)
+    graph.add_node("persist_turn_and_check_compaction", persist_turn_and_check_compaction)
+    graph.add_node("compact_target_topic", compact_target_topic)
+    graph.add_node("sync_outbox_and_redis", sync_outbox_and_redis)
 
-    graph.add_edge(START, "check_idempotency_and_trigger")
+    graph.add_edge(START, "check_idempotency_and_prepare")
     graph.add_conditional_edges(
-        "check_idempotency_and_trigger",
+        "check_idempotency_and_prepare",
         route_after_check,
         {
             "already_recorded": END,
-            "below_threshold": "refresh_hot_buffer_only",
-            "trigger_compaction": "fetch_topic_candidates",
+            "route_turn": "route_turn_to_topic",
         },
     )
-    graph.add_edge("refresh_hot_buffer_only", END)
-    graph.add_edge("fetch_topic_candidates", "evaluate_drift")
-    graph.add_edge("evaluate_drift", "summarize_batch")
+    graph.add_edge("route_turn_to_topic", "persist_turn_and_check_compaction")
     graph.add_conditional_edges(
-        "summarize_batch",
-        route_after_summarize,
+        "persist_turn_and_check_compaction",
+        route_after_persist,
         {
-            "dedup": "semantic_dedup",
-            "commit": "commit_postgres",
+            "compact_topic": "compact_target_topic",
+            "sync_outbox": "sync_outbox_and_redis",
         },
     )
-    graph.add_edge("semantic_dedup", "commit_postgres")
-    graph.add_edge("commit_postgres", "sync_qdrant_and_redis")
-    graph.add_edge("sync_qdrant_and_redis", END)
+    graph.add_edge("compact_target_topic", "sync_outbox_and_redis")
+    graph.add_edge("sync_outbox_and_redis", END)
 
     return graph.compile()
 

@@ -4,11 +4,11 @@ from pathlib import Path
 from sqlalchemy.orm import configure_mappers
 
 from base.postgres_base import Base
+import modules.coworkspace.model  # noqa: F401
 import modules.mcp_server.model  # noqa: F401
 import modules.model_memory.personal_chat.model as memory_model
 import modules.personal_chat.agent.model  # noqa: F401
 import modules.personal_chat.chat.model  # noqa: F401
-import modules.coworkspace.model  # noqa: F401
 import modules.rag.ingestion_pipeline.model  # noqa: F401
 import modules.system.audit_trail.audit_trail_model  # noqa: F401
 import modules.system.authentication.auth_model  # noqa: F401
@@ -20,7 +20,7 @@ import modules.system.session.session_model  # noqa: F401
 EXPECTED_MEMORY_TABLES = {
     "memory.conversation_topics",
     "memory.memory_turns",
-    "memory.memory_turn_topics",
+    "memory.sync_outbox",
 }
 
 
@@ -30,6 +30,39 @@ def test_memory_mappers_and_tables_registered() -> None:
         key for key in Base.metadata.tables if key.startswith("memory.")
     }
     assert memory_tables == EXPECTED_MEMORY_TABLES
+    assert "memory.memory_turn_topics" not in Base.metadata.tables
+
+
+def test_topic_bucket_v2_columns_present_and_legacy_columns_removed() -> None:
+    topic_cols = set(memory_model.ConversationTopic.__table__.columns.keys())
+    assert {
+        "uncompacted_token_est",
+        "needs_recompaction",
+        "qdrant_synced_version",
+    }.issubset(topic_cols)
+    assert "structured_facts" not in topic_cols
+
+    turn_cols = set(memory_model.MemoryTurn.__table__.columns.keys())
+    assert {
+        "topic_id",
+        "secondary_topic_id",
+        "is_compacted",
+        "token_count",
+        "action_trace",
+    }.issubset(turn_cols)
+    assert "summary" not in turn_cols
+    assert "qdrant_point_id" not in turn_cols
+
+    outbox_cols = set(memory_model.MemorySyncOutbox.__table__.columns.keys())
+    assert {
+        "id",
+        "owner_user_id",
+        "conversation_id",
+        "topic_id",
+        "op",
+        "payload",
+        "attempts",
+    }.issubset(outbox_cols)
 
 
 def test_every_memory_foreign_key_has_backing_index_or_pk_or_uq() -> None:
@@ -56,7 +89,7 @@ def test_every_memory_foreign_key_has_backing_index_or_pk_or_uq() -> None:
             )
 
 
-def test_partial_unique_indexes_and_idempotency_constraints_exist() -> None:
+def test_partial_unique_and_composite_indexes_exist() -> None:
     topic_indexes = {
         idx.name: idx for idx in memory_model.ConversationTopic.__table__.indexes
     }
@@ -67,15 +100,18 @@ def test_partial_unique_indexes_and_idempotency_constraints_exist() -> None:
         focus_idx.dialect_options["postgresql"]["where"]
     )
 
-    link_indexes = {
-        idx.name: idx for idx in memory_model.MemoryTurnTopic.__table__.indexes
+    turn_indexes = {
+        idx.name: idx for idx in memory_model.MemoryTurn.__table__.indexes
     }
-    assert "ix_mem_turn_topics_primary" in link_indexes
-    primary_idx = link_indexes["ix_mem_turn_topics_primary"]
-    assert primary_idx.unique is True
-    assert "is_primary = true" in str(
-        primary_idx.dialect_options["postgresql"]["where"]
-    )
+    assert "ix_mem_turns_topic_uncompacted" in turn_indexes
+    uncomp_idx = turn_indexes["ix_mem_turns_topic_uncompacted"]
+    assert [c.name for c in uncomp_idx.columns] == [
+        "topic_id",
+        "is_active_branch",
+        "is_compacted",
+        "turn_index",
+    ]
+    assert "ix_mem_turns_secondary_topic" in turn_indexes
 
     turn_uqs = {
         c.name: [col.name for col in c.columns]
@@ -86,6 +122,12 @@ def test_partial_unique_indexes_and_idempotency_constraints_exist() -> None:
         "conversation_id",
         "assistant_message_id",
     ]
+
+    outbox_indexes = {
+        idx.name: idx for idx in memory_model.MemorySyncOutbox.__table__.indexes
+    }
+    assert "ix_mem_outbox_conv_created" in outbox_indexes
+    assert "ix_mem_outbox_created" in outbox_indexes
 
 
 def test_memory_cascade_and_set_null_foreign_key_rules() -> None:
@@ -102,29 +144,28 @@ def test_memory_cascade_and_set_null_foreign_key_rules() -> None:
     }
     assert turn_fks["conversation_id"] == ("chat.conversations.id", "CASCADE")
     assert turn_fks["owner_user_id"] == ("auth.users.id", "CASCADE")
+    assert turn_fks["topic_id"] == ("memory.conversation_topics.id", "SET NULL")
+    assert turn_fks["secondary_topic_id"] == ("memory.conversation_topics.id", "SET NULL")
     assert turn_fks["user_message_id"] == ("chat.messages.id", "SET NULL")
     assert turn_fks["assistant_message_id"] == ("chat.messages.id", "SET NULL")
 
-    link_fks = {
-        fk.parent.name: (fk.target_fullname, fk.ondelete)
-        for fk in memory_model.MemoryTurnTopic.__table__.foreign_keys
-    }
-    assert link_fks["turn_id"] == ("memory.memory_turns.id", "CASCADE")
-    assert link_fks["topic_id"] == ("memory.conversation_topics.id", "CASCADE")
 
+def test_memory_alembic_migrations_load_cleanly() -> None:
+    versions_dir = Path(__file__).resolve().parents[5] / "alembic" / "versions"
 
-def test_memory_alembic_migration_loads_cleanly() -> None:
-    migration_path = (
-        Path(__file__).resolve().parents[5]
-        / "alembic"
-        / "versions"
-        / "b856c50a4382_add_memory_topic_buckets_models.py"
-    )
-    spec = importlib.util.spec_from_file_location("memory_migration", migration_path)
-    assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    assert module.revision == "b856c50a4382"
-    assert module.down_revision == "7d15dd5e5111"
-    assert callable(module.upgrade)
-    assert callable(module.downgrade)
+    v1_path = versions_dir / "b856c50a4382_add_memory_topic_buckets_models.py"
+    spec_v1 = importlib.util.spec_from_file_location("memory_migration_v1", v1_path)
+    assert spec_v1 is not None and spec_v1.loader is not None
+    mod_v1 = importlib.util.module_from_spec(spec_v1)
+    spec_v1.loader.exec_module(mod_v1)
+    assert mod_v1.revision == "b856c50a4382"
+    assert callable(mod_v1.upgrade) and callable(mod_v1.downgrade)
+
+    v2_path = versions_dir / "b2d4e6f80912_topic_bucket_v2_memory_architecture.py"
+    spec_v2 = importlib.util.spec_from_file_location("memory_migration_v2", v2_path)
+    assert spec_v2 is not None and spec_v2.loader is not None
+    mod_v2 = importlib.util.module_from_spec(spec_v2)
+    spec_v2.loader.exec_module(mod_v2)
+    assert mod_v2.revision == "b2d4e6f80912"
+    assert mod_v2.down_revision == "a1c2e3f4b506"
+    assert callable(mod_v2.upgrade) and callable(mod_v2.downgrade)

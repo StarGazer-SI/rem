@@ -401,14 +401,53 @@ class QueryRouter:
     def _build_graph(self) -> Any:
         router = self
 
-        async def classify_query(state: QueryRouterState) -> dict[str, Any]:
+        async def classify_query(
+            state: QueryRouterState,
+            config: RunnableConfig | None = None,
+        ) -> dict[str, Any]:
             writer = get_stream_writer()
             req = state["request"]
+
+            focus_topic_title = req.focus_topic_title
+            recent_turn_hints = list(req.recent_turn_hints or [])
+
+            # Fast (~2ms) Redis hot-cache hint lookup so short follow-ups ("what about Q3?",
+            # "ok fine") stay in the right route tier even when callers didn't pre-populate hints.
+            if (
+                focus_topic_title is None
+                and not recent_turn_hints
+                and req.user_id is not None
+                and req.thread_id
+            ):
+                configurable = (config or {}).get("configurable") or {}
+                memory_svc: ConversationMemoryPort | None = (
+                    configurable.get("memory_service") or router._memory_service
+                )
+                hint_fn = getattr(memory_svc, "get_hot_routing_hints", None)
+                if callable(hint_fn):
+                    try:
+                        conv_uuid = UUID(req.thread_id)
+                        hint_title, hint_turns = await hint_fn(
+                            user_id=req.user_id,
+                            conversation_id=conv_uuid,
+                        )
+                        if hint_title:
+                            focus_topic_title = hint_title
+                        if hint_turns:
+                            recent_turn_hints = list(hint_turns)[:3]
+                    except Exception as exc:
+                        logger.debug(
+                            "Hot routing hints skipped for thread={} ({}: {}).",
+                            req.thread_id,
+                            type(exc).__name__,
+                            exc,
+                        )
+
             routing_req = RoutingRequest(
                 query=req.query,
                 has_pending_hil=req.has_pending_hil,
-                focus_topic_title=req.focus_topic_title,
-                recent_turn_hints=req.recent_turn_hints,
+                focus_topic_title=focus_topic_title,
+                recent_turn_hints=recent_turn_hints,
                 has_pinned_documents=bool(req.document_ids),
                 has_inline_images=bool(req.inline_images),
                 has_inline_documents=bool(req.inline_documents),
@@ -474,12 +513,17 @@ class QueryRouter:
             req = state["request"]
             mem = state.get("memory_context")
 
-            # Snapshot strictly receives at most 3 recent turns (+ optional focus brief)
+            # Snapshot strictly receives at most 3 recent turns (+ optional primary frozen brief)
             recent_turns = list(mem.recent_turns[-3:]) if mem is not None else []
+            primary = getattr(mem, "primary_topic", None) if mem is not None else None
             convo_summary = (
-                mem.topic_briefs[0].summary_brief
-                if (mem is not None and mem.topic_briefs)
-                else None
+                (primary.summary_brief or None)
+                if primary is not None
+                else (
+                    (mem.topic_briefs[0].summary_brief or None)
+                    if (mem is not None and mem.topic_briefs)
+                    else None
+                )
             )
             snap_req = SnapshotRequest(
                 query=req.query or None,

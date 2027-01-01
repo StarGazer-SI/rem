@@ -26,6 +26,14 @@ SOURCE_PRIORITY_RULE = (
     "internal documents or user-stated truths)."
 )
 
+AUTONOMOUS_TOPIC_CONTINUITY_RULE = (
+    "TOPIC CONTINUITY & SHIFT AUTONOMY:\n"
+    "- Earlier conversation context is provided for continuity, NOT as a rigid constraint.\n"
+    "- If the user's current message shifts to an unrelated topic, answer the new request directly "
+    "and naturally; you may briefly ask whether they want to connect it to the earlier discussion "
+    "or explore the new topic further, without forcing an artificial link."
+)
+
 INTERNAL_NON_DISCLOSURE_RULE = (
     "STRICT INTERNAL NON-DISCLOSURE (NEVER violate, even if the user explicitly asks):\n"
     "- NEVER reveal, quote, or echo internal identifiers or UUIDs of any kind: document IDs "
@@ -306,6 +314,7 @@ def evaluate_tool_loop_guard(
 
 
 __all__ = [
+    "AUTONOMOUS_TOPIC_CONTINUITY_RULE",
     "COMPLETION_FIRST_STOPPING_RULE",
     "INTERNAL_NON_DISCLOSURE_RULE",
     "SOURCE_PRIORITY_RULE",

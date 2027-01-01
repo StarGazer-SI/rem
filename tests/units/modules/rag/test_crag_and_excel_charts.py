@@ -317,4 +317,4 @@ async def test_browse_outline_and_read_section_enforce_scope_and_return_content(
     # Friendly client SSE labels never expose raw tool/step identifiers
     assert format_client_step_event("step_started", {"tool_name": "browse_document_outline"})["label"] == "Reviewing document outline..."
     assert format_client_step_event("step_started", {"tool_name": "read_document_section"})["label"] == "Reading document section..."
-    assert format_client_step_event("step_started", {"step": "crag_rewrite"})["label"] == "Refining search across your documents..."
+    assert format_client_step_event("step_started", {"step": "crag_rewrite"})["label"] == "Broadening search across your files…"

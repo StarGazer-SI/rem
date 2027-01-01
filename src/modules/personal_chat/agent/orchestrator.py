@@ -17,7 +17,13 @@ from exceptions.app_exception import ConflictException, NotFoundException
 from modules.coworkspace.latex import normalize_latex_markdown
 from modules.mcp_server.registry.repository import MCPRegistryRepository
 from modules.mcp_server.registry.service import MCPRegistryService, humanize_tool_name
-from modules.model_memory.personal_chat.schema import MemoryWriteRequest
+from modules.model_memory.personal_chat.schema import (
+    DelegatedTaskAction,
+    HilDecisionAction,
+    MemoryWriteRequest,
+    TurnActionTrace,
+    TurnToolAction,
+)
 from modules.model_memory.personal_chat.service import PersonalMemoryService
 from modules.personal_chat.agent.attachment_loader import (
     AttachmentCandidate,
@@ -1786,6 +1792,103 @@ class ChatOrchestratorService:
                 exc,
             )
 
+    @staticmethod
+    def _build_turn_action_trace(
+        *,
+        route: PipelineRoute,
+        done_payload: dict[str, Any],
+        document_events: list[dict[str, Any]],
+        dispatch_req: RouterDispatchRequest,
+    ) -> TurnActionTrace | None:
+        """Build a compact, secret-free `TurnActionTrace` persisted on `memory.memory_turns`."""
+        tool_actions: list[TurnToolAction] = []
+        raw_tool_calls = done_payload.get("tool_calls")
+        if isinstance(raw_tool_calls, list):
+            for tc in raw_tool_calls[:20]:
+                if not isinstance(tc, dict):
+                    continue
+                tname = str(tc.get("tool_name") or "").strip()
+                if not tname:
+                    continue
+                raw_args = tc.get("arguments")
+                args_summary = ""
+                if isinstance(raw_args, dict) and raw_args:
+                    safe_args = sanitize_step_payload(raw_args, max_str_len=120)
+                    parts = [
+                        f"{k}={v}"
+                        for k, v in list(safe_args.items())[:4]
+                        if v is not None and str(v).strip()
+                    ]
+                    args_summary = ", ".join(parts)[:240]
+                tool_actions.append(
+                    TurnToolAction(
+                        tool=tname,
+                        target=args_summary[:160] or None,
+                        ok=bool(tc.get("success", True)),
+                        note=(str(tc["error"])[:240] if tc.get("error") else None),
+                    )
+                )
+
+        delegated_tasks: list[DelegatedTaskAction] = []
+        raw_task_results = done_payload.get("task_results")
+        if isinstance(raw_task_results, list):
+            for tr in raw_task_results[:10]:
+                if not isinstance(tr, dict):
+                    continue
+                title = str(tr.get("title") or tr.get("task_id") or "Sub-task").strip()[:160]
+                status = str(tr.get("status") or "succeeded").strip()[:32]
+                out_text = str(tr.get("output") or tr.get("error") or "").strip()
+                outcome = " ".join(out_text.split())[:280] or None
+                delegated_tasks.append(
+                    DelegatedTaskAction(
+                        title=title,
+                        status=status,
+                        outcome=outcome,
+                    )
+                )
+
+        hil_decisions: list[HilDecisionAction] = []
+        hil_dec = getattr(dispatch_req, "hil_decision", None)
+        if hil_dec is not None:
+            dec_val = str(getattr(hil_dec, "decision", "") or "").strip()[:32]
+            tname = str(getattr(hil_dec, "tool_name", None) or "action").strip()[:160]
+            if dec_val:
+                hil_decisions.append(
+                    HilDecisionAction(
+                        action=tname,
+                        decision=dec_val,
+                    )
+                )
+        elif isinstance(getattr(dispatch_req, "resume_command", None), dict):
+            rc = dispatch_req.resume_command
+            dec_val = str(rc.get("decision") or "").strip()[:32]
+            if dec_val:
+                hil_decisions.append(
+                    HilDecisionAction(
+                        action=str(rc.get("tool_name") or "action").strip()[:160],
+                        decision=dec_val,
+                    )
+                )
+
+        docs_touched: list[str] = []
+        seen_docs: set[str] = set()
+        for ev in document_events:
+            label = str(ev.get("title") or ev.get("document_id") or "").strip()
+            if label and label not in seen_docs:
+                seen_docs.add(label)
+                docs_touched.append(label[:140])
+
+        if not (tool_actions or delegated_tasks or hil_decisions or docs_touched):
+            return TurnActionTrace(route=route.value)
+
+        return TurnActionTrace(
+            route=route.value,
+            tools=tool_actions,
+            delegated_tasks=delegated_tasks,
+            hil_decisions=hil_decisions,
+            documents_touched=docs_touched[:12],
+        )
+
     def _schedule_background_memory_write(
         self,
         *,
@@ -1796,6 +1899,8 @@ class ChatOrchestratorService:
         turn_index: int,
         user_query: str,
         assistant_answer: str,
+        route_used: str | None = None,
+        action_trace: TurnActionTrace | None = None,
     ) -> None:
         """Fire isolated background memory write with its own short-lived DB session."""
         if not assistant_answer.strip():
@@ -1812,6 +1917,8 @@ class ChatOrchestratorService:
                         assistant_message_id=assistant_message_id,
                         user_query=user_query,
                         assistant_answer=assistant_answer,
+                        route_used=route_used,
+                        action_trace=action_trace,
                     )
                 )
             except Exception as exc:
@@ -1921,6 +2028,7 @@ class ChatOrchestratorService:
         answer_tokens: list[str] = []
         emitted_thought_chars = 0
         raw_citations: list[dict[str, Any]] = []
+        document_events: list[dict[str, Any]] = []
         done_payload: dict[str, Any] = {}
         pending_hil_payload: dict[str, Any] | None = None
         step_counter = 0
@@ -2084,6 +2192,8 @@ class ChatOrchestratorService:
                         data=format_client_step_event("step_completed", ev_data),
                     )
                     continue
+                elif ev_name == "document_updated":
+                    document_events.append(ev_data)
                 elif ev_name == "hil_required":
                     pending_hil_payload = ev_data
                 elif ev_name == "done":
@@ -2294,6 +2404,12 @@ class ChatOrchestratorService:
 
             # Background Topic Bucket memory write (NEVER on waiting_hil or paused_checkpoint)
             if not is_paused:
+                action_trace = self._build_turn_action_trace(
+                    route=selected_route,
+                    done_payload=done_payload,
+                    document_events=document_events,
+                    dispatch_req=dispatch_req,
+                )
                 self._schedule_background_memory_write(
                     owner_user_id=owner_user_id,
                     conversation_id=conversation_id,
@@ -2302,6 +2418,8 @@ class ChatOrchestratorService:
                     turn_index=turn_index,
                     user_query=dispatch_req.query,
                     assistant_answer=final_answer,
+                    route_used=selected_route.value,
+                    action_trace=action_trace,
                 )
 
             # Finalize or trigger first-topic auto-title (bounded wait so stream never hangs)

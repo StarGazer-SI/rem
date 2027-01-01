@@ -5,6 +5,7 @@ from modules.router.guardrails.end_goal import (
     EndGoalCriterion,
 )
 from modules.router.guardrails.loop_guard import (
+    AUTONOMOUS_TOPIC_CONTINUITY_RULE,
     COMPLETION_FIRST_STOPPING_RULE,
     INTERNAL_NON_DISCLOSURE_RULE,
     SOURCE_PRIORITY_RULE,
@@ -27,6 +28,7 @@ from modules.router.guardrails.stagnation import (
 )
 
 __all__ = [
+    "AUTONOMOUS_TOPIC_CONTINUITY_RULE",
     "ActionFingerprint",
     "ActionKind",
     "COMPLETION_FIRST_STOPPING_RULE",

@@ -39,16 +39,12 @@ from evals.framework.storage import (
     fingerprint_dataset,
 )
 from modules.model_memory.personal_chat.schema import (
-    DriftHint,
-    DriftHintDecision,
     MemoryPruneBudget,
     SummarizerInput,
-    SummarizerOutput,
     TopicAction,
     TopicBrief,
     TopicCandidate,
-    TopicStructuredFacts,
-    TurnSummaryItem,
+    TopicRouterOutput,
     TurnToSummarize,
 )
 from modules.model_memory.personal_chat.topic_drift import TopicDriftEngine
@@ -95,17 +91,15 @@ def select_stratified_router_cases(
 
 def detect_compaction_fallback(
     summary_brief: str,
-    structured_facts: dict[str, Any],
+    structured_facts: dict[str, Any] | None = None,
 ) -> bool:
     """Return True when ``MemorySummarizerEngine`` silently fell back to verbatim raw copy."""
-    all_slots_empty = all(
-        not (val if isinstance(val, list) else [])
-        for val in (structured_facts or {}).values()
-    )
+    if not (summary_brief or "").strip():
+        return True
     verbatim_fallback_pattern = (
         "User asked:" in summary_brief and "Assistant replied:" in summary_brief
     )
-    return all_slots_empty or verbatim_fallback_pattern
+    return verbatim_fallback_pattern
 
 
 def evaluate_drift_case(case: dict[str, Any], engine: TopicDriftEngine | None = None) -> CaseRecord:
@@ -121,15 +115,13 @@ def evaluate_drift_case(case: dict[str, Any], engine: TopicDriftEngine | None = 
             similarity_score=float(nearest_raw["similarity_score"]),
             is_current_focus=bool(nearest_raw.get("is_current_focus", False)),
         )
-        proposed = SummarizerOutput(
-            turn_summaries=[TurnSummaryItem(turn_index=1, summary="Discussed session cache TTL.")],
+        proposed = TopicRouterOutput(
             topic_action=TopicAction(case["proposed_action"]),
             target_topic_id=None,
             topic_title="Redis Session Cache",
-            updated_summary_brief="Turn #1: Configured Redis session cache TTL.",
-            updated_structured_facts=TopicStructuredFacts(),
+            reason="Discussed session cache TTL.",
         )
-        resolved, merged = drift.resolve_dedup(proposed, nearest)
+        resolved, merged = drift.resolve_dedup_routing(proposed, nearest)
         latency_ms = round((time.perf_counter() - t0) * 1000.0, 3)
         merged_ok = merged == bool(case["expected_dedup_merged"])
         action_ok = resolved.topic_action.value == str(case["expected_final_action"])
@@ -352,31 +344,24 @@ async def run_router_memory_evaluation(
                     for t in case["turns"]
                 ]
                 s_input = SummarizerInput(
+                    topic_title=str(case.get("topic_title") or "Conversation Topic"),
+                    existing_summary_brief="",
                     turns=turns,
-                    candidate_topics=[],
-                    drift_hint=DriftHint(
-                        decision=DriftHintDecision.LLM_DECIDE,
-                        recommended_topic_id=None,
-                        top_similarity=0.0,
-                        reason="Initial compaction eval batch.",
-                    ),
-                    max_brief_tokens=int(case.get("max_brief_tokens", 500)),
+                    max_brief_tokens=int(case.get("max_brief_tokens", 1500)),
                 )
-                s_out = await summarizer.summarize(s_input)
+                s_out = await summarizer.compact_topic(s_input)
                 latency_ms = round((time.perf_counter() - t0) * 1000.0, 2)
 
                 brief_text = s_out.updated_summary_brief
-                facts_dict = s_out.updated_structured_facts.model_dump()
-                fallback_detected = detect_compaction_fallback(brief_text, facts_dict)
-                full_blob = f"{brief_text}\n{json.dumps(facts_dict)}"
-                lowered_blob = full_blob.lower()
+                fallback_detected = detect_compaction_fallback(brief_text)
+                lowered_blob = brief_text.lower()
                 required_facts = [str(f) for f in case.get("required_facts") or []]
                 preserved_facts = [f for f in required_facts if f.lower() in lowered_blob]
                 fact_recall = (
                     len(preserved_facts) / len(required_facts) if required_facts else 1.0
                 )
                 brief_tokens = count_tokens(brief_text)
-                budget_ok = brief_tokens <= int(case.get("max_brief_tokens", 500))
+                budget_ok = brief_tokens <= int(case.get("max_brief_tokens", 1500))
                 has_turn_cit = bool(_TURN_CITATION_RE.search(brief_text))
 
                 checks = {
@@ -398,7 +383,6 @@ async def run_router_memory_evaluation(
                             "required_facts": required_facts,
                             "generated_topic_title": s_out.topic_title,
                             "generated_summary_brief": brief_text,
-                            "generated_structured_facts": facts_dict,
                         },
                     )
 
@@ -414,7 +398,6 @@ async def run_router_memory_evaluation(
                         output={
                             "topic_title": s_out.topic_title,
                             "updated_summary_brief": brief_text,
-                            "structured_facts": facts_dict,
                             "fallback_detected": fallback_detected,
                         },
                         deterministic=DeterministicOutcome(
@@ -446,10 +429,9 @@ async def run_router_memory_evaluation(
                     for t in case["candidate_topics"]
                 ]
                 token_budget = int(case.get("token_budget", 200))
-                pruned_topics, _, fallback_used = await pruner.prune(
+                pruned_topics, fallback_used = await pruner.prune_topics(
                     query=case["query"],
                     candidate_topics=candidates,
-                    candidate_turns=[],
                     topic_budget=MemoryPruneBudget(
                         max_k=2,
                         min_score=0.20,
