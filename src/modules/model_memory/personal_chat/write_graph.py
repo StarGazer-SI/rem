@@ -29,7 +29,10 @@ from modules.model_memory.personal_chat.schema import (
     TurnToolAction,
 )
 from modules.model_memory.personal_chat.summarizer import MemorySummarizerEngine
-from modules.model_memory.personal_chat.topic_drift import TopicDriftEngine
+from modules.model_memory.personal_chat.topic_drift import (
+    TopicDriftEngine,
+    is_trivial_social_turn,
+)
 from modules.model_memory.personal_chat.vector_store import PersonalMemoryVectorStore
 from utils.maintain_cache_key import MaintainCacheKeyUtils
 from utils.tokenizer import count_tokens
@@ -244,6 +247,30 @@ def build_memory_write_graph(
                     target_topic_id=None,
                     topic_title=_derive_initial_title(req.user_query),
                     reason="Initial topic bucket for conversation.",
+                ),
+                "topic_routed_via_llm": False,
+                "dedup_converted_to_upsert": False,
+            }
+
+        # Trivial greetings / small-talk check-ins ("Hi, rem what ya doin?", "thanks", "ok")
+        # attach to the active focus topic instead of spawning a fragment topic bucket.
+        if is_trivial_social_turn(req.user_query) and not state.get("action_note"):
+            focus_candidate = TopicCandidate(
+                topic_id=focus_orm.id,
+                title=focus_orm.title,
+                summary_brief=focus_orm.summary_brief or "",
+                is_current_focus=focus_orm.is_current_focus,
+                similarity_score=1.0,
+                turn_count=focus_orm.turn_count,
+                version=focus_orm.version,
+            )
+            return {
+                "candidate_topics": [focus_candidate],
+                "routing_output": TopicRouterOutput(
+                    topic_action=TopicAction.UPSERT_ACTIVE,
+                    target_topic_id=focus_orm.id,
+                    topic_title=focus_orm.title,
+                    reason="Trivial greeting/social turn attached to active focus topic to prevent topic fragmentation.",
                 ),
                 "topic_routed_via_llm": False,
                 "dedup_converted_to_upsert": False,

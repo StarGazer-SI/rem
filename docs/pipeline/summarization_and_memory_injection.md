@@ -31,10 +31,12 @@ flowchart TD
     BG --> LOCK["1. Acquire Lock\nRedis NX EX 30 (or PG advisory lock)"]
     LOCK --> IDEM["2. Idempotency Check\n(conversation_id, assistant_message_id)"]
 
-    IDEM --> CAND["3. Pure Dense Cosine Search\nTop <= 4 Topic Candidates in Qdrant"]
+    IDEM --> GREET{"2b. Focus Exists &\nTrivial Greeting/Social Turn?\n('Hi, rem what ya doin?', 'thanks')"}
+    GREET -- "Yes (0 LLM Calls,\nNo Topic Fragmentation)" --> PERSIST["6. Atomic Postgres Commit\nInsert Raw MemoryTurn (is_compacted=false)\n+ Touch Topic uncompacted_token_est\n+ Enqueue memory.sync_outbox"]
+    GREET -- "No" --> CAND["3. Pure Dense Cosine Search\nTop <= 4 Topic Candidates in Qdrant"]
     CAND --> DRIFT{"4. TopicDriftEngine.evaluate_drift\nFocus >= 0.78? | Older >= 0.72 & +0.08?"}
 
-    DRIFT -- "Clear Match\n(0 LLM Calls)" --> PERSIST["6. Atomic Postgres Commit\nInsert Raw MemoryTurn (is_compacted=false)\n+ Touch Topic uncompacted_token_est\n+ Enqueue memory.sync_outbox"]
+    DRIFT -- "Clear Match\n(0 LLM Calls)" --> PERSIST
     DRIFT -- "Ambiguous / New / Short Reply\n('I approved!', 'ok fine')" --> OPTB["5. Option B Async LLM Topic Router\n(Sees previous_turn_preview +\ncandidate topics)"]
     OPTB --> DEDUP{"Proposed CREATE_NEW\n& nearest >= 0.85?"}
     DEDUP -- "Yes (Pre-Creation Dedup)" --> MERGE["Convert -> UPSERT_EXISTING\n(Preserves existing summary_brief!)"]
@@ -90,19 +92,19 @@ flowchart TD
     ROUTE -- "single_step /\nmulti_step / agentic" --> CNT{"Topic Count in Conv"}
     CNT -- "<= 1 Topic\n(0ms Short-Circuit)" --> SINGLE["Postgres Hydrate Focus Topic\n(Frozen Brief + Uncompacted Raw Turns)"]
     CNT -- "> 1 Topic\n(Dynamic Topic RAG)" --> QMEM["Qdrant Topic-Only Hybrid RRF\n(<= 4 Topic Candidates)"]
-    QMEM --> PG_HYD["Hydrate Fresh Briefs + Uncompacted Turns\nfrom Postgres"]
+    QMEM --> PG_HYD["Hydrate Fresh Briefs + Uncompacted Turns\n+ Latest Chronological Turns (Parallel PG Read)"]
     PG_HYD --> PRUNE["MemoryPrunerEngine.prune_topics\n(max_k=2, min=0.45, ratio=0.65, <=3500 tok)"]
     PRUNE --> SHIFT{"0 Topics Kept?"}
     SHIFT -- "Yes & Short Follow-Up\n('I approved!', 'ok fine')" --> ATTACH["Attach Focus Topic\n(topic_shift_suspected=false)"]
     SHIFT -- "Yes & Distinct New Subject" --> FLAG["Keep Focus for Continuity\nSet topic_shift_suspected=true"]
-    SHIFT -- "No (1-2 Topics Matched)" --> READY["Primary Topic + Optional Secondary Topic"]
+    SHIFT -- "No (1-2 Topics Matched)" --> READY["Primary Topic + Optional Secondary Topic\n(+ Chronological recent_turns preserved)"]
 
     SINGLE --> WORK_KV["SingleStepRouter.build_kv_messages()\n(Shared by single_step, multi_step, agentic)"]
     ATTACH --> WORK_KV
     FLAG --> WORK_KV
     READY --> WORK_KV
 
-    WORK_KV --> LLM_WORK["Main LLM / Agent Loop\n(High KV-Cache Prefix Hit Rate!)"]
+    WORK_KV --> LLM_WORK["Main LLM / Agent Loop\n(Provider KV Cache Hints + Safe Fallback)"]
     LLM_WORK -. "Sees 'Turn #4: ...' in Brief?" .-> TOOL["MCP Tool: inspect_prev_turns(turn_ids)\n(Redis -> PG Fallback: Verbatim + action_trace)"]
     TOOL -.-> LLM_WORK
     LLM_WORK --> OUT["Stream Final Response (SSE)"]
@@ -114,9 +116,17 @@ To maximize provider KV-cache prefix reuse across consecutive turns on the same 
 
 | Zone | Message Position | Contents | Cache Stability |
 | --- | --- | --- | --- |
-| **Zone 1 (Frozen System Prefix)** | `messages[0]` (`role: "system"`) | 1. Base route directive + `SOURCE_PRIORITY_RULE` + `AUTONOMOUS_TOPIC_CONTINUITY_RULE` + `INTERNAL_NON_DISCLOSURE_RULE`<br>2. Folder + Conversation `custom_instructions`<br>3. Static `SourceManifest` (`Available Sources`)<br>4. Primary Topic's **frozen** Two-Band `summary_brief` | **Byte-identical across turns** until the topic hits 4,000-token compaction (or docs/instructions change). Paired with alphabetically sorted tools when `<= 12` tools bypass retrieval! |
+| **Zone 1 (Frozen System Prefix)** | `messages[0]` (`role: "system"`) | 1. Base route directive + `SOURCE_PRIORITY_RULE` + `AUTONOMOUS_TOPIC_CONTINUITY_RULE` + `INTERNAL_NON_DISCLOSURE_RULE`<br>2. Tier 1 Identity + Tier 2 Global User Memory (`<= 450` tok) + Tier 3 Folder/Project Memory (`<= 600` tok) + Folder/Conversation `custom_instructions`<br>3. Static `SourceManifest` (`Available Sources`)<br>4. Primary Topic's **frozen** Two-Band `summary_brief` (`## Earlier In This Conversation — Topic Summary: {title}`) | **Byte-identical across turns** until the topic hits 4,000-token compaction (or docs/instructions change). Paired with alphabetically sorted tools when `<= 12` tools bypass retrieval! |
 | **Zone 2 (Append-Only Turn Prefix)** | `messages[1..k]` (`user` / `assistant` pairs) | Primary Topic's active-branch uncompacted raw turns (`primary_topic.uncompacted_turns`, ordered `turn_index ASC`) — or up to 3 recent raw turns on `snapshot` | **Strictly append-only:** Turn *N+1* appends a new `user`/`assistant` pair at the tail without mutating any earlier token, hitting the KV cache for all prior turns! |
-| **Zone 3 (Dynamic Per-Turn Suffix)** | `messages[-1]` (`role: "user"`) | 1. Optional Secondary Retrieved Topic brief (cross-topic recall)<br>2. Optional `topic_shift_suspected` autonomous continuity note<br>3. Conditional image / zero-chunk / manifest inspection addenda<br>4. Ephemeral `inline_documents`<br>5. Per-turn retrieved RAG `chunks_block`<br>6. Current user query + vision images | Volatile per-turn suffix placed strictly at the end so it **never invalidates Zone 1 or Zone 2**. |
+| **Zone 3 (Dynamic Per-Turn Suffix)** | `messages[-1]` (`role: "user"`) | 1. Missing **chronological recent turns** (`### Most Recent Turns In This Chat (Chronological)`) whenever `recent_turns` contains turns outside Zone 2 (e.g., an older topic was recalled or recent turns were just compacted)<br>2. Optional Secondary Retrieved Topic brief (cross-topic recall)<br>3. Optional `topic_shift_suspected` autonomous continuity note<br>4. Conditional image / zero-chunk / manifest inspection addenda<br>5. Ephemeral `inline_documents`<br>6. Per-turn retrieved RAG `chunks_block`<br>7. Current user query + vision images | Volatile per-turn suffix placed strictly at the end so it **never invalidates Zone 1 or Zone 2**, while guaranteeing the model never loses awareness of the user's immediate last 1–3 turns. |
+
+### Provider-Aware KV Prompt Caching & Local Fallback (`clients/openai_client.py`)
+
+All four chat routers funnel streaming calls through `create_chat_stream_with_fallback(..., prompt_cache_key=...)`:
+- **Anthropic (`api.anthropic.com`) & OpenRouter Claude:** Attaches `cache_control: {"type": "ephemeral"}` breakpoints on Zone 1 (`messages[0]`) and the tail of Zone 2 (`messages[-2]` when multi-turn history exists) without mutating caller messages.
+- **OpenAI & Azure OpenAI:** Sends a deterministic, PII-free `prompt_cache_key` (`rem-kv-<sha256[:24]>`) via `extra_body` for improved cache-shard routing under multi-user concurrency.
+- **Local Runtimes (Ollama, vLLM, SGLang, `llama.cpp`) & Gemini / DeepSeek / Groq:** Sends zero proprietary cache parameters so native automatic prefix caching runs cleanly with zero risk of rejected fields.
+- **Automatic Zero-Error Fallback & Telemetry:** If any endpoint rejects explicit cache hints with `BadRequestError`, it retries immediately without them, caches `(base_url, model)` in `_UNSUPPORTED_PROMPT_CACHE_MODELS` to avoid repeat round-trips, and logs cache-hit ratios via `log_prompt_cache_usage()` whenever `cached_tokens` / `cache_read_input_tokens` is reported.
 
 ### How `Turn #N:` Hop Anchors + `inspect_prev_turns` Work Together
 
@@ -131,7 +141,7 @@ To maximize provider KV-cache prefix reuse across consecutive turns on the same 
 | Lifecycle Event | Behavior in `PersonalMemoryService` |
 | --- | --- |
 | **Conversation Delete** | `ChatService.delete_conversation` calls `memory_service.on_conversation_delete()`: enqueues `DELETE_CONVERSATION` outbox row (with direct Qdrant fallback), purges all Qdrant points for `conversation_id`, and invalidates Redis keys. |
-| **Branch Switch / Regenerate** | `on_branch_switch()` flips `is_active_branch` on `memory.memory_turns`, resets active turns in affected topics to `is_compacted = false`, clears stale `summary_brief`, sets `needs_recompaction = true`, enqueues outbox sync, and invalidates Redis so abandoned-branch facts never leak. |
+| **Branch Switch / Message Edit / Regenerate** | `switch_branch`, `start_message_turn` (explicit `parent_message_id` edit including root-turn edits with `parent_message_id=None`), and `start_regenerate_turn` all invoke `on_branch_switch()` **before** the new run reads memory: flips `is_active_branch` on `memory.memory_turns`, resets active turns in affected topics to `is_compacted = false`, clears stale `summary_brief`, deactivates/defocuses empty abandoned-branch topics (`is_active=false`, ignored by `get_focus_topic`), enqueues outbox sync, and invalidates Redis so abandoned-branch facts never leak. |
 | **Copy-on-Fork** | `on_conversation_fork()` clones only turns in `copied_message_id_map`. If a topic was forked mid-topic (losing later turns), its cloned `summary_brief` is cleared and flagged `needs_recompaction = true` with cloned turns set uncompacted—guaranteeing zero future-turn leaks. |
 
 ---

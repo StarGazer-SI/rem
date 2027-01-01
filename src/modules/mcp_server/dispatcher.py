@@ -1,8 +1,10 @@
+from __future__ import annotations
+
 import asyncio
 from collections.abc import Iterable, Sequence
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 from fastmcp import Client
@@ -12,7 +14,9 @@ from loguru import logger
 
 from modules.mcp_server.crypto import validate_mcp_endpoint_url
 from modules.mcp_server.model import MCPAuthType, MCPTransport
-from modules.mcp_server.registry.schema import ResolvedToolEntry
+
+if TYPE_CHECKING:
+    from modules.mcp_server.registry.schema import ResolvedToolEntry
 
 _RETRYABLE_HTTP_STATUS_CODES: frozenset[int] = frozenset({502, 503, 504})
 
@@ -194,6 +198,8 @@ class MultiServerMCPClient:
     ) -> None:
         # Count occurrences of each bare tool_name to detect cross-server collisions
         name_counts: dict[str, int] = {}
+        from modules.mcp_server.registry.schema import ResolvedToolEntry
+
         entries: list[ResolvedToolEntry] = [
             t for t in resolved_tools if isinstance(t, ResolvedToolEntry)
         ]

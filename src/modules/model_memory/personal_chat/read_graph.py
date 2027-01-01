@@ -267,12 +267,19 @@ def build_memory_read_graph(
                 topic_id=focus_orm.id,
                 max_turns=max_uncompacted,
             )
+            recent_turns = raw_turns
+            if not recent_turns:
+                recent_turns = await repo.get_recent_active_turns(
+                    owner_user_id=req.user_id,
+                    conversation_id=req.conversation_id,
+                    limit=req.recent_turns_limit,
+                )
             primary = _topic_orm_to_brief(focus_orm, uncompacted_turns=raw_turns)
             return {
                 "topic_count": 1,
                 "primary_topic": primary,
                 "secondary_topics": [],
-                "recent_turns": raw_turns,
+                "recent_turns": recent_turns,
                 "candidate_topics": [],
                 "topic_shift_suspected": False,
                 "cache_hit": False,
@@ -344,21 +351,30 @@ def build_memory_read_graph(
             candidate_topics=candidates,
         )
 
-        # Strong match(es) found -> Primary topic owns Zone 1+2, optional 2nd topic -> Zone 3
+        # Strong match(es) found -> Primary topic owns Zone 1+2, optional 2nd topic -> Zone 3.
+        # Always also fetch the actual chronological latest turns so recalling an older topic
+        # never blinds the model to what the user just said 1-3 turns ago.
         if pruned_topics:
             primary = pruned_topics[0]
-            raw_turns = await repo.get_uncompacted_turns_for_topic(
-                owner_user_id=req.user_id,
-                conversation_id=req.conversation_id,
-                topic_id=primary.id,
-                max_turns=max_uncompacted,
+            raw_turns, recent_chronological = await asyncio.gather(
+                repo.get_uncompacted_turns_for_topic(
+                    owner_user_id=req.user_id,
+                    conversation_id=req.conversation_id,
+                    topic_id=primary.id,
+                    max_turns=max_uncompacted,
+                ),
+                repo.get_recent_active_turns(
+                    owner_user_id=req.user_id,
+                    conversation_id=req.conversation_id,
+                    limit=req.recent_turns_limit,
+                ),
             )
             primary = primary.model_copy(update={"uncompacted_turns": raw_turns})
             secondary = list(pruned_topics[1:])
             return {
                 "primary_topic": primary,
                 "secondary_topics": secondary,
-                "recent_turns": raw_turns,
+                "recent_turns": recent_chronological or raw_turns,
                 "topic_shift_suspected": False,
                 "reranker_fallback_used": fallback_used,
             }
@@ -385,17 +401,24 @@ def build_memory_read_graph(
             }
 
         is_followup = is_short_referential_followup(req.query)
-        raw_turns = await repo.get_uncompacted_turns_for_topic(
-            owner_user_id=req.user_id,
-            conversation_id=req.conversation_id,
-            topic_id=focus_orm.id,
-            max_turns=max_uncompacted if is_followup else req.recent_turns_limit,
+        raw_turns, recent_chronological = await asyncio.gather(
+            repo.get_uncompacted_turns_for_topic(
+                owner_user_id=req.user_id,
+                conversation_id=req.conversation_id,
+                topic_id=focus_orm.id,
+                max_turns=max_uncompacted if is_followup else req.recent_turns_limit,
+            ),
+            repo.get_recent_active_turns(
+                owner_user_id=req.user_id,
+                conversation_id=req.conversation_id,
+                limit=req.recent_turns_limit,
+            ),
         )
         focus_brief = _topic_orm_to_brief(focus_orm, uncompacted_turns=raw_turns)
         return {
             "primary_topic": focus_brief,
             "secondary_topics": [],
-            "recent_turns": raw_turns,
+            "recent_turns": recent_chronological or raw_turns,
             "topic_shift_suspected": not is_followup,
             "reranker_fallback_used": fallback_used,
         }

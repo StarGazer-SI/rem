@@ -106,6 +106,7 @@ class PersonalMemoryRepository:
             .where(
                 ConversationTopic.owner_user_id == owner_user_id,
                 ConversationTopic.conversation_id == conversation_id,
+                ConversationTopic.is_active.is_(True),
             )
             .order_by(ConversationTopic.last_touched_at.desc())
             .limit(1)

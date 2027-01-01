@@ -76,6 +76,7 @@ from modules.personal_chat.chat.schema import (
 )
 from modules.personal_chat.chat.service import (
     ChatService,
+    _resolve_active_path,
     get_personal_memory_service,
 )
 from modules.personal_chat.chat.title_generator import (
@@ -1043,10 +1044,14 @@ class ChatOrchestratorService:
                         details={"approval_id": str(active_hil.id)},
                     )
 
+            explicit_branch_edit = "parent_message_id" in payload.model_fields_set
             parent_id = (
                 payload.parent_message_id
-                if payload.parent_message_id is not None
+                if explicit_branch_edit
                 else conv.active_leaf_message_id
+            )
+            branch_diverged = (
+                explicit_branch_edit and parent_id != conv.active_leaf_message_id
             )
             if payload.parent_message_id is not None:
                 parent_msg = await agent_repo.get_message_by_id(
@@ -1059,6 +1064,23 @@ class ChatOrchestratorService:
                         message="Referenced parent_message_id not found in this conversation.",
                         error_code="PARENT_MESSAGE_NOT_FOUND",
                     )
+
+            branch_active_asst_ids: list[UUID] | None = None
+            if (
+                branch_diverged
+                and self.memory_service is not None
+                and hasattr(chat_repo, "list_all_messages_for_conversation")
+            ):
+                if parent_id is None:
+                    branch_active_asst_ids = []
+                else:
+                    all_msgs = await chat_repo.list_all_messages_for_conversation(
+                        conversation_id=conversation_id,
+                    )
+                    ancestor_path = _resolve_active_path(all_msgs, parent_id)
+                    branch_active_asst_ids = [
+                        m.id for m in ancestor_path if m.role == MessageRole.ASSISTANT
+                    ]
 
             effective_ctx = await chat_svc.resolve_effective_context(
                 owner_user_id=owner_user_id,
@@ -1151,6 +1173,23 @@ class ChatOrchestratorService:
             user_msg_id = user_msg.id
             assistant_msg_id = assistant_msg.id
             user_msg_created_at = getattr(user_msg, "created_at", None) or datetime.now(timezone.utc)
+
+        # Sync memory active branch BEFORE spawning the detached run so abandoned-branch
+        # topics/turns never leak into an edited message branch.
+        if branch_active_asst_ids is not None and self.memory_service is not None:
+            try:
+                await self.memory_service.on_branch_switch(
+                    user_id=owner_user_id,
+                    conversation_id=conversation_id,
+                    active_assistant_message_ids=branch_active_asst_ids,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Memory branch sync on message edit failed for conv={} ({}: {}).",
+                    conversation_id,
+                    type(exc).__name__,
+                    exc,
+                )
 
         # Spawn detached background task (DB session above is ALREADY closed!)
         dispatch_req = RouterDispatchRequest(
@@ -1277,6 +1316,23 @@ class ChatOrchestratorService:
             user_query = (user_msg.content or "").strip() or DEFAULT_ATTACHMENT_PROMPT
             prompt_tokens_est = user_msg.token_count or count_tokens(user_query)
 
+            regen_active_asst_ids: list[UUID] | None = None
+            if (
+                self.memory_service is not None
+                and hasattr(chat_repo, "list_all_messages_for_conversation")
+            ):
+                prior_parent = getattr(user_msg, "parent_message_id", None)
+                if prior_parent is None:
+                    regen_active_asst_ids = []
+                else:
+                    all_msgs = await chat_repo.list_all_messages_for_conversation(
+                        conversation_id=conversation_id,
+                    )
+                    ancestor_path = _resolve_active_path(all_msgs, prior_parent)
+                    regen_active_asst_ids = [
+                        m.id for m in ancestor_path if m.role == MessageRole.ASSISTANT
+                    ]
+
             try:
                 assistant_msg = await agent_repo.create_message(
                     conversation_id=conversation_id,
@@ -1316,6 +1372,23 @@ class ChatOrchestratorService:
             assistant_msg_id = assistant_msg.id
             user_msg_created_at = getattr(user_msg, "created_at", None) or datetime.now(timezone.utc)
             turn_index = user_msg.turn_index
+
+        # Deactivate superseded assistant reply (and any downstream turns on old branch)
+        # before the regenerated run reads conversation memory.
+        if regen_active_asst_ids is not None and self.memory_service is not None:
+            try:
+                await self.memory_service.on_branch_switch(
+                    user_id=owner_user_id,
+                    conversation_id=conversation_id,
+                    active_assistant_message_ids=regen_active_asst_ids,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Memory branch sync on regenerate failed for conv={} ({}: {}).",
+                    conversation_id,
+                    type(exc).__name__,
+                    exc,
+                )
 
         dispatch_req = RouterDispatchRequest(
             query=user_query,

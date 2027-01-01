@@ -651,7 +651,7 @@ class SingleStepRouter:
                     else _TURN_PREFIX_RE.sub("", raw_brief)
                 )
                 zone1_sections.append(
-                    f"## Earlier Topic Summary: {primary_topic.title}\n{brief_text}"
+                    f"## Earlier In This Conversation — Topic Summary: {primary_topic.title}\n{brief_text}"
                 )
         elif memory_context is None:
             legacy_lines: list[str] = []
@@ -701,6 +701,47 @@ class SingleStepRouter:
 
         # -------- ZONE 3: Dynamic Per-Turn Suffix (Trailing User Message) --------
         zone3_sections: list[str] = []
+
+        # Chronological short-term continuity: if the latest 1-3 active turns belong to a
+        # different topic than primary_topic (or were just compacted out of Zone 2), inject
+        # only the missing turns here in Zone 3 so Zone 1+2 KV cache stays intact while the
+        # model never loses awareness of what the user literally just said.
+        if memory_context is not None and getattr(memory_context, "recent_turns", None):
+            zone2_ids = {
+                str(getattr(t, "turn_id", ""))
+                for t in zone2_turns
+                if getattr(t, "turn_id", None)
+            }
+            zone2_indices = {
+                int(getattr(t, "turn_index", -1))
+                for t in zone2_turns
+                if getattr(t, "turn_index", None) is not None
+            }
+            missing_recent = [
+                rt
+                for rt in list(memory_context.recent_turns)
+                if (
+                    (getattr(rt, "turn_id", None) and str(rt.turn_id) not in zone2_ids)
+                    or (
+                        not getattr(rt, "turn_id", None)
+                        and getattr(rt, "turn_index", None) not in zone2_indices
+                    )
+                )
+            ]
+            if missing_recent:
+                recent_lines = ["### Most Recent Turns In This Chat (Chronological)"]
+                for rt in missing_recent:
+                    rq = (getattr(rt, "user_query", "") or "").strip()
+                    ra = (getattr(rt, "assistant_answer", "") or "").strip()
+                    if rq or ra:
+                        parts: list[str] = []
+                        if rq:
+                            parts.append(f"User: {rq}")
+                        if ra:
+                            parts.append(f"Assistant: {ra[:600]}")
+                        recent_lines.append("- " + "\n  ".join(parts))
+                if len(recent_lines) > 1:
+                    zone3_sections.append("\n".join(recent_lines))
 
         if secondary_topics:
             sec_lines = ["### Related Earlier Topic Context"]

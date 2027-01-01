@@ -26,6 +26,31 @@ _ANAPHORIC_TOKENS_RE = re.compile(
 )
 
 
+# Detects trivial conversational greetings / small talk / pleasantries that should
+# never spawn a separate Topic Bucket when an active conversation topic already exists.
+_TRIVIAL_SOCIAL_RE = re.compile(
+    r"^(?:"
+    r"(?:hi|hello|hey|yo|sup|hiya|howdy|good\s+(?:morning|afternoon|evening|night))"
+    r"(?:[\s,!?.:-]+(?:there|rem|assistant|buddy|mate|bro|man|friend))?"
+    r"(?:[\s,!?.:-]+(?:how\s+(?:are\s+you|is\s+it\s+going|r\s+u|ya\s+doin(?:g)?)|"
+    r"what(?:'s|\s+is|\s+are)?\s+(?:up|new|ya\s+doin(?:g)?|you\s+doing)|"
+    r"w(?:hat\s+)?ya\s+doin(?:g)?|u\s+there|are\s+you\s+there))?"
+    r"|(?:how\s+(?:are\s+you|is\s+it\s+going|r\s+u)|what(?:'s|\s+is)?\s+up|"
+    r"what\s+(?:are\s+you|ya)\s+doin(?:g)?)"
+    r"|(?:thanks?(?:\s+you)?(?:\s+(?:so\s+much|a\s+lot|rem))?|ty|thx|appreciate\s+it)"
+    r"|(?:ok(?:ay)?|cool|nice|great|got\s+it|alright|sure|bye|goodbye|see\s+ya|gn|gm)"
+    r")[\s!?.]*$",
+    re.IGNORECASE,
+)
+
+_SUBSTANTIVE_MEMORY_OR_TASK_RE = re.compile(
+    r"\b(?:what\s+did\s+i|before|earlier|previous|last\s+(?:message|question|turn)|"
+    r"remember|summary|summarize|analyze|compare|explain|document|pdf|file|chart|table|"
+    r"report|sql|search|find|policy|code|bug|error|fix|create|write|draft)\b",
+    re.IGNORECASE,
+)
+
+
 def is_short_referential_followup(query: str) -> bool:
     """Return True if ``query`` looks like a short confirmation or anaphoric follow-up."""
     cleaned = (query or "").strip()
@@ -37,6 +62,18 @@ def is_short_referential_followup(query: str) -> bool:
     if len(words) <= 14 and bool(_ANAPHORIC_TOKENS_RE.search(cleaned)):
         return True
     return False
+
+
+def is_trivial_social_turn(query: str) -> bool:
+    """Return True for short greetings/check-ins/pleasantries that should not fragment topics."""
+    cleaned = " ".join((query or "").strip().split())
+    if not cleaned:
+        return True
+    if len(cleaned.split()) > 10:
+        return False
+    if _SUBSTANTIVE_MEMORY_OR_TASK_RE.search(cleaned):
+        return False
+    return bool(_TRIVIAL_SOCIAL_RE.match(cleaned))
 
 
 class TopicDriftEngine:
@@ -295,4 +332,4 @@ class TopicDriftEngine:
         return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-__all__ = ["TopicDriftEngine", "is_short_referential_followup"]
+__all__ = ["TopicDriftEngine", "is_short_referential_followup", "is_trivial_social_turn"]
