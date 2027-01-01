@@ -574,6 +574,7 @@ class ChatOrchestratorService:
         self._mcp_tools_resolver = mcp_tools_resolver
         self._attachment_loader = attachment_loader or AttachmentContextLoader()
         self._title_generator = title_generator
+        self._memory_write_locks: dict[UUID, asyncio.Lock] = {}
 
     def _get_title_generator(self) -> ConversationTitleGenerator:
         if self._title_generator is None:
@@ -1902,25 +1903,37 @@ class ChatOrchestratorService:
         route_used: str | None = None,
         action_trace: TurnActionTrace | None = None,
     ) -> None:
-        """Fire isolated background memory write with its own short-lived DB session."""
+        """Fire serialized background memory write with retry backoff on cross-replica lock busy."""
         if not assistant_answer.strip():
             return
 
+        conv_lock = self._memory_write_locks.setdefault(conversation_id, asyncio.Lock())
+        write_req = MemoryWriteRequest(
+            user_id=owner_user_id,
+            conversation_id=conversation_id,
+            turn_index=turn_index,
+            user_message_id=user_message_id,
+            assistant_message_id=assistant_message_id,
+            user_query=user_query,
+            assistant_answer=assistant_answer,
+            route_used=route_used,
+            action_trace=action_trace,
+        )
+
         async def _write_job() -> None:
+            retry_delays = (0.75, 1.5, 3.0)
             try:
-                await self.memory_service.record_turn(
-                    MemoryWriteRequest(
-                        user_id=owner_user_id,
-                        conversation_id=conversation_id,
-                        turn_index=turn_index,
-                        user_message_id=user_message_id,
-                        assistant_message_id=assistant_message_id,
-                        user_query=user_query,
-                        assistant_answer=assistant_answer,
-                        route_used=route_used,
-                        action_trace=action_trace,
-                    )
-                )
+                async with conv_lock:
+                    for attempt in range(len(retry_delays) + 1):
+                        result = await self.memory_service.record_turn(write_req)
+                        if (
+                            getattr(result, "skipped", False)
+                            and getattr(result, "skip_reason", None) == "write_lock_busy"
+                            and attempt < len(retry_delays)
+                        ):
+                            await asyncio.sleep(retry_delays[attempt])
+                            continue
+                        break
             except Exception as exc:
                 logger.warning(
                     "Background memory write failed for conv={} turn={} ({}: {}).",
@@ -1929,6 +1942,10 @@ class ChatOrchestratorService:
                     type(exc).__name__,
                     exc,
                 )
+            finally:
+                # Reclaim idle per-conversation lock entry when no other waiter holds it
+                if not conv_lock.locked():
+                    self._memory_write_locks.pop(conversation_id, None)
 
         asyncio.create_task(_write_job(), name=f"memory-write-{conversation_id}-{turn_index}")
 

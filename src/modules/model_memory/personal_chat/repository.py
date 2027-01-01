@@ -596,6 +596,21 @@ class PersonalMemoryRepository:
                     affected_topic_ids.add(row.topic_id)
 
         if affected_topic_ids:
+            # Compute which topics still have active-branch turns and which topic owns the
+            # latest active-branch turn so abandoned-branch focus topics never leak!
+            active_rows_with_topic = [
+                r for r in rows if r.is_active_branch and r.topic_id is not None
+            ]
+            active_topic_ids = {r.topic_id for r in active_rows_with_topic}
+            empty_affected_ids = [
+                tid for tid in affected_topic_ids if tid not in active_topic_ids
+            ]
+            latest_active_topic_id = (
+                max(active_rows_with_topic, key=lambda r: getattr(r, "turn_index", 0)).topic_id
+                if active_rows_with_topic
+                else None
+            )
+
             # Reset active turns in affected topics to uncompacted and clear stale brief so
             # abandoned branch facts NEVER leak into the newly selected branch!
             await self.db.execute(
@@ -621,6 +636,46 @@ class PersonalMemoryRepository:
                 )
                 .values(is_compacted=False)
             )
+
+            # Deactivate & defocus any affected topic that now has 0 active-branch turns
+            if empty_affected_ids:
+                await self.db.execute(
+                    update(ConversationTopic)
+                    .where(
+                        ConversationTopic.owner_user_id == owner_user_id,
+                        ConversationTopic.conversation_id == conversation_id,
+                        ConversationTopic.id.in_(empty_affected_ids),
+                    )
+                    .values(
+                        is_active=False,
+                        is_current_focus=False,
+                        uncompacted_token_est=0,
+                        version=ConversationTopic.version + 1,
+                    )
+                )
+
+            # Restore focus to the restored branch's latest active topic
+            if latest_active_topic_id is not None:
+                await self.clear_focus_topic(
+                    owner_user_id=owner_user_id,
+                    conversation_id=conversation_id,
+                    exclude_topic_id=latest_active_topic_id,
+                )
+                await self.db.execute(
+                    update(ConversationTopic)
+                    .where(
+                        ConversationTopic.owner_user_id == owner_user_id,
+                        ConversationTopic.conversation_id == conversation_id,
+                        ConversationTopic.id == latest_active_topic_id,
+                    )
+                    .values(
+                        is_active=True,
+                        is_current_focus=True,
+                        version=ConversationTopic.version + 1,
+                    )
+                )
+                affected_topic_ids.add(latest_active_topic_id)
+
             for tid in affected_topic_ids:
                 await self.enqueue_outbox(
                     owner_user_id=owner_user_id,
@@ -675,7 +730,10 @@ class PersonalMemoryRepository:
         )
 
         # Determine which topic owned the latest copied turn so fork ALWAYS has a valid focus
-        latest_turn_topic_id = source_turns[-1].topic_id
+        latest_turn_topic_id = next(
+            (t.topic_id for t in reversed(source_turns) if t.topic_id is not None),
+            source_topics[-1].id if source_topics else None,
+        )
 
         topic_id_map: dict[UUID, UUID] = {}
         sliced_topic_ids: set[UUID] = set()

@@ -166,13 +166,16 @@ async def test_cold_archive_and_branch_switch_marks_affected_topics_for_recompac
     )
     assert archived == [archived_id]
 
-    # Branch flip test: deactivated/reactivated turns trigger SQL UPDATE clearing stale brief + enqueueing outbox
-    topic_id = uuid4()
+    # Branch flip test: switching off an abandoned branch topic clears its stale brief,
+    # deactivates empty abandoned topics, and restores focus to the active branch's latest topic.
+    topic_restored = uuid4()
+    topic_abandoned = uuid4()
     live_asst = uuid4()
     dead_asst = uuid4()
     t_live = SimpleNamespace(
         id=uuid4(),
-        topic_id=topic_id,
+        topic_id=topic_restored,
+        turn_index=2,
         assistant_message_id=live_asst,
         is_active_branch=False,
         is_compacted=False,
@@ -180,7 +183,8 @@ async def test_cold_archive_and_branch_switch_marks_affected_topics_for_recompac
     )
     t_dead = SimpleNamespace(
         id=uuid4(),
-        topic_id=topic_id,
+        topic_id=topic_abandoned,
+        turn_index=3,
         assistant_message_id=dead_asst,
         is_active_branch=True,
         is_compacted=True,
@@ -191,6 +195,9 @@ async def test_cold_archive_and_branch_switch_marks_affected_topics_for_recompac
             _scalar_result(all_items=[t_live, t_dead]),
             _scalar_result(),  # UPDATE conversation_topics SET summary_brief='', needs_recompaction=True
             _scalar_result(),  # UPDATE memory_turns SET is_compacted=False
+            _scalar_result(),  # UPDATE empty abandoned topics SET is_active=False, is_current_focus=False
+            _scalar_result(all_items=[]),  # clear_focus_topic
+            _scalar_result(),  # UPDATE latest active topic SET is_active=True, is_current_focus=True
         ]
     )
 
@@ -201,8 +208,7 @@ async def test_cold_archive_and_branch_switch_marks_affected_topics_for_recompac
     )
     assert deactivated == [t_dead.id]
     assert reactivated == [t_live.id]
-    assert affected_ids == [topic_id]
+    assert set(affected_ids) == {topic_restored, topic_abandoned}
     assert t_dead.is_active_branch is False
     assert t_live.is_active_branch is True
-    # 1 SELECT + 2 UPDATE statements executed (clearing stale brief + resetting turns to uncompacted)
-    assert db.execute.await_count == 3
+    assert db.execute.await_count == 6
