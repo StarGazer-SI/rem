@@ -78,6 +78,18 @@ class WorkspaceRepository:
                 out[p.user_id] = name
         return out
 
+    async def resolve_avatar_urls(self, user_ids: Sequence[UUID]) -> dict[UUID, str]:
+        """Resolve authenticated API avatar URLs for users who have uploaded a profile photo."""
+        uniq = list(dict.fromkeys(uid for uid in user_ids if uid is not None))
+        if not uniq or not hasattr(self.db, "execute"):
+            return {}
+        stmt = select(UserProfile.user_id).where(
+            UserProfile.user_id.in_(uniq),
+            UserProfile.avatar_s3_key.is_not(None),
+        )
+        uids = (await self.db.execute(stmt)).scalars().all()
+        return {uid: f"/api/private/profile/{uid}/avatar" for uid in uids}
+
     async def search_org_directory(
         self,
         *,

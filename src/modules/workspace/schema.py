@@ -119,6 +119,7 @@ class OrgUserDirectoryItem(_CamelModel):
     username: str
     display_name: str | None = None
     avatar_s3_key: str | None = None
+    avatar_url: str | None = None
     is_workspace_member: bool = False
 
 
@@ -170,6 +171,7 @@ class WorkspaceMemberItem(_CamelModel):
     user_id: UUID
     role: WorkspaceRole
     display_name: str | None = None
+    avatar_url: str | None = None
     custom_roles: list[WorkspaceCustomRoleItem] = Field(default_factory=list)
     effective_permissions: list[str] = Field(default_factory=list)
     joined_at: datetime
@@ -503,6 +505,7 @@ class WorkspaceMessageItem(_CamelModel):
     sender_type: WorkspaceMessageSenderType
     sender_user_id: UUID | None = None
     sender_name: str | None = None
+    sender_avatar_url: str | None = None
     reply_to_message_id: UUID | None = None
     content: str
     status: WorkspaceMessageStatus

@@ -106,6 +106,32 @@ class UserProfileService:
             logger.warning(f"Failed to presign avatar URL for key '{avatar_s3_key}': {exc}")
             return None
 
+    async def get_user_avatar_bytes(
+        self,
+        *,
+        target_user_id: UUID,
+    ) -> tuple[bytes, str]:
+        """Fetch verified profile photo bytes for any user so teammates can see each other's avatars."""
+        profile = await self._profile_repo.get_by_id(target_user_id)
+        if profile is None or not profile.avatar_s3_key:
+            raise NotFoundException(
+                message="Profile photo not found.",
+                error_code="AVATAR_NOT_FOUND",
+            )
+        try:
+            data, content_type = await self._s3_service.download_bytes(
+                profile.avatar_s3_key
+            )
+        except Exception as exc:
+            logger.warning(
+                f"Failed to download avatar for user={target_user_id} key='{profile.avatar_s3_key}': {exc}"
+            )
+            raise NotFoundException(
+                message="Profile photo unavailable.",
+                error_code="AVATAR_NOT_FOUND",
+            ) from exc
+        return data, (content_type or "image/jpeg")
+
     async def _to_response(
         self,
         profile: UserProfile,

@@ -1,6 +1,6 @@
 from uuid import UUID
 
-from fastapi import APIRouter, Depends, File, Request, UploadFile, status
+from fastapi import APIRouter, Depends, File, Request, Response, UploadFile, status
 
 from dependencies.current_user import (
     get_current_user_id,
@@ -19,6 +19,30 @@ router = APIRouter(
     prefix="/api/private/profile",
     tags=["Private: User Profile Onboarding & Management"],
 )
+
+
+@router.get(
+    "/{target_user_id}/avatar",
+    summary="Retrieve a user's profile photo for authenticated teammates.",
+    status_code=status.HTTP_200_OK,
+    dependencies=[
+        Depends(rate_limit_by_user(max_requests=240, window_sec=60)),
+    ],
+)
+async def get_user_avatar(
+    target_user_id: UUID,
+    _viewer_user_id: UUID = Depends(get_current_user_id),
+    service: UserProfileService = Depends(),
+) -> Response:
+    """Streams any user's uploaded profile photo so avatars display globally across Workspaces & Admin views."""
+    data, content_type = await service.get_user_avatar_bytes(
+        target_user_id=target_user_id
+    )
+    return Response(
+        content=data,
+        media_type=content_type,
+        headers={"Cache-Control": "private, max-age=300"},
+    )
 
 
 @router.get(

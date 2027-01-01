@@ -395,7 +395,9 @@ class WorkspaceService:
     ) -> WorkspaceMemberListResponse:
         await self.require_membership(workspace_id=workspace_id, user_id=user_id)
         members = await self.repo.list_members(workspace_id)
-        names = await self.repo.resolve_display_names([m.user_id for m in members])
+        member_uids = [m.user_id for m in members]
+        names = await self.repo.resolve_display_names(member_uids)
+        avatars = await self.repo.resolve_avatar_urls(member_uids)
         roles_map = await self.repo.get_member_custom_roles_map(
             workspace_id, [m.id for m in members]
         )
@@ -411,6 +413,7 @@ class WorkspaceService:
                     user_id=m.user_id,
                     role=m.role,
                     display_name=names.get(m.user_id),
+                    avatar_url=avatars.get(m.user_id),
                     custom_roles=[
                         WorkspaceCustomRoleItem.model_validate(r)
                         for r in roles_map.get(m.id, [])
@@ -599,17 +602,15 @@ class WorkspaceService:
         if existing is not None:
             channel = existing
         else:
-            other_names = [names.get(pid, "Teammate") for pid in participants if pid != user_id]
             auto_label = (
                 payload.name.strip()[:80]
                 if payload.name and payload.name.strip()
                 else f"dm-{generate_uuid().hex[:8]}"
             )
-            desc = ", ".join(other_names)[:500] if other_names else "Direct message"
             channel = await self.repo.create_channel(
                 workspace_id=workspace_id,
                 name=auto_label,
-                description=desc,
+                description=None,
                 custom_instructions=None,
                 channel_type=ChannelType.DM,
                 visibility=ChannelVisibility.PRIVATE,
@@ -621,8 +622,11 @@ class WorkspaceService:
             await self.db.commit()
             await self.db.refresh(channel)
 
+        other_names = [names.get(pid, "Teammate") for pid in participants if pid != user_id]
+        viewer_desc = ", ".join(other_names)[:500] if other_names else "Direct message"
         item = WorkspaceChannelItem.model_validate(channel).model_copy(
             update={
+                "description": viewer_desc,
                 "dm_participant_ids": participants,
                 "dm_participant_names": [names.get(pid, "Teammate") for pid in participants],
             }
@@ -697,9 +701,18 @@ class WorkspaceService:
             )
             if c.channel_type == ChannelType.DM:
                 p_ids = dm_members_map.get(c.id, [])
+                other_names = [
+                    dm_names_map.get(uid, "Teammate")
+                    for uid in p_ids
+                    if uid != user_id
+                ]
+                viewer_desc = (
+                    ", ".join(other_names)[:500] if other_names else "Direct message"
+                )
                 dms.append(
                     base_item.model_copy(
                         update={
+                            "description": viewer_desc,
                             "dm_participant_ids": p_ids,
                             "dm_participant_names": [
                                 dm_names_map.get(uid, "Teammate") for uid in p_ids
@@ -1110,6 +1123,7 @@ class WorkspaceService:
         msg: WorkspaceMessage,
         display_names: dict[UUID, str],
         *,
+        avatar_urls: dict[UUID, str] | None = None,
         viewer_user_id: UUID | None = None,
         reactions: list[WorkspaceMessageReaction] | None = None,
         attachments: list[WorkspaceMessageAttachment] | None = None,
@@ -1117,10 +1131,13 @@ class WorkspaceService:
     ) -> WorkspaceMessageItem:
         if msg.sender_type == WorkspaceMessageSenderType.ASSISTANT:
             sender_name = "Rem"
+            sender_avatar_url = None
         elif msg.sender_user_id is not None:
             sender_name = display_names.get(msg.sender_user_id)
+            sender_avatar_url = (avatar_urls or {}).get(msg.sender_user_id)
         else:
             sender_name = None
+            sender_avatar_url = None
 
         reaction_items = (
             cls._summarize_reactions(reactions, viewer_user_id=viewer_user_id)
@@ -1137,6 +1154,7 @@ class WorkspaceService:
             sender_type=msg.sender_type,
             sender_user_id=msg.sender_user_id,
             sender_name=sender_name,
+            sender_avatar_url=sender_avatar_url,
             reply_to_message_id=msg.reply_to_message_id,
             content="" if msg.is_deleted else msg.content,
             status=msg.status,
@@ -1166,9 +1184,9 @@ class WorkspaceService:
         if not messages:
             return []
         msg_ids = [m.id for m in messages]
-        names = await self.repo.resolve_display_names(
-            [m.sender_user_id for m in messages if m.sender_user_id is not None]
-        )
+        sender_uids = [m.sender_user_id for m in messages if m.sender_user_id is not None]
+        names = await self.repo.resolve_display_names(sender_uids)
+        avatars = await self.repo.resolve_avatar_urls(sender_uids)
         reactions_map = await self.repo.get_reactions_for_messages(msg_ids)
         attachments_map = await self.repo.get_attachments_for_messages(msg_ids)
         pinned_ids = await self.repo.get_pinned_message_ids(channel_id, msg_ids)
@@ -1176,6 +1194,7 @@ class WorkspaceService:
             self._message_to_item(
                 m,
                 names,
+                avatar_urls=avatars,
                 viewer_user_id=viewer_user_id,
                 reactions=reactions_map.get(m.id, []),
                 attachments=attachments_map.get(m.id, []),
@@ -1325,9 +1344,13 @@ class WorkspaceService:
 
         all_uids = [user_id, *[m.sender_user_id for m in prior_msgs if m.sender_user_id]]
         display_names = await self.repo.resolve_display_names(all_uids)
+        avatar_urls = await self.repo.resolve_avatar_urls([user_id])
         sender_name = display_names.get(user_id)
         human_item = self._message_to_item(
-            human_msg, display_names, viewer_user_id=user_id
+            human_msg,
+            display_names,
+            avatar_urls=avatar_urls,
+            viewer_user_id=user_id,
         )
 
         # Stage-0 Engagement Gate (0ms overrides + DeBERTa zero-shot NLI)

@@ -207,7 +207,9 @@ class WorkspaceGovernanceService:
         await self.db.commit()
 
         members = await self.repo.list_members(workspace_id)
-        names = await self.repo.resolve_display_names([m.user_id for m in members])
+        member_uids = [m.user_id for m in members]
+        names = await self.repo.resolve_display_names(member_uids)
+        avatars = await self.repo.resolve_avatar_urls(member_uids)
         roles_map = await self.repo.get_member_custom_roles_map(
             workspace_id, [m.id for m in members]
         )
@@ -223,6 +225,7 @@ class WorkspaceGovernanceService:
                     user_id=m.user_id,
                     role=m.role,
                     display_name=names.get(m.user_id),
+                    avatar_url=avatars.get(m.user_id),
                     custom_roles=[
                         WorkspaceCustomRoleItem.model_validate(r)
                         for r in roles_map.get(m.id, [])
@@ -292,6 +295,11 @@ class WorkspaceGovernanceService:
                     else None
                 ),
                 avatar_s3_key=p.avatar_s3_key if p is not None else None,
+                avatar_url=(
+                    f"/api/private/profile/{u.id}/avatar"
+                    if p is not None and p.avatar_s3_key
+                    else None
+                ),
                 is_workspace_member=is_member,
             )
             for u, p, is_member in rows
