@@ -14,10 +14,13 @@ from modules.system.session import session_model  # noqa: F401
 from modules.system.audit_trail import audit_trail_model  # noqa: F401
 from modules.system.config import model as system_config_model  # noqa: F401
 from modules.personal_chat.chat import model as chat_model  # noqa: F401
+from modules.personal_chat.folders import model as folders_model  # noqa: F401
 from modules.coworkspace import model as workspace_documents_model  # noqa: F401
 from modules.personal_chat.agent import model as agent_model  # noqa: F401
 from modules.mcp_server import model as mcp_model  # noqa: F401
 from modules.model_memory.personal_chat import model as memory_model  # noqa: F401
+from modules.workspace import model as workspace_model  # noqa: F401
+from modules.model_memory.workspace_chat import model as workspace_memory_model  # noqa: F401
 from shares.rbac_enums import RoleName, SystemPermission
 
 

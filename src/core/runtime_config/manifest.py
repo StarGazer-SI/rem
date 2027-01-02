@@ -237,6 +237,11 @@ TIER_0_SPECS: tuple[Tier0FieldSpec, ...] = (
     Tier0FieldSpec("SEMANTIC_CHUNKING_BACKEND", "rag_infra", "Semantic chunking backend: openai_compatible | huggingface | disabled."),
     Tier0FieldSpec("SEMANTIC_CHUNKING_MODEL", "rag_infra", "HuggingFace semantic chunking model ID."),
     Tier0FieldSpec("SEMANTIC_CHUNKING_DEVICE", "rag_infra", "Device for local semantic chunking (cpu | cuda | mps)."),
+    Tier0FieldSpec("WORKSPACE_CLASSIFIER_ENABLED", "rag_infra", "Enable local zero-shot NLI classifier for Workspace Chat Auto-Assist."),
+    Tier0FieldSpec("WORKSPACE_CLASSIFIER_MODEL_NAME", "rag_infra", "HuggingFace model ID for the Workspace zero-shot NLI classifier."),
+    Tier0FieldSpec("WORKSPACE_CLASSIFIER_DEVICE", "rag_infra", "Inference device for Workspace classifier (auto | cuda | cpu)."),
+    Tier0FieldSpec("WORKSPACE_CLASSIFIER_MAX_CONCURRENCY", "rag_infra", "Maximum concurrent Workspace classifier inference threads."),
+    Tier0FieldSpec("WORKSPACE_CLASSIFIER_LOCAL_FILES_ONLY", "rag_infra", "Require Workspace classifier weights from local cache without network lookups."),
     Tier0FieldSpec("TOKENIZER_ENCODING", "rag_infra", "tiktoken encoding name."),
     Tier0FieldSpec("TIKTOKEN_CACHE_DIR", "rag_infra", "Offline cache directory for tiktoken."),
     Tier0FieldSpec(

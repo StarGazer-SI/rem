@@ -1,6 +1,6 @@
 <div align="center">
 
- # Rem: Agent for Team Workspace (v0.1)
+ # Rem: Agent for Team Workspace (v0.2)
  
  <img width="1917" height="872" alt="Preview" src="https://github.com/user-attachments/assets/42bb1eb3-4ab1-4158-be19-a51c77004d3f" />
 
@@ -36,9 +36,9 @@ Once installed, **`remctl`** opens the guided Setup Wizard in your browser (`htt
 
 **Using the pre-built GHCR image** *(against external Postgres/Redis/Qdrant/S3 in `.env`)*:
 ```bash
-docker run -d --name rem-api -p 8000:8000 --env-file .env --restart unless-stopped ghcr.io/stargazer-si/rem:0.1.0
+docker run -d --name rem-api -p 8000:8000 --env-file .env --restart unless-stopped ghcr.io/stargazer-si/rem:0.2.0
 ```
-*(For air-gapped / preloaded model caches, use `ghcr.io/stargazer-si/rem:0.1.0-offline`.)*
+*(For air-gapped / preloaded model caches, use `ghcr.io/stargazer-si/rem:0.2.0-offline`.)*
 
 **Or with Docker Compose from this repository:**
 1. Copy [`.env.example`](.env.example) to `.env` and set your model provider keys (or point to local Ollama).
