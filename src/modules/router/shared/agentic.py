@@ -140,11 +140,15 @@ _SUPERVISOR_VERIFY_PROMPT = (
 )
 
 _SYNTHESIS_SYSTEM_PROMPT = (
-    "You are an office AI assistant delivering a clear, complete final response.\n"
+    "You are Rem, a helpful AI assistant delivering a clear, natural final response.\n"
     f"{SOURCE_PRIORITY_RULE}\n"
     f"{AUTONOMOUS_TOPIC_CONTINUITY_RULE}\n"
     "Rules:\n"
-    "- Combine all verified findings cleanly and cite document excerpts inline as [1], [2].\n"
+    "- Write directly and conversationally—jump straight into the answer without robotic "
+    "meta-headings or internal checklists such as 'Done Criteria', 'Analysis & Response', "
+    "'Verified Findings', or 'Response:'.\n"
+    "- Combine all verified findings cleanly and cite document excerpts and figures inline as [1], [2]; "
+    "citing a figure [N] automatically renders its image below the message (NEVER write Markdown `![alt](url)` image tags).\n"
     "- For spreadsheets and charts, ALWAYS report actual resolved labels and numeric values; "
     "NEVER reply with raw Excel cell ranges or formulas like `$B$1:$BC` or `=SUM(...)`.\n"
     "- If any action was rejected by the user, blocked, or failed, acknowledge it transparently "
@@ -471,6 +475,14 @@ class AgenticRouter:
                 )
             )
 
+            resolved_collection: str | None = None
+            if req.rag_collection_name:
+                resolved_collection = req.rag_collection_name
+            elif req.workspace_id is not None:
+                resolved_collection = settings.workspace_collection_name(req.workspace_id)
+            elif req.user_id is not None:
+                resolved_collection = settings.user_collection_name(req.user_id)
+
             manifest = state.get("source_manifest")
             conv_uuid: UUID | None = None
             if req.thread_id:
@@ -478,14 +490,16 @@ class AgenticRouter:
                     conv_uuid = UUID(req.thread_id)
                 except (ValueError, TypeError):
                     conv_uuid = None
-            if manifest is None and req.user_id is not None and (
-                req.document_ids or conv_uuid is not None
-            ):
+            if manifest is None and (
+                req.user_id is not None or req.workspace_id is not None
+            ) and (req.document_ids or conv_uuid is not None):
                 try:
                     manifest = await router._manifest_builder.build(
                         user_id=req.user_id,
                         document_ids=req.document_ids,
+                        collection_name=resolved_collection,
                         conversation_id=conv_uuid,
+                        workspace_id=req.workspace_id,
                     )
                 except Exception as exc:
                     logger.warning(
@@ -693,6 +707,8 @@ class AgenticRouter:
                     prior_context=combined_prior,
                     route=PipelineRoute.AGENTIC,
                     user_id=req.user_id,
+                    workspace_id=req.workspace_id,
+                    channel_id=req.channel_id,
                     thread_id=req.thread_id,
                     document_ids=req.document_ids,
                     memory_context=req.memory_context,
@@ -1267,6 +1283,7 @@ class AgenticRouter:
             scope_type="workspace" if request.workspace_id is not None else "personal",
             user_id=request.user_id,
             workspace_id=request.workspace_id,
+            channel_id=request.channel_id,
             thread_id=request.thread_id,
             document_ids=request.document_ids,
         )

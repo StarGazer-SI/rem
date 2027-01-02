@@ -22,6 +22,10 @@ class ToolRequestScope(BaseModel):
         default=None,
         description="Owning workspace UUID when executing inside a Workspace Chat channel/thread.",
     )
+    channel_id: UUID | None = Field(
+        default=None,
+        description="Owning workspace channel UUID when executing inside a Workspace Chat channel/thread.",
+    )
     thread_id: str | None = Field(
         default=None,
         description="Active conversation/channel/thread ID used to isolate turn memory lookups.",
@@ -38,6 +42,10 @@ class ToolRequestScope(BaseModel):
         default_factory=set,
         description="Chunk IDs already shown to the model so re-retrieval avoids duplicates.",
     )
+    registered_chunks: list[RetrievedChunk] = Field(
+        default_factory=list,
+        description="Ordered deduplicated chunks discovered across initial retrieval and MCP tool calls.",
+    )
     web_tools_disabled: bool = Field(
         default=False,
         description=(
@@ -52,8 +60,12 @@ class ToolRequestScope(BaseModel):
 
     def register_chunks(self, chunks: Iterable[RetrievedChunk]) -> None:
         """Record newly surfaced chunks and any S3 image asset keys they reference."""
+        existing_ids = {c.chunk_id for c in self.registered_chunks}
         for chunk in chunks:
             self.seen_chunk_ids.add(chunk.chunk_id)
+            if chunk.chunk_id not in existing_ids:
+                self.registered_chunks.append(chunk)
+                existing_ids.add(chunk.chunk_id)
             if (
                 chunk.asset_metadata is not None
                 and chunk.asset_metadata.asset_key

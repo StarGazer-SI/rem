@@ -5,12 +5,14 @@ from fastapi import (
     APIRouter,
     Depends,
     File,
+    Header,
     Query,
     UploadFile,
     WebSocket,
     WebSocketDisconnect,
     status,
 )
+from fastapi.responses import StreamingResponse
 from loguru import logger
 
 from clients.postgres_client import postgres_session
@@ -35,9 +37,11 @@ from modules.workspace.schema import (
     AddWorkspaceMemberRequest,
     AdminDefaultChannelOrderRequest,
     AssignMemberCustomRolesRequest,
+    CancelWorkspaceRunResponse,
     CatchMeUpResponse,
     ChannelDocumentDetailResponse,
     ChannelDocumentListResponse,
+    ChannelKnowledgeDocumentListResponse,
     ChannelReadStateResponse,
     ChannelRoleAccessResponse,
     CreateChannelCategoryRequest,
@@ -52,10 +56,12 @@ from modules.workspace.schema import (
     DiscussDocumentQuoteRequest,
     EditWorkspaceMessageRequest,
     InsertIntoChannelDocumentRequest,
+    LinkChannelKnowledgeDocumentsRequest,
     MarkChannelReadRequest,
     OrgUserDirectoryResponse,
     PinTopicToWorkspaceMemoryRequest,
     PinTopicToWorkspaceMemoryResponse,
+    RegenerateWorkspaceMessageRequest,
     SendWorkspaceMessageRequest,
     SetChannelRoleAccessRequest,
     ToggleReactionRequest,
@@ -874,6 +880,88 @@ async def delete_message(
 
 
 @router.post(
+    "/{workspace_id}/channels/{channel_id}/messages/{message_id}/regenerate",
+    summary="Regenerate an assistant message by creating a NEW flagged message (non-destructive)",
+    status_code=status.HTTP_201_CREATED,
+    response_model=WorkspaceSendMessageResponse,
+    dependencies=[Depends(rate_limit_by_user(max_requests=30, window_sec=60))],
+)
+async def regenerate_message(
+    workspace_id: UUID,
+    channel_id: UUID,
+    message_id: UUID,
+    payload: RegenerateWorkspaceMessageRequest | None = None,
+    user_id: UUID = Depends(require_user_profile_and_get_id),
+    service: WorkspaceService = Depends(get_workspace_service),
+) -> WorkspaceSendMessageResponse:
+    return await service.regenerate_message(
+        workspace_id=workspace_id,
+        channel_id=channel_id,
+        message_id=message_id,
+        user_id=user_id,
+        payload=payload,
+    )
+
+
+@router.get(
+    "/{workspace_id}/channels/{channel_id}/runs/{run_id}/stream",
+    summary="Subscribe to a Workspace AI run via Server-Sent Events (SSE) with Last-Event-ID replay",
+    status_code=status.HTTP_200_OK,
+    dependencies=[Depends(rate_limit_by_user(max_requests=120, window_sec=60))],
+)
+async def stream_workspace_run(
+    workspace_id: UUID,
+    channel_id: UUID,
+    run_id: UUID,
+    after_seq: int = Query(default=0, ge=0),
+    last_event_id: str | None = Header(default=None, alias="Last-Event-ID"),
+    user_id: UUID = Depends(require_user_profile_and_get_id),
+    service: WorkspaceService = Depends(get_workspace_service),
+) -> StreamingResponse:
+    resolved_after_seq = after_seq
+    if last_event_id and last_event_id.strip().isdigit():
+        resolved_after_seq = max(resolved_after_seq, int(last_event_id.strip()))
+    generator = await service.stream_run_sse(
+        workspace_id=workspace_id,
+        channel_id=channel_id,
+        run_id=run_id,
+        user_id=user_id,
+        after_seq=resolved_after_seq,
+    )
+    return StreamingResponse(
+        generator,
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.post(
+    "/{workspace_id}/channels/{channel_id}/runs/{run_id}/cancel",
+    summary="Cancel an active or queued Workspace AI run",
+    status_code=status.HTTP_200_OK,
+    response_model=CancelWorkspaceRunResponse,
+    dependencies=[Depends(rate_limit_by_user(max_requests=60, window_sec=60))],
+)
+async def cancel_workspace_run(
+    workspace_id: UUID,
+    channel_id: UUID,
+    run_id: UUID,
+    user_id: UUID = Depends(require_user_profile_and_get_id),
+    service: WorkspaceService = Depends(get_workspace_service),
+) -> CancelWorkspaceRunResponse:
+    return await service.cancel_run(
+        workspace_id=workspace_id,
+        channel_id=channel_id,
+        run_id=run_id,
+        user_id=user_id,
+    )
+
+
+@router.post(
     "/{workspace_id}/channels/{channel_id}/messages/{message_id}/reactions",
     summary="Toggle an emoji reaction on a workspace message",
     status_code=status.HTTP_200_OK,
@@ -1104,6 +1192,70 @@ async def pin_topic_to_workspace_memory(
         topic_id=topic_id,
         user_id=user_id,
         payload=payload,
+    )
+
+
+@router.get(
+    "/{workspace_id}/channels/{channel_id}/knowledge-documents",
+    summary="List RAG-indexed knowledge documents scoped to a Workspace channel",
+    status_code=status.HTTP_200_OK,
+    response_model=ChannelKnowledgeDocumentListResponse,
+    dependencies=[Depends(rate_limit_by_user(max_requests=60, window_sec=60))],
+)
+async def list_channel_knowledge_documents(
+    workspace_id: UUID,
+    channel_id: UUID,
+    user_id: UUID = Depends(require_user_profile_and_get_id),
+    service: WorkspaceService = Depends(get_workspace_service),
+) -> ChannelKnowledgeDocumentListResponse:
+    return await service.list_channel_knowledge_documents(
+        workspace_id=workspace_id,
+        channel_id=channel_id,
+        user_id=user_id,
+    )
+
+
+@router.post(
+    "/{workspace_id}/channels/{channel_id}/knowledge-documents",
+    summary="Link uploaded RAG documents into a Workspace channel's shared AI scope",
+    status_code=status.HTTP_201_CREATED,
+    response_model=ChannelKnowledgeDocumentListResponse,
+    dependencies=[Depends(rate_limit_by_user(max_requests=30, window_sec=60))],
+)
+async def link_channel_knowledge_documents(
+    workspace_id: UUID,
+    channel_id: UUID,
+    payload: LinkChannelKnowledgeDocumentsRequest,
+    user_id: UUID = Depends(require_user_profile_and_get_id),
+    service: WorkspaceService = Depends(get_workspace_service),
+) -> ChannelKnowledgeDocumentListResponse:
+    return await service.link_channel_knowledge_documents(
+        workspace_id=workspace_id,
+        channel_id=channel_id,
+        user_id=user_id,
+        payload=payload,
+    )
+
+
+@router.delete(
+    "/{workspace_id}/channels/{channel_id}/knowledge-documents/{document_id}",
+    summary="Unlink a RAG knowledge document from a Workspace channel",
+    status_code=status.HTTP_200_OK,
+    response_model=ChannelKnowledgeDocumentListResponse,
+    dependencies=[Depends(rate_limit_by_user(max_requests=30, window_sec=60))],
+)
+async def unlink_channel_knowledge_document(
+    workspace_id: UUID,
+    channel_id: UUID,
+    document_id: UUID,
+    user_id: UUID = Depends(require_user_profile_and_get_id),
+    service: WorkspaceService = Depends(get_workspace_service),
+) -> ChannelKnowledgeDocumentListResponse:
+    return await service.unlink_channel_knowledge_document(
+        workspace_id=workspace_id,
+        channel_id=channel_id,
+        document_id=document_id,
+        user_id=user_id,
     )
 
 

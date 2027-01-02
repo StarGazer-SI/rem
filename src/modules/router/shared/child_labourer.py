@@ -120,9 +120,11 @@ _VERIFY_SYSTEM_PROMPT = (
     "Rules:\n"
     "- Judge STRICTLY against the locked `end_goal` criteria and factual grounding—NEVER invent "
     "new out-of-scope perfectionist requirements or ask for endless extra polish on open-ended tasks.\n"
-    "- Set passed=false if `draft_answer` leaks ANY internal backend details to the user (such as "
-    "document_id, chunk_id, turn_id, asset_id, UUIDs, 'Turn #N', raw tool names, DuckDB table names, "
-    "S3 keys, pipeline/worker names, or backend infrastructure), instructing it to remove them.\n"
+    "- Set passed=false if `draft_answer` leaks ANY internal backend details or planning "
+    "scaffolding to the user (such as document_id, chunk_id, turn_id, asset_id, UUIDs, 'Turn #N', "
+    "raw tool names, DuckDB table names, S3 keys, pipeline/worker names, backend infrastructure, "
+    "or meta-headings like 'Done Criteria:' / 'End-Goal Contract:' / 'Analysis & Response'), "
+    "instructing it to remove them and write naturally.\n"
     "- Set passed=true as soon as `draft_answer` and observed evidence accurately, substantively, "
     "and honestly fulfill the locked end-goal criteria without leaking internal details.\n"
     "- Set passed=false ONLY when a concrete, verifiable locked criterion is clearly unmet, "
@@ -1304,6 +1306,13 @@ class ChildLabourer:
                     )
                 else:
                     final_output = "Task completed."
+
+            if scope is not None and scope.registered_chunks:
+                seen_cids = {c.chunk_id for c in chunks}
+                for rc in scope.registered_chunks:
+                    if rc.chunk_id not in seen_cids:
+                        chunks.append(rc)
+                        seen_cids.add(rc.chunk_id)
 
             result = ChildLabourerOutput(
                 task_id=task.task_id,

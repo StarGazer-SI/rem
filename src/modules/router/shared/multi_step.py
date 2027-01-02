@@ -56,7 +56,6 @@ from modules.rag.retriever.document_retriever import DocumentRetriever
 from modules.rag.retriever.schema import RetrievedChunk
 from modules.router.guardrails import (
     AUTONOMOUS_TOPIC_CONTINUITY_RULE,
-    END_GOAL_CONVERGENCE_RULE,
     INTERNAL_NON_DISCLOSURE_RULE,
     SOURCE_PRIORITY_RULE,
 )
@@ -103,13 +102,16 @@ _SUBQUERY_SYSTEM_PROMPT = (
 )
 
 _MULTI_STEP_SYNTHESIS_PROMPT = (
-    "You are an analytical office AI assistant delivering a clear, verified final answer.\n"
+    "You are Rem, a helpful analytical AI assistant delivering a clear, natural final answer.\n"
     f"{SOURCE_PRIORITY_RULE}\n"
     f"{AUTONOMOUS_TOPIC_CONTINUITY_RULE}\n"
-    f"{END_GOAL_CONVERGENCE_RULE}\n"
     "Rules:\n"
+    "- Write directly and conversationally—jump straight into the answer without robotic "
+    "meta-headings or internal checklists such as 'Done Criteria', 'Analysis & Response', "
+    "'Verified Findings', or 'Response:'.\n"
     "- Present the verified findings clearly, concisely, and completely.\n"
-    "- Cite retrieved document excerpts inline with bracket numbers like [1], [2].\n"
+    "- Cite retrieved document excerpts and figures inline with bracket numbers like [1], [2]; "
+    "citing a figure [N] automatically renders its image below the message (NEVER write Markdown `![alt](url)` image tags).\n"
     "- For spreadsheets and charts, ALWAYS report actual resolved labels and numeric values; "
     "NEVER reply with raw Excel cell ranges or formulas like `$B$1:$BC` or `=SUM(...)`.\n"
     "- If the investigation hit a blocker or partial evidence gap, report it transparently in plain "
@@ -435,6 +437,14 @@ class MultiStepRouter:
             writer = get_stream_writer()
             req = state["request"]
             step_logs: list[MultiStepStepLog] = []
+            resolved_collection: str | None = None
+            if req.rag_collection_name:
+                resolved_collection = req.rag_collection_name
+            elif req.workspace_id is not None:
+                resolved_collection = settings.workspace_collection_name(req.workspace_id)
+            elif req.user_id is not None:
+                resolved_collection = settings.user_collection_name(req.user_id)
+
             manifest = SourceManifest()
             conv_uuid: UUID | None = None
             if req.thread_id:
@@ -442,12 +452,16 @@ class MultiStepRouter:
                     conv_uuid = UUID(req.thread_id)
                 except (ValueError, TypeError):
                     conv_uuid = None
-            if req.user_id is not None and (req.document_ids or conv_uuid is not None):
+            if (req.user_id is not None or req.workspace_id is not None) and (
+                req.document_ids or conv_uuid is not None
+            ):
                 try:
                     manifest = await router._get_corrective_retriever().manifest_builder.build(
                         user_id=req.user_id,
                         document_ids=req.document_ids,
+                        collection_name=resolved_collection,
                         conversation_id=conv_uuid,
+                        workspace_id=req.workspace_id,
                     )
                 except Exception as exc:
                     logger.warning(
@@ -456,7 +470,7 @@ class MultiStepRouter:
                         exc,
                     )
 
-            if req.chunks or req.user_id is None or not req.query:
+            if req.chunks or (req.user_id is None and req.workspace_id is None) or not req.query:
                 return {
                     "sub_queries": [req.query] if req.query else [],
                     "source_manifest": manifest,
@@ -562,8 +576,16 @@ class MultiStepRouter:
             configurable = (config or {}).get("configurable") or {}
             scope: ToolRequestScope | None = configurable.get("scope")
 
+            resolved_collection: str | None = None
+            if req.rag_collection_name:
+                resolved_collection = req.rag_collection_name
+            elif req.workspace_id is not None:
+                resolved_collection = settings.workspace_collection_name(req.workspace_id)
+            elif req.user_id is not None:
+                resolved_collection = settings.user_collection_name(req.user_id)
+
             chunks: list[RetrievedChunk] = list(req.chunks)
-            if not chunks and req.user_id is not None and sub_queries:
+            if not chunks and (req.user_id is not None or req.workspace_id is not None) and sub_queries:
                 ret_start = time.perf_counter()
                 manifest_obj = state.get("source_manifest")
                 doc_filenames = extract_manifest_filenames(
@@ -666,6 +688,8 @@ class MultiStepRouter:
                             reranker=router._get_reranker(),
                             hydrator=router._get_hydrator(),
                             manifest=state.get("source_manifest"),
+                            collection_name=resolved_collection,
+                            workspace_id=req.workspace_id,
                             retrieve_top_k=router.retrieve_top_k_per_query,
                             rerank_max_k=router.rerank_max_k,
                             rerank_token_budget=router.rerank_token_budget,
@@ -727,6 +751,8 @@ class MultiStepRouter:
                 prior_context=combined_prior or None,
                 route=PipelineRoute.MULTI_STEP,
                 user_id=req.user_id,
+                workspace_id=req.workspace_id,
+                channel_id=req.channel_id,
                 thread_id=req.thread_id,
                 document_ids=req.document_ids,
                 memory_context=req.memory_context,
@@ -975,6 +1001,7 @@ class MultiStepRouter:
             scope_type="workspace" if request.workspace_id is not None else "personal",
             user_id=request.user_id,
             workspace_id=request.workspace_id,
+            channel_id=request.channel_id,
             thread_id=request.thread_id,
             document_ids=request.document_ids,
         )

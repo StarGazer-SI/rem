@@ -94,6 +94,14 @@ class BaseTopicMemoryService:
     def _default_vector_store(self) -> TopicMemoryVectorStore:
         return TopicMemoryVectorStore()
 
+    def _default_summarizer(self) -> MemorySummarizerEngine | None:
+        return None
+
+    def _get_summarizer(self) -> MemorySummarizerEngine | None:
+        if self._summarizer is None:
+            self._summarizer = self._default_summarizer()
+        return self._summarizer
+
     def _cache_kwargs(self) -> dict[str, Any]:
         return (
             {"scope_prefix": self.cache_scope_prefix}
@@ -168,7 +176,7 @@ class BaseTopicMemoryService:
             self._write_graph = build_memory_write_graph(
                 vector_store=self._get_vector_store(),
                 drift_engine=self._drift_engine,
-                summarizer=self._summarizer,
+                summarizer=self._get_summarizer(),
                 cache_utils=self._get_cache_utils(),
                 cache_scope_prefix=self.cache_scope_prefix,
             )

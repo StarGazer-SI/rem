@@ -8,6 +8,8 @@ from sqlalchemy import and_, delete, desc, func, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from base.postgres_base import generate_uuid
+from core.settings import settings
+from modules.rag.ingestion_pipeline.model import Document, IngestedDocument, IngestionStatus
 from modules.system.authentication.auth_model import User, UserStatus
 from modules.system.profile.user_profile_model import UserProfile
 from modules.workspace.model import (
@@ -42,6 +44,9 @@ from modules.workspace.model import (
 )
 
 _SLUG_CLEAN_RE = re.compile(r"[^a-z0-9-]+")
+_DUPLICATE_EXISTING_DOC_RE = re.compile(
+    r"Duplicate\s*\([^)]*\)\s*of\s+([0-9a-fA-F-]{36})"
+)
 
 
 def slugify_workspace_name(name: str) -> str:
@@ -1040,6 +1045,10 @@ class WorkspaceRepository:
         conditions = [
             WorkspaceMessage.workspace_id == workspace_id,
             WorkspaceMessage.channel_id == channel_id,
+            or_(
+                WorkspaceMessage.sender_type != WorkspaceMessageSenderType.SYSTEM,
+                WorkspaceMessage.is_deleted.is_(False),
+            ),
         ]
         if thread_id is not None:
             conditions.append(WorkspaceMessage.thread_id == thread_id)
@@ -1068,6 +1077,7 @@ class WorkspaceRepository:
         status: WorkspaceMessageStatus,
         citations_json: list[dict[str, Any]] | None = None,
         metadata_json: dict[str, Any] | None = None,
+        merge_metadata: bool = True,
         mark_edited: bool = False,
     ) -> WorkspaceMessage | None:
         msg = (
@@ -1084,9 +1094,41 @@ class WorkspaceRepository:
         if citations_json is not None:
             msg.citations_json = list(citations_json)
         if metadata_json is not None:
-            msg.metadata_json = dict(metadata_json)
+            if merge_metadata and isinstance(msg.metadata_json, dict):
+                merged = dict(msg.metadata_json)
+                merged.update(metadata_json)
+                msg.metadata_json = merged
+            else:
+                msg.metadata_json = dict(metadata_json)
         await self.db.flush()
         return msg
+
+    async def get_latest_preceding_human_message(
+        self,
+        *,
+        workspace_id: UUID,
+        channel_id: UUID,
+        thread_id: UUID | None,
+        before_turn_index: int,
+    ) -> WorkspaceMessage | None:
+        conditions = [
+            WorkspaceMessage.workspace_id == workspace_id,
+            WorkspaceMessage.channel_id == channel_id,
+            WorkspaceMessage.sender_type == WorkspaceMessageSenderType.HUMAN,
+            WorkspaceMessage.is_deleted.is_(False),
+            WorkspaceMessage.turn_index < before_turn_index,
+        ]
+        if thread_id is not None:
+            conditions.append(WorkspaceMessage.thread_id == thread_id)
+        else:
+            conditions.append(WorkspaceMessage.thread_id.is_(None))
+        stmt = (
+            select(WorkspaceMessage)
+            .where(and_(*conditions))
+            .order_by(WorkspaceMessage.turn_index.desc())
+            .limit(1)
+        )
+        return (await self.db.execute(stmt)).scalar_one_or_none()
 
     async def soft_delete_message(self, message: WorkspaceMessage) -> WorkspaceMessage:
         message.is_deleted = True
@@ -1301,6 +1343,7 @@ class WorkspaceRepository:
         mime_type: str | None,
         file_size_bytes: int | None,
         storage_key: str,
+        ingestion_document_id: UUID | None = None,
     ) -> WorkspaceMessageAttachment:
         row = WorkspaceMessageAttachment(
             id=generate_uuid(),
@@ -1312,6 +1355,7 @@ class WorkspaceRepository:
             mime_type=mime_type,
             file_size_bytes=file_size_bytes,
             storage_key=storage_key,
+            ingestion_document_id=ingestion_document_id,
         )
         self.db.add(row)
         await self.db.flush()
@@ -1366,8 +1410,198 @@ class WorkspaceRepository:
         await self.db.flush()
         return run
 
+    async def resolve_canonical_workspace_document_ids(
+        self,
+        *,
+        workspace_id: UUID,
+        document_ids: Sequence[UUID],
+    ) -> dict[UUID, UUID]:
+        """Map any deduplicated workspace document IDs to their canonical indexed Document ID.
+
+        Handles race conditions where background deduplication completes before
+        or after ``WorkspaceMessageAttachment`` rows are created in Postgres.
+        """
+        uniq = list(dict.fromkeys(document_ids))
+        if not uniq:
+            return {}
+
+        collection_name = settings.workspace_collection_name(workspace_id)
+        dup_rows = (
+            await self.db.execute(
+                select(
+                    IngestedDocument.document_id,
+                    IngestedDocument.content_hash,
+                    IngestedDocument.error_message,
+                ).where(
+                    IngestedDocument.document_id.in_(uniq),
+                    IngestedDocument.collection_name == collection_name,
+                    IngestedDocument.ingested_at.is_(None),
+                )
+            )
+        ).all()
+        if not dup_rows:
+            return {}
+
+        hashes = list(
+            dict.fromkeys(h for _, h, _ in dup_rows if isinstance(h, str) and h.strip())
+        )
+        canonical_by_hash: dict[str, UUID] = {}
+        if hashes:
+            indexed_rows = (
+                await self.db.execute(
+                    select(
+                        IngestedDocument.content_hash,
+                        IngestedDocument.document_id,
+                    )
+                    .join(Document, Document.id == IngestedDocument.document_id)
+                    .where(
+                        IngestedDocument.collection_name == collection_name,
+                        IngestedDocument.content_hash.in_(hashes),
+                        IngestedDocument.ingested_at.is_not(None),
+                        Document.status == IngestionStatus.COMPLETED,
+                    )
+                )
+            ).all()
+            for content_hash, canon_id in indexed_rows:
+                canonical_by_hash.setdefault(content_hash, canon_id)
+
+        resolved: dict[UUID, UUID] = {}
+        fallback_candidates: dict[UUID, UUID] = {}
+        for dup_doc_id, content_hash, error_message in dup_rows:
+            canon_id = canonical_by_hash.get(content_hash) if content_hash else None
+            if canon_id is not None and canon_id != dup_doc_id:
+                resolved[dup_doc_id] = canon_id
+                continue
+            if isinstance(error_message, str):
+                m = _DUPLICATE_EXISTING_DOC_RE.search(error_message)
+                if m:
+                    try:
+                        parsed = UUID(m.group(1))
+                        if parsed != dup_doc_id:
+                            fallback_candidates[dup_doc_id] = parsed
+                    except ValueError:
+                        pass
+
+        if fallback_candidates:
+            valid_targets = set(
+                (
+                    await self.db.execute(
+                        select(Document.id).where(
+                            Document.id.in_(list(set(fallback_candidates.values()))),
+                            Document.status == IngestionStatus.COMPLETED,
+                        )
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            for dup_doc_id, cand_id in fallback_candidates.items():
+                if cand_id in valid_targets:
+                    resolved[dup_doc_id] = cand_id
+
+        return resolved
+
+    async def list_channel_knowledge_documents(
+        self,
+        *,
+        workspace_id: UUID,
+        channel_id: UUID,
+    ) -> list[tuple[Document, UUID | None]]:
+        """List all RAG Document rows linked to `channel_id` via WorkspaceMessageAttachment.
+
+        Self-heals any attachments pointing at a deduplicated FAILED upload by
+        repointing them to the canonical COMPLETED document in the workspace collection.
+        """
+        stmt = (
+            select(Document, WorkspaceMessageAttachment.uploaded_by_user_id)
+            .join(
+                WorkspaceMessageAttachment,
+                WorkspaceMessageAttachment.ingestion_document_id == Document.id,
+            )
+            .where(
+                WorkspaceMessageAttachment.workspace_id == workspace_id,
+                WorkspaceMessageAttachment.channel_id == channel_id,
+            )
+            .order_by(desc(WorkspaceMessageAttachment.created_at))
+        )
+        rows = (await self.db.execute(stmt)).all()
+
+        failed_ids = [
+            doc.id
+            for doc, _ in rows
+            if doc.status == IngestionStatus.FAILED
+        ]
+        repoint_map: dict[UUID, UUID] = {}
+        canonical_docs: dict[UUID, Document] = {}
+        if failed_ids:
+            repoint_map = await self.resolve_canonical_workspace_document_ids(
+                workspace_id=workspace_id,
+                document_ids=failed_ids,
+            )
+            if repoint_map:
+                for dup_id, canon_id in repoint_map.items():
+                    await self.db.execute(
+                        update(WorkspaceMessageAttachment)
+                        .where(
+                            WorkspaceMessageAttachment.workspace_id == workspace_id,
+                            WorkspaceMessageAttachment.channel_id == channel_id,
+                            WorkspaceMessageAttachment.ingestion_document_id == dup_id,
+                        )
+                        .values(ingestion_document_id=canon_id)
+                    )
+                await self.db.flush()
+                canon_list = await self.get_documents_by_ids(list(repoint_map.values()))
+                canonical_docs = {d.id: d for d in canon_list}
+
+        seen: set[UUID] = set()
+        out: list[tuple[Document, UUID | None]] = []
+        for doc, uploader_id in rows:
+            effective_doc = canonical_docs.get(repoint_map.get(doc.id, doc.id), doc)
+            if effective_doc.id in seen:
+                continue
+            seen.add(effective_doc.id)
+            out.append((effective_doc, uploader_id or effective_doc.user_id))
+        return out
+
+    async def unlink_channel_knowledge_document(
+        self,
+        *,
+        workspace_id: UUID,
+        channel_id: UUID,
+        document_id: UUID,
+    ) -> int:
+        """Remove a RAG document link from channel attachments."""
+        stmt = select(WorkspaceMessageAttachment).where(
+            WorkspaceMessageAttachment.workspace_id == workspace_id,
+            WorkspaceMessageAttachment.channel_id == channel_id,
+            WorkspaceMessageAttachment.ingestion_document_id == document_id,
+        )
+        rows = list((await self.db.execute(stmt)).scalars().all())
+        for row in rows:
+            row.ingestion_document_id = None
+        await self.db.flush()
+        return len(rows)
+
+    async def get_documents_by_ids(self, document_ids: Sequence[UUID]) -> list[Document]:
+        uniq = list(dict.fromkeys(document_ids))
+        if not uniq:
+            return []
+        stmt = select(Document).where(Document.id.in_(uniq))
+        return list((await self.db.execute(stmt)).scalars().all())
+
     async def get_agent_run(self, run_id: UUID) -> WorkspaceAgentRun | None:
         stmt = select(WorkspaceAgentRun).where(WorkspaceAgentRun.id == run_id).limit(1)
+        return (await self.db.execute(stmt)).scalar_one_or_none()
+
+    async def get_agent_run_by_response_message(
+        self, response_message_id: UUID
+    ) -> WorkspaceAgentRun | None:
+        stmt = (
+            select(WorkspaceAgentRun)
+            .where(WorkspaceAgentRun.response_message_id == response_message_id)
+            .order_by(desc(WorkspaceAgentRun.created_at))
+            .limit(1)
+        )
         return (await self.db.execute(stmt)).scalar_one_or_none()
 
     async def get_pending_hil_for_stream(

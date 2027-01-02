@@ -50,18 +50,29 @@ class DocumentRetrievalService:
     def _collection_name_for_scope(self) -> str:
         """Resolve the Qdrant collection name for the active request scope.
 
-        Uses the user's physically isolated collection ``{prefix}_user_{user_id}``
-        when ``scope.user_id`` is present. Falls back to an explicitly configured
-        repository collection only when no ``user_id`` is in scope; otherwise fails
-        closed with ``GuardrailError``.
+        Prioritizes the shared workspace collection ``{prefix}_ws_{workspace_id}``
+        when ``scope.workspace_id`` is present, otherwise uses the user's
+        physically isolated collection ``{prefix}_user_{user_id}``. Falls back to
+        an explicitly configured repository collection only when neither scope ID
+        is set; otherwise fails closed with ``GuardrailError``.
         """
+        if self._scope and self._scope.workspace_id is not None:
+            return settings.workspace_collection_name(self._scope.workspace_id)
         if self._scope and self._scope.user_id is not None:
             return settings.user_collection_name(self._scope.user_id)
         if self._repo.collection_name:
             return self._repo.collection_name
         raise GuardrailError(
-            "No active user_id in request scope to resolve an isolated Qdrant collection."
+            "No active user_id or workspace_id in request scope to resolve an isolated Qdrant collection."
         )
+
+    def _qdrant_owner_filter_user_id(self) -> UUID | None:
+        """Enforce per-user payload filter in personal chats; allow shared team docs in workspaces."""
+        if self._scope is None:
+            return None
+        if self._scope.workspace_id is not None:
+            return None
+        return self._scope.user_id
 
     async def expand_chunk_context(
         self,
@@ -87,9 +98,10 @@ class DocumentRetrievalService:
                 "No documents are pinned to this conversation; chunk context expansion is not permitted."
             )
 
+        owner_filter_uid = self._qdrant_owner_filter_user_id()
         anchors = await self._repo.get_qdrant_chunks_by_ids(
             [params.chunk_id],
-            user_id=self._scope.user_id if self._scope else None,
+            user_id=owner_filter_uid,
             collection_name=coll,
         )
         if not anchors:
@@ -125,7 +137,7 @@ class DocumentRetrievalService:
 
         neighbors = await self._repo.get_qdrant_chunks_by_ids(
             neighbor_ids,
-            user_id=self._scope.user_id if self._scope else None,
+            user_id=owner_filter_uid,
             collection_name=coll,
         )
         neighbors = [c for c in neighbors if c.document_id in allowed_docs]
@@ -198,7 +210,7 @@ class DocumentRetrievalService:
 
         chunks = await self._repo.scroll_document_chunks(
             document_id=params.document_id,
-            user_id=self._scope.user_id if self._scope else None,
+            user_id=self._qdrant_owner_filter_user_id(),
             collection_name=coll,
             limit=200,
         )
@@ -258,7 +270,7 @@ class DocumentRetrievalService:
 
         chunks = await self._repo.scroll_document_chunks(
             document_id=params.document_id,
-            user_id=self._scope.user_id if self._scope else None,
+            user_id=self._qdrant_owner_filter_user_id(),
             collection_name=coll,
             page_start=params.page_start if params.section_path is None else None,
             page_end=params.page_end if params.section_path is None else None,

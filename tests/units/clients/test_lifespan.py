@@ -64,6 +64,7 @@ class TestAppLifespan:
         )
         monkeypatch.setattr(main_module.settings, "ENABLE_REDIS", True)
         monkeypatch.setattr(main_module.settings, "ENABLE_DUCKDB", True)
+        monkeypatch.setattr(main_module.settings, "WORKSPACE_CLASSIFIER_ENABLED", True)
         monkeypatch.setattr(main_module.settings, "SYSTEM_CONFIG_SEED_PATH", None)
         monkeypatch.setattr(main_module.settings, "LLM_VALIDATE_VISION_ON_STARTUP", False)
         monkeypatch.setattr(main_module, "SystemConfigRepository", FakeSystemConfigRepository)
@@ -106,6 +107,14 @@ class TestAppLifespan:
         )
         monkeypatch.setattr(
             main_module, "init_embedder_client", record("init_embedder")
+        )
+        async def _init_clf() -> bool:
+            events.append("init_classifier")
+            return True
+
+        monkeypatch.setattr(main_module, "init_classifier_client", _init_clf)
+        monkeypatch.setattr(
+            main_module, "close_classifier_client", record("close_classifier")
         )
         monkeypatch.setattr(
             main_module.agent_run_manager, "shutdown", record("shutdown_agent_runs")
@@ -161,6 +170,7 @@ class TestAppLifespan:
                 "init_models",
                 "hydrate_runtime_config",
                 "init_embedder",
+                "init_classifier",
                 "seed_internal_mcp",
                 "mcp_lifespan_enter",
             ]
@@ -176,11 +186,13 @@ class TestAppLifespan:
             "init_models",
             "hydrate_runtime_config",
             "init_embedder",
+            "init_classifier",
             "seed_internal_mcp",
             "mcp_lifespan_enter",
             "mcp_lifespan_exit",
             "stop_runtime_config_sync",
             "shutdown_agent_runs",
+            "close_classifier",
             "close_s3",
             "close_qdrant",
             "close_langgraph_checkpointer",
@@ -281,6 +293,7 @@ class TestAppLifespan:
         monkeypatch.setattr(main_module, "init_duckdb_client", record("init_duckdb"))
         monkeypatch.setattr(main_module, "init_model_clients", record("init_models"))
         monkeypatch.setattr(main_module, "init_embedder_client", record("init_embedder"))
+        monkeypatch.setattr(main_module.settings, "WORKSPACE_CLASSIFIER_ENABLED", False)
         monkeypatch.setattr(
             main_module.agent_run_manager, "shutdown", record("shutdown_agent_runs")
         )
@@ -477,6 +490,7 @@ class TestAppLifespan:
         )
         monkeypatch.setattr(main_module.settings, "ENABLE_REDIS", True)
         monkeypatch.setattr(main_module.settings, "ENABLE_DUCKDB", True)
+        monkeypatch.setattr(main_module.settings, "WORKSPACE_CLASSIFIER_ENABLED", True)
         monkeypatch.setattr(main_module.settings, "SYSTEM_CONFIG_SEED_PATH", None)
         monkeypatch.setattr(main_module.settings, "LLM_VALIDATE_VISION_ON_STARTUP", False)
         monkeypatch.setattr(main_module, "SystemConfigRepository", FakeSystemConfigRepository)
@@ -519,6 +533,14 @@ class TestAppLifespan:
         )
         monkeypatch.setattr(
             main_module, "init_embedder_client", record("init_embedder")
+        )
+        async def _init_clf() -> bool:
+            events.append("init_classifier")
+            return True
+
+        monkeypatch.setattr(main_module, "init_classifier_client", _init_clf)
+        monkeypatch.setattr(
+            main_module, "close_classifier_client", record("close_classifier")
         )
         monkeypatch.setattr(
             main_module.agent_run_manager, "shutdown", record("shutdown_agent_runs")
@@ -576,11 +598,13 @@ class TestAppLifespan:
             "init_models",
             "hydrate_runtime_config",
             "init_embedder",
+            "init_classifier",
             "seed_internal_mcp",
             "mcp_lifespan_enter",
             "mcp_lifespan_exit",
             "stop_runtime_config_sync",
             "shutdown_agent_runs",
+            "close_classifier",
             "close_s3",
             "close_qdrant_fail",
             "close_langgraph_checkpointer",
@@ -709,6 +733,7 @@ class TestCapabilityTogglesAndReadiness:
         monkeypatch.setattr(main_module, "init_duckdb_client", record("init_duckdb"))
         monkeypatch.setattr(main_module, "init_model_clients", record("init_models"))
         monkeypatch.setattr(main_module, "init_embedder_client", record("init_embedder"))
+        monkeypatch.setattr(main_module.settings, "WORKSPACE_CLASSIFIER_ENABLED", False)
         monkeypatch.setattr(
             main_module.agent_run_manager, "shutdown", record("shutdown_agent_runs")
         )

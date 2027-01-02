@@ -56,6 +56,10 @@ async def bulk_confirm_uploads(
         default=None,
         description="Optional folder UUID to automatically link all confirmed non-image uploads to.",
     ),
+    workspace_id: UUID | None = Query(
+        default=None,
+        description="Optional workspace UUID to index confirmed documents into the shared workspace RAG collection.",
+    ),
     user_id: UUID = Depends(require_user_profile_and_get_id),
     service: IngestionPipelineService = Depends()
 ):
@@ -80,6 +84,7 @@ async def bulk_confirm_uploads(
             service.run_ingestion_pipeline,
             documents=docs_to_ingest,
             user_id=user_id,
+            workspace_id=workspace_id,
         )
 
     return confirmed

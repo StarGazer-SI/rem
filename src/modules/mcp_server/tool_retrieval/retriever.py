@@ -634,14 +634,25 @@ async def select_route_tools(
         )
 
     # Guarantee `inspect_image` is available whenever retrieved chunks include S3 image assets
-    # so the model can always visually inspect document figures without being pruned by Top-K.
+    # OR the user's query explicitly asks to view/inspect/show an image, chart, diagram, or figure
+    # so the model can always visually inspect images without being pruned by Top-K.
     has_s3_image_chunk = any(
         getattr(c, "chunk_type", None) == "image"
         and getattr(c, "asset_metadata", None) is not None
         and str(getattr(c.asset_metadata, "asset_key", "") or "").startswith("s3://")
         for c in chunks
     )
-    if has_s3_image_chunk:
+    _visual_keywords = {
+        "image", "images", "picture", "pictures", "photo", "photos",
+        "diagram", "diagrams", "chart", "charts", "graph", "graphs",
+        "figure", "figures", "screenshot", "screenshots", "visual", "visually",
+    }
+    asks_visual = any(
+        tok in _visual_keywords
+        for q in cleaned
+        for tok in _tokenize(q)
+    )
+    if has_s3_image_chunk or asks_visual:
         selected_names = {t.tool_name for t in result.tools}
         if "inspect_image" not in selected_names:
             inspect_tool = next(

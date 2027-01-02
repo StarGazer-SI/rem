@@ -316,6 +316,10 @@ class SingleStepRequest(BaseModel):
         default=None,
         description="Optional owning workspace UUID for Workspace Chat RAG and MCP scoping.",
     )
+    channel_id: UUID | None = Field(
+        default=None,
+        description="Optional owning workspace channel UUID for Workspace Canvas and MCP scoping.",
+    )
     rag_collection_name: str | None = Field(
         default=None,
         description="Optional explicit Qdrant RAG collection override (defaults to user or workspace collection).",
@@ -459,6 +463,10 @@ class MultiStepRequest(BaseModel):
     workspace_id: UUID | None = Field(
         default=None,
         description="Optional owning workspace UUID for Workspace Chat RAG and MCP scoping.",
+    )
+    channel_id: UUID | None = Field(
+        default=None,
+        description="Optional owning workspace channel UUID for Workspace Canvas and MCP scoping.",
     )
     rag_collection_name: str | None = Field(
         default=None,
@@ -612,6 +620,10 @@ class RouterDispatchRequest(BaseModel):
     workspace_id: UUID | None = Field(
         default=None,
         description="Optional owning workspace UUID for Workspace Chat memory, RAG, and MCP scoping.",
+    )
+    channel_id: UUID | None = Field(
+        default=None,
+        description="Optional owning workspace channel UUID for Workspace Canvas and MCP scoping.",
     )
     rag_collection_name: str | None = Field(
         default=None,
@@ -806,6 +818,10 @@ class AgenticRequest(BaseModel):
     workspace_id: UUID | None = Field(
         default=None,
         description="Optional owning workspace UUID for Workspace Chat scoping.",
+    )
+    channel_id: UUID | None = Field(
+        default=None,
+        description="Optional owning workspace channel UUID for Workspace Canvas and MCP scoping.",
     )
     rag_collection_name: str | None = Field(
         default=None,
@@ -1040,6 +1056,10 @@ class ChildLabourerInput(BaseModel):
     workspace_id: UUID | None = Field(
         default=None,
         description="Optional owning workspace UUID for Workspace Chat scoping.",
+    )
+    channel_id: UUID | None = Field(
+        default=None,
+        description="Optional owning workspace channel UUID for Workspace Canvas and MCP scoping.",
     )
     thread_id: str | None = Field(
         default=None,

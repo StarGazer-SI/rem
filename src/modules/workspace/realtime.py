@@ -17,6 +17,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 import json
+import time
 from typing import Any
 from uuid import UUID, uuid4
 
@@ -26,8 +27,10 @@ from loguru import logger
 from clients.redis_client import redis_client
 from core.settings import settings
 from modules.coworkspace.realtime import authenticate_cowork_websocket
+from modules.personal_chat.agent.run_manager import RunHandle
 
 _NODE_ID = uuid4().hex[:12]
+_COMPLETED_RUN_RETENTION_SEC = 300.0
 
 
 @dataclass(slots=True)
@@ -56,14 +59,27 @@ class _SerializedStreamQueue:
     active: bool = False
 
 
+@dataclass
+class _WorkspaceRunEntry:
+    """Tracks a re-attachable SSE RunHandle scoped to a workspace channel/thread."""
+
+    workspace_id: UUID
+    channel_id: UUID
+    thread_id: UUID | None
+    handle: RunHandle
+    active_task: asyncio.Task[Any] | None = None
+    cancelled: bool = False
+
+
 class WorkspaceRealtimeHub:
-    """Environment-agnostic WebSocket room hub + serialized per-stream AI run coordinator."""
+    """Environment-agnostic WebSocket room hub + serialized per-stream AI run coordinator + SSE run streams."""
 
     def __init__(self) -> None:
         self._rooms: dict[UUID, dict[str, WorkspacePeer]] = {}
         self._pubsub_tasks: dict[UUID, asyncio.Task[None]] = {}
         self._stream_queues: dict[UUID, _SerializedStreamQueue] = {}
         self._room_seqs: dict[UUID, int] = {}
+        self._run_entries: dict[UUID, _WorkspaceRunEntry] = {}
 
     @staticmethod
     def _pubsub_channel(channel_id: UUID) -> str:
@@ -260,6 +276,86 @@ class WorkspaceRealtimeHub:
             if not queue.pending:
                 self._stream_queues.pop(stream_id, None)
 
+    def _evict_expired_runs(self) -> None:
+        now = time.monotonic()
+        expired = [
+            rid
+            for rid, entry in self._run_entries.items()
+            if entry.handle.finished
+            and entry.handle.finished_at is not None
+            and (now - entry.handle.finished_at) > _COMPLETED_RUN_RETENTION_SEC
+        ]
+        for rid in expired:
+            self._run_entries.pop(rid, None)
+
+    def create_run_stream(
+        self,
+        *,
+        run_id: UUID,
+        workspace_id: UUID,
+        channel_id: UUID,
+        thread_id: UUID | None,
+        owner_user_id: UUID,
+    ) -> RunHandle:
+        """Register or return a re-attachable SSE RunHandle for a workspace AI run."""
+        self._evict_expired_runs()
+        existing = self._run_entries.get(run_id)
+        if existing is not None:
+            return existing.handle
+        handle = RunHandle(
+            run_id=run_id,
+            owner_user_id=owner_user_id,
+            conversation_id=thread_id or channel_id,
+        )
+        self._run_entries[run_id] = _WorkspaceRunEntry(
+            workspace_id=workspace_id,
+            channel_id=channel_id,
+            thread_id=thread_id,
+            handle=handle,
+        )
+        return handle
+
+    def get_run_stream(
+        self,
+        *,
+        run_id: UUID,
+        workspace_id: UUID,
+        channel_id: UUID,
+    ) -> RunHandle | None:
+        """Look up a workspace AI run's SSE handle (accessible to any channel member)."""
+        self._evict_expired_runs()
+        entry = self._run_entries.get(run_id)
+        if entry is None:
+            return None
+        if entry.workspace_id != workspace_id or entry.channel_id != channel_id:
+            return None
+        return entry.handle
+
+    def bind_run_task(self, run_id: UUID, task: asyncio.Task[Any] | None) -> None:
+        entry = self._run_entries.get(run_id)
+        if entry is not None:
+            entry.active_task = task
+
+    def is_run_cancelled(self, run_id: UUID) -> bool:
+        entry = self._run_entries.get(run_id)
+        return bool(entry and entry.cancelled)
+
+    def cancel_run_stream(
+        self,
+        *,
+        run_id: UUID,
+        workspace_id: UUID,
+        channel_id: UUID,
+    ) -> bool:
+        """Cancel a queued or running workspace AI run."""
+        entry = self._run_entries.get(run_id)
+        if entry is None or entry.workspace_id != workspace_id or entry.channel_id != channel_id:
+            return False
+        entry.cancelled = True
+        if entry.active_task is not None and not entry.active_task.done():
+            entry.active_task.cancel()
+        return True
+
     def is_stream_busy(self, stream_id: UUID) -> bool:
         queue = self._stream_queues.get(stream_id)
         return bool(queue and (queue.active or queue.pending))
@@ -285,6 +381,7 @@ class WorkspaceRealtimeHub:
             await asyncio.gather(*workers, return_exceptions=True)
         self._stream_queues.clear()
         self._rooms.clear()
+        self._run_entries.clear()
 
 
 workspace_realtime_hub = WorkspaceRealtimeHub()

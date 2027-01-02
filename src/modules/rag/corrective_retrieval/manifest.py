@@ -6,7 +6,7 @@ from uuid import UUID
 from loguru import logger
 from qdrant_client import AsyncQdrantClient
 from qdrant_client.models import FieldCondition, Filter, MatchValue
-from sqlalchemy import select
+from sqlalchemy import or_, select
 
 from clients.postgres_client import postgres_session
 from clients.qdrant_client import qdrant_client
@@ -19,6 +19,7 @@ from modules.rag.corrective_retrieval.schema import (
     SourceTableSummary,
 )
 from modules.rag.ingestion_pipeline.model import Document, IngestionStatus, TabularTable
+from modules.workspace.model import WorkspaceMessageAttachment
 from utils.maintain_cache_key import MaintainCacheKeyUtils
 
 _MAX_QDRANT_SCAN_POINTS = 60
@@ -165,20 +166,33 @@ class SourceManifestBuilder:
         document_ids: list[UUID] | None,
         collection_name: str | None = None,
         conversation_id: UUID | None = None,
+        workspace_id: UUID | None = None,
     ) -> SourceManifest:
         """Build a ``SourceManifest`` for scoped ``document_ids`` and optional conversation CoWorkspace drafts."""
         unique_ids = list(dict.fromkeys(document_ids or []))
-        if user_id is None or (not unique_ids and conversation_id is None):
+        if (user_id is None and workspace_id is None) or (
+            not unique_ids and conversation_id is None
+        ):
             return SourceManifest()
 
-        cowork_drafts = await self._load_cowork_drafts(
-            user_id=user_id,
-            conversation_id=conversation_id,
+        cowork_drafts = (
+            await self._load_cowork_drafts(
+                user_id=user_id,
+                conversation_id=conversation_id,
+            )
+            if (user_id is not None and workspace_id is None)
+            else []
         )
         if not unique_ids:
             return SourceManifest(documents=[], cowork_drafts=cowork_drafts)
 
-        resolved_coll = collection_name or settings.user_collection_name(user_id)
+        if collection_name:
+            resolved_coll = collection_name
+        elif workspace_id is not None:
+            resolved_coll = settings.workspace_collection_name(workspace_id)
+        else:
+            assert user_id is not None
+            resolved_coll = settings.user_collection_name(user_id)
         cache = self._get_cache()
 
         entries_by_id: dict[UUID, DocumentManifestEntry] = {}
@@ -191,7 +205,17 @@ class SourceManifestBuilder:
             for did, cached in zip(unique_ids, cached_results):
                 if isinstance(cached, dict):
                     try:
-                        entries_by_id[did] = DocumentManifestEntry.model_validate(cached)
+                        entry = DocumentManifestEntry.model_validate(cached)
+                        # Guard against stale empty-heading cache entries built against the wrong collection
+                        if (
+                            workspace_id is not None
+                            and entry.status == IngestionStatus.COMPLETED.value
+                            and not entry.headings
+                            and not entry.tables
+                        ):
+                            missing_ids.append(did)
+                            continue
+                        entries_by_id[did] = entry
                         continue
                     except Exception:
                         pass
@@ -207,19 +231,41 @@ class SourceManifestBuilder:
             if factory is not None:
                 try:
                     async with factory() as db:
-                        doc_stmt = select(Document).where(
-                            Document.id.in_(missing_ids),
-                            Document.user_id == user_id,
-                        )
+                        if workspace_id is not None:
+                            ws_linked_subq = select(
+                                WorkspaceMessageAttachment.ingestion_document_id
+                            ).where(
+                                WorkspaceMessageAttachment.workspace_id == workspace_id,
+                                WorkspaceMessageAttachment.ingestion_document_id.is_not(
+                                    None
+                                ),
+                            )
+                            acl_clauses = [Document.id.in_(ws_linked_subq)]
+                            if user_id is not None:
+                                acl_clauses.append(Document.user_id == user_id)
+                            doc_stmt = select(Document).where(
+                                Document.id.in_(missing_ids),
+                                or_(*acl_clauses),
+                            )
+                        else:
+                            doc_stmt = select(Document).where(
+                                Document.id.in_(missing_ids),
+                                Document.user_id == user_id,
+                            )
                         docs = list((await db.execute(doc_stmt)).scalars().all())
                         docs_by_id = {d.id: d for d in docs}
 
-                        tbl_stmt = select(TabularTable).where(
-                            TabularTable.document_id.in_(missing_ids),
-                            TabularTable.user_id == user_id,
-                        )
-                        for tbl in (await db.execute(tbl_stmt)).scalars().all():
-                            tables_by_doc.setdefault(tbl.document_id, []).append(tbl)
+                        allowed_doc_ids = list(docs_by_id.keys())
+                        if allowed_doc_ids:
+                            tbl_stmt = select(TabularTable).where(
+                                TabularTable.document_id.in_(allowed_doc_ids)
+                            )
+                            if workspace_id is None and user_id is not None:
+                                tbl_stmt = tbl_stmt.where(
+                                    TabularTable.user_id == user_id
+                                )
+                            for tbl in (await db.execute(tbl_stmt)).scalars().all():
+                                tables_by_doc.setdefault(tbl.document_id, []).append(tbl)
                 except Exception as exc:
                     logger.warning(
                         "Manifest Postgres read skipped for user={} ({}: {}).",

@@ -6,6 +6,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from database.db_session import get_async_db
 from modules.rag.ingestion_pipeline.model import ChunkAsset, Document, TabularTable
+from modules.workspace.model import WorkspaceMember, WorkspaceMessageAttachment
 
 
 class DocumentSourceRepository:
@@ -24,7 +25,7 @@ class DocumentSourceRepository:
         document_id: UUID,
         user_id: UUID,
     ) -> Document | None:
-        """Fetch a Document row only if accessible by ``user_id``."""
+        """Fetch a Document row if owned by ``user_id`` OR shared inside a Workspace ``user_id`` belongs to."""
         stmt = (
             select(Document)
             .where(
@@ -33,7 +34,37 @@ class DocumentSourceRepository:
             )
             .limit(1)
         )
-        return (await self.db.execute(stmt)).scalars().first()
+        owned = (await self.db.execute(stmt)).scalars().first()
+        if owned is not None:
+            return owned
+
+        # Phase 2 shared workspace/channel ACL: allow workspace members to inspect cited channel documents
+        ws_stmt = (
+            select(Document)
+            .join(
+                WorkspaceMessageAttachment,
+                WorkspaceMessageAttachment.ingestion_document_id == Document.id,
+            )
+            .join(
+                WorkspaceMember,
+                WorkspaceMember.workspace_id == WorkspaceMessageAttachment.workspace_id,
+            )
+            .where(
+                Document.id == document_id,
+                WorkspaceMember.user_id == user_id,
+            )
+            .limit(1)
+        )
+        return (await self.db.execute(ws_stmt)).scalars().first()
+
+    async def get_document_workspace_id(self, document_id: UUID) -> UUID | None:
+        """Return the owning Workspace UUID if this document is linked to a Workspace channel."""
+        stmt = (
+            select(WorkspaceMessageAttachment.workspace_id)
+            .where(WorkspaceMessageAttachment.ingestion_document_id == document_id)
+            .limit(1)
+        )
+        return (await self.db.execute(stmt)).scalar_one_or_none()
 
     async def get_chunk_asset(
         self,

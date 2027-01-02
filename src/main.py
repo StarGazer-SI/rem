@@ -17,7 +17,11 @@ from core.runtime_config import (
 from core.settings import settings
 
 # import clients
-from clients.classifier_client import close_classifier_client
+from clients.classifier_client import (
+    close_classifier_client,
+    init_classifier_client,
+    is_classifier_enabled,
+)
 from clients.duckdb_client import (
     close_duckdb_connection,
     duckdb_client,
@@ -251,6 +255,22 @@ async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
 
             await init_embedder_client()
             logger.info(" Startup -> Embedder client initialized successfully.")
+
+            if is_classifier_enabled():
+                classifier_ready = await init_classifier_client()
+                if classifier_ready:
+                    logger.info(
+                        f" Startup -> Zero-shot classifier '{settings.WORKSPACE_CLASSIFIER_MODEL_NAME}' initialized successfully."
+                    )
+                else:
+                    logger.warning(
+                        f" Startup -> Zero-shot classifier '{settings.WORKSPACE_CLASSIFIER_MODEL_NAME}' could not be loaded; "
+                        "Workspace Auto-Assist will fall back to Mention-Only."
+                    )
+            else:
+                logger.info(
+                    " Startup -> Zero-shot classifier disabled by configuration (WORKSPACE_CLASSIFIER_ENABLED=False)."
+                )
 
             async with session_factory() as session:
                 mcp_registry_service = MCPRegistryService(

@@ -37,13 +37,11 @@ class WorkspaceMemoryService(BaseTopicMemoryService):
     cache_scope_prefix: str = "ws_memory"
     serialize_writes: bool = True
 
-    def __init__(self, **kwargs) -> None:
-        if kwargs.get("summarizer") is None:
-            kwargs["summarizer"] = MemorySummarizerEngine(
-                router_system_prompt=WORKSPACE_TOPIC_ROUTER_SYSTEM_PROMPT,
-                compactor_system_prompt=WORKSPACE_COMPACTOR_SYSTEM_PROMPT,
-            )
-        super().__init__(**kwargs)
+    def _default_summarizer(self) -> MemorySummarizerEngine:
+        return MemorySummarizerEngine(
+            router_system_prompt=WORKSPACE_TOPIC_ROUTER_SYSTEM_PROMPT,
+            compactor_system_prompt=WORKSPACE_COMPACTOR_SYSTEM_PROMPT,
+        )
 
     def _create_repository(self, db: AsyncSession) -> WorkspaceMemoryRepository:
         if self._repository_factory is not None:

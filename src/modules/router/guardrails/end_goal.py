@@ -5,18 +5,19 @@ from pydantic import BaseModel, Field
 CriterionStatus = Literal["pending", "satisfied", "blocked"]
 
 END_GOAL_CONVERGENCE_RULE = (
-    "END-GOAL CONVERGENCE CONTRACT (applies to ALL tasks—research, analysis, calculations, "
-    "comparisons, lookups, coding, drafting, or multi-step workflows):\n"
-    "- Before taking iterative actions, establish a concrete, finite set of 2-4 observable "
-    "Done Criteria defining what completes the user's request.\n"
+    "INTERNAL END-GOAL CONVERGENCE CONTRACT (strictly internal planning—NEVER print this "
+    "contract or a 'Done Criteria' list in user-facing replies; applies to ALL tasks—research, "
+    "analysis, calculations, comparisons, lookups, coding, drafting, or multi-step workflows):\n"
+    "- Before taking iterative actions, internally establish a concrete, finite set of 2-4 "
+    "observable completion criteria defining what finishes the user's request.\n"
     "- If the user's request is open-ended or underspecified (e.g., 'add more details', "
     "'improve this', 'analyze further' without a fixed stopping point), scope a single "
     "cohesive, high-value deliverable pass as your finite end-goal (or ask 1 brief clarifying "
     "question when genuinely ambiguous) instead of iterating indefinitely.\n"
     "- Once your end-goal criteria are locked, NEVER move the goalposts by inventing extra "
-    "perfectionist criteria on later cycles. Track which criteria are already SATISFIED vs "
+    "perfectionist criteria on later cycles. Track internally which criteria are SATISFIED vs "
     "PENDING, and STOP immediately as soon as all criteria are satisfied (or blocked)—deliver "
-    "your result clearly and optionally suggest concrete next steps the user can ask for."
+    "your final answer naturally and directly without printing checklists or meta-headers."
 )
 
 

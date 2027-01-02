@@ -20,6 +20,7 @@ from modules.rag.ingestion_pipeline.model import (
     IngestionStatus,
     TabularTable,
 )
+from modules.workspace.model import WorkspaceMessageAttachment
 
 
 class IngestionRepository:
@@ -305,7 +306,14 @@ class IngestionRepository:
                 )
             )
 
-        if conv_rows or folder_rows:
+        ws_att_result = await self.db.execute(
+            update(WorkspaceMessageAttachment)
+            .where(WorkspaceMessageAttachment.ingestion_document_id == duplicate_doc_id)
+            .values(ingestion_document_id=existing_doc_id)
+        )
+        ws_repointed = (ws_att_result.rowcount or 0) > 0
+
+        if conv_rows or folder_rows or ws_repointed:
             await self.db.flush()
 
     async def get_documents_by_ids(

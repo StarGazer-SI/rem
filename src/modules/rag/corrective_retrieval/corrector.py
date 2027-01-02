@@ -138,21 +138,34 @@ class CorrectiveRetriever:
         manifest: SourceManifest | None = None,
         recent_turn_hints: list[str] | None = None,
         collection_name: str | None = None,
+        workspace_id: UUID | None = None,
         retrieve_top_k: int = 12,
         rerank_max_k: int = 8,
         rerank_token_budget: int = 3000,
     ) -> CorrectiveRetrievalResult:
         """Grade initial chunks and execute at most ``max_rewrites`` bounded CRAG pass."""
+        resolved_coll: str | None = collection_name
+        if not resolved_coll:
+            if workspace_id is not None:
+                resolved_coll = settings.workspace_collection_name(workspace_id)
+            elif user_id is not None:
+                resolved_coll = settings.user_collection_name(user_id)
+
         resolved_manifest = manifest
-        if resolved_manifest is None and user_id is not None and document_ids:
+        if (
+            resolved_manifest is None
+            and (user_id is not None or workspace_id is not None)
+            and document_ids
+        ):
             resolved_manifest = await self.manifest_builder.build(
                 user_id=user_id,
                 document_ids=document_ids,
-                collection_name=collection_name,
+                collection_name=resolved_coll,
+                workspace_id=workspace_id,
             )
         resolved_manifest = resolved_manifest or SourceManifest()
 
-        if not document_ids or user_id is None:
+        if not document_ids or (user_id is None and workspace_id is None) or not resolved_coll:
             return CorrectiveRetrievalResult(
                 chunks=initial_chunks,
                 grade="high" if initial_chunks else "empty",
@@ -213,7 +226,7 @@ class CorrectiveRetriever:
                 manifest=resolved_manifest,
             )
 
-        coll = collection_name or settings.user_collection_name(user_id)
+        coll = resolved_coll
         sem = asyncio.Semaphore(3)
 
         async def _search_one(q: str) -> list[RetrievedChunk]:

@@ -1,6 +1,8 @@
-"""Lazy-loaded in-process Zero-Shot NLI classifier client for Workspace Chat Auto-Assist.
+"""In-process Zero-Shot NLI classifier client for Workspace Chat Auto-Assist.
 
 Uses ``MoritzLaurer/DeBERTa-v3-base-mnli-fever-anli`` via HuggingFace ``transformers``:
+- Pre-initialized during FastAPI ``lifespan`` startup via ``init_classifier_client()``
+  (with safe cache-miss fallback if called standalone in tests/scripts).
 - Auto-selects CUDA GPU when available, otherwise runs on CPU.
 - Executes inference in a worker thread (`asyncio.to_thread`) behind a bounded semaphore
   so FastAPI's async event loop stays responsive.
@@ -92,6 +94,32 @@ async def close_classifier_client() -> None:
 
 def is_classifier_enabled() -> bool:
     return bool(settings.WORKSPACE_CLASSIFIER_ENABLED)
+
+
+async def init_classifier_client(
+    *,
+    model_name: str | None = None,
+    device: str | None = None,
+) -> bool:
+    """Pre-load the zero-shot NLI classifier pipeline during application startup.
+
+    Runs model loading in a worker thread so FastAPI's event loop stays responsive.
+    Returns ``True`` when the pipeline is warm and ready, or ``False`` when disabled
+    or unavailable (fail-closed: never crashes app startup).
+    """
+    if not is_classifier_enabled():
+        return False
+
+    resolved_model = (model_name or settings.WORKSPACE_CLASSIFIER_MODEL_NAME).strip()
+    if not resolved_model:
+        return False
+
+    clf, _device_label = await asyncio.to_thread(
+        _load_zero_shot_pipeline,
+        resolved_model,
+        device,
+    )
+    return clf is not None
 
 
 def _load_zero_shot_pipeline(
@@ -234,6 +262,7 @@ __all__ = [
     "classify_zero_shot",
     "clear_classifier_cache",
     "close_classifier_client",
+    "init_classifier_client",
     "is_classifier_enabled",
     "resolve_classifier_device",
 ]

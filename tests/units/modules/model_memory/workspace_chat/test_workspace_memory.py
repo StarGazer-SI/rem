@@ -135,6 +135,7 @@ async def test_workspace_memory_service_serializes_concurrent_stream_writes() ->
         session_factory=_session_factory,
         write_graph=fake_write_graph,
         cache_utils=fake_cache,
+        summarizer=MagicMock(),
     )
     assert svc.serialize_writes is True
     assert svc.cache_scope_prefix == "ws_memory"

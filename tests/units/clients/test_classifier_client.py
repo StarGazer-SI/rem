@@ -7,6 +7,7 @@ from clients.classifier_client import (
     ZeroShotClassificationResult,
     classify_zero_shot,
     clear_classifier_cache,
+    init_classifier_client,
     resolve_classifier_device,
 )
 from core.settings import settings
@@ -99,3 +100,32 @@ async def test_classify_zero_shot_fails_closed_on_runtime_exception(
 
     res = await classify_zero_shot("Check Q3 revenue", ["a", "b"])
     assert res is None
+
+
+@pytest.mark.asyncio
+async def test_init_classifier_client_preloads_when_enabled_and_skips_when_disabled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    loaded_calls: list[tuple[str, str | None]] = []
+
+    def _fake_loader(model_name: str, requested_device: str | None = None):
+        loaded_calls.append((model_name, requested_device))
+        return object(), "cpu"
+
+    monkeypatch.setattr(clf_mod, "_load_zero_shot_pipeline", _fake_loader)
+
+    monkeypatch.setattr(settings, "WORKSPACE_CLASSIFIER_ENABLED", False)
+    assert await init_classifier_client() is False
+    assert loaded_calls == []
+
+    monkeypatch.setattr(settings, "WORKSPACE_CLASSIFIER_ENABLED", True)
+    assert await init_classifier_client() is True
+    assert len(loaded_calls) == 1
+    assert loaded_calls[0][0] == settings.WORKSPACE_CLASSIFIER_MODEL_NAME
+
+    monkeypatch.setattr(
+        clf_mod,
+        "_load_zero_shot_pipeline",
+        lambda model_name, requested_device=None: (None, "cpu"),
+    )
+    assert await init_classifier_client() is False

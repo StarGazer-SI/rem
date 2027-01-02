@@ -96,16 +96,24 @@ def test_end_goal_contract_locks_criteria_and_tracks_resolution() -> None:
     assert step2.is_resolved() is True
     assert step2.to_checklist_payload()["all_resolved"] is True
 
-    # General prompt rule is present across all tool-capable prompts and not document-only
+    # General prompt rule is present across internal planning/loop prompts (not document-only)
+    # and explicitly kept OUT of direct user-facing synthesis prompts so models never print
+    # robotic "Done Criteria:" checklists in replies.
     assert "ALL tasks" in END_GOAL_CONVERGENCE_RULE
     for prompt in (
         _PLAN_STEP_SYSTEM_PROMPT,
         _SUPERVISOR_PLAN_PROMPT,
-        _MULTI_STEP_SYNTHESIS_PROMPT,
-        _GROUNDED_SYSTEM_DIRECTIVE,
         _COAUTHOR_SYSTEM_PROMPT,
     ):
         assert END_GOAL_CONVERGENCE_RULE in prompt
+
+    for user_facing_prompt in (
+        _MULTI_STEP_SYNTHESIS_PROMPT,
+        _GROUNDED_SYSTEM_DIRECTIVE,
+    ):
+        assert END_GOAL_CONVERGENCE_RULE not in user_facing_prompt
+        assert "Done Criteria" in user_facing_prompt
+        assert "NEVER" in user_facing_prompt
 
     assert settings.AGENT_SOFT_CYCLE_CHECKPOINT <= 15
 

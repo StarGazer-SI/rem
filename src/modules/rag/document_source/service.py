@@ -137,30 +137,51 @@ class DocumentSourceService:
         document_id: UUID,
         chunk_id: UUID,
         include_neighbors: bool,
+        workspace_id: UUID | None = None,
     ) -> tuple[SourceChunkItem | None, SourceChunkItem | None, SourceChunkItem | None]:
         if self.qdrant is None:
             return None, None, None
 
-        collection_name = settings.user_collection_name(user_id)
+        workspace_coll = (
+            settings.workspace_collection_name(workspace_id)
+            if workspace_id is not None
+            else None
+        )
+        collections_to_try: list[str] = []
+        if workspace_coll is not None:
+            collections_to_try.append(workspace_coll)
+        collections_to_try.append(settings.user_collection_name(user_id))
+
+        targets: list[RetrievedChunk] = []
+        collection_name = collections_to_try[0]
         retrieval_repo = DocumentRetrievalRepository(
             qdrant=self.qdrant,
             collection_name=collection_name,
         )
-        try:
-            targets = await retrieval_repo.get_qdrant_chunks_by_ids(
-                chunk_ids=[chunk_id],
-                user_id=user_id,
+        for cand_coll in collections_to_try:
+            collection_name = cand_coll
+            retrieval_repo = DocumentRetrievalRepository(
+                qdrant=self.qdrant,
                 collection_name=collection_name,
             )
-        except Exception as exc:
-            logger.warning(
-                "Qdrant target chunk lookup failed for doc={} chunk={} ({}: {}).",
-                document_id,
-                chunk_id,
-                type(exc).__name__,
-                exc,
-            )
-            return None, None, None
+            qdrant_uid = None if cand_coll == workspace_coll else user_id
+            try:
+                targets = await retrieval_repo.get_qdrant_chunks_by_ids(
+                    chunk_ids=[chunk_id],
+                    user_id=qdrant_uid,
+                    collection_name=collection_name,
+                )
+                if targets:
+                    break
+            except Exception as exc:
+                logger.warning(
+                    "Qdrant target chunk lookup failed for doc={} chunk={} coll={} ({}: {}).",
+                    document_id,
+                    chunk_id,
+                    collection_name,
+                    type(exc).__name__,
+                    exc,
+                )
 
         if not targets:
             return None, None, None
@@ -179,7 +200,7 @@ class DocumentSourceService:
                 try:
                     neighbors = await retrieval_repo.get_qdrant_chunks_by_ids(
                         chunk_ids=neighbor_ids,
-                        user_id=user_id,
+                        user_id=None if collection_name == workspace_coll else user_id,
                         collection_name=collection_name,
                     )
                     by_id = {
@@ -223,6 +244,14 @@ class DocumentSourceService:
                 error_code="DOCUMENT_NOT_FOUND",
             )
 
+        effective_owner_id = doc.user_id or user_id
+        doc_workspace_id: UUID | None = None
+        if hasattr(self.repo, "get_document_workspace_id"):
+            try:
+                doc_workspace_id = await self.repo.get_document_workspace_id(document_id)
+            except Exception:
+                doc_workspace_id = None
+
         # 1. Presigned URL for original file rendering (PDF.js / image / download)
         document_url: str | None = None
         if self.s3_service is not None and doc.storage_key:
@@ -245,10 +274,11 @@ class DocumentSourceService:
         next_chunk: SourceChunkItem | None = None
         if chunk_id is not None:
             target_chunk, prev_chunk, next_chunk = await self._fetch_target_and_neighbors(
-                user_id=user_id,
+                user_id=effective_owner_id,
                 document_id=document_id,
                 chunk_id=chunk_id,
                 include_neighbors=include_neighbors,
+                workspace_id=doc_workspace_id,
             )
 
         resolved_page = (
@@ -298,7 +328,7 @@ class DocumentSourceService:
         if is_tabular:
             tbl = await self.repo.get_tabular_table(
                 document_id=document_id,
-                user_id=user_id,
+                user_id=effective_owner_id,
                 tabular_table_id=tabular_table_id,
                 chunk_id=chunk_id,
             )
@@ -355,7 +385,7 @@ class DocumentSourceService:
         ):
             asset = await self.repo.get_chunk_asset(
                 document_id=document_id,
-                user_id=user_id,
+                user_id=effective_owner_id,
                 chunk_asset_id=chunk_asset_id,
                 chunk_id=chunk_id,
             )

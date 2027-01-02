@@ -329,7 +329,10 @@ class IngestionPipelineService:
     # INGESTION WORKER (as background task)
     # =============================================================================
     async def run_ingestion_pipeline(
-        self, documents: list[DocumentResponse], user_id: UUID | None = None
+        self,
+        documents: list[DocumentResponse],
+        user_id: UUID | None = None,
+        workspace_id: UUID | None = None,
     ) -> IngestionResponse:
         """
         Run ingestion pipeline as background tasks.
@@ -338,7 +341,11 @@ class IngestionPipelineService:
         Call Embedding service to store chunks in vector store.
         Save changes in the Postgres.
         """
-        collection_name = settings.user_collection_name(user_id)
+        collection_name = (
+            settings.workspace_collection_name(workspace_id)
+            if workspace_id is not None
+            else settings.user_collection_name(user_id)
+        )
         for doc in documents:
             if doc.user_id is not None and doc.user_id != user_id:
                 raise ValueError(

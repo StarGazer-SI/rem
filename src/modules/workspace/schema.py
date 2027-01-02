@@ -497,6 +497,16 @@ class EditWorkspaceMessageRequest(_CamelModel):
         return cleaned
 
 
+class RegenerateWorkspaceMessageRequest(_CamelModel):
+    model_name: str | None = Field(default=None, max_length=128)
+
+
+class CancelWorkspaceRunResponse(_CamelModel):
+    run_id: UUID
+    cancelled: bool = False
+    response_details: SchemaResponseDetails
+
+
 class WorkspaceMessageItem(_CamelModel):
     id: UUID
     workspace_id: UUID
@@ -519,6 +529,10 @@ class WorkspaceMessageItem(_CamelModel):
     reactions: list[MessageReactionSummaryItem] = Field(default_factory=list)
     attachments: list[WorkspaceMessageAttachmentItem] = Field(default_factory=list)
     is_pinned: bool = False
+    model_name: str | None = None
+    is_regenerated: bool = False
+    regenerated_from_message_id: UUID | None = None
+    regenerated_by_name: str | None = None
     citations_json: list[dict[str, Any]] = Field(default_factory=list)
     metadata_json: dict[str, Any] = Field(default_factory=dict)
     created_at: datetime
@@ -650,6 +664,29 @@ class ChannelDocumentListResponse(_CamelModel):
     channel_id: UUID
     items: list[ChannelDocumentItem] = Field(default_factory=list)
     response_details: SchemaResponseDetails
+
+
+class ChannelKnowledgeDocumentItem(_CamelModel):
+    document_id: UUID
+    filename: str
+    file_type: str
+    mime_type: str | None = None
+    file_size_bytes: int | None = None
+    status: str
+    uploaded_by_user_id: UUID | None = None
+    uploaded_by_name: str | None = None
+    created_at: datetime
+
+
+class ChannelKnowledgeDocumentListResponse(_CamelModel):
+    workspace_id: UUID
+    channel_id: UUID
+    items: list[ChannelKnowledgeDocumentItem] = Field(default_factory=list)
+    response_details: SchemaResponseDetails
+
+
+class LinkChannelKnowledgeDocumentsRequest(_CamelModel):
+    document_ids: list[UUID] = Field(min_length=1, max_length=25)
 
 
 class DiscussDocumentQuoteRequest(_CamelModel):

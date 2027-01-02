@@ -59,7 +59,6 @@ from modules.rag.retriever.schema import RetrievedChunk
 from modules.router.guardrails import (
     AUTONOMOUS_TOPIC_CONTINUITY_RULE,
     COMPLETION_FIRST_STOPPING_RULE,
-    END_GOAL_CONVERGENCE_RULE,
     INTERNAL_NON_DISCLOSURE_RULE,
     SOURCE_PRIORITY_RULE,
     StagnationTracker,
@@ -97,21 +96,23 @@ _RATE_LIMIT_ERROR_FALLBACK_ANSWER = (
 )
 
 _GROUNDED_SYSTEM_DIRECTIVE = (
-    "You are an accurate office AI assistant.\n"
+    "You are Rem, a helpful and accurate AI assistant.\n"
     f"{SOURCE_PRIORITY_RULE}\n"
     f"{AUTONOMOUS_TOPIC_CONTINUITY_RULE}\n"
     "Rules:\n"
+    "- Write naturally, directly, and conversationally—like a knowledgeable teammate. "
+    "Jump straight into answering the user's question without robotic preambles, internal "
+    "checklists, or meta-headings such as 'Done Criteria', 'Analysis & Response', or 'Response:'.\n"
     "- Ground factual claims in the provided document excerpts, figure transcripts/images, and earlier conversation context.\n"
     "- Cite document excerpts and figures using bracket numbers like [1], [2] when answering from documents; "
     "citing a document figure with its bracket number [N] automatically displays that figure image to the user "
-    "(do NOT fabricate or paste raw image URLs or storage keys).\n"
+    "(NEVER write Markdown image tags like `![alt](url)` or paste raw image URLs or storage keys).\n"
     "- Use read-only precision tools only when needed (exact calculations on listed tables, "
     "visual inspection of listed document figures, browsing document outlines/sections when search misses, "
     "expanding neighboring passages, targeted follow-up search, recalling exact earlier wording when needed, "
     "or web search / webpage reading ONLY for current external updates or user-provided URLs when "
     "higher-priority sources do not already answer).\n"
     f"- {COMPLETION_FIRST_STOPPING_RULE}\n"
-    f"- {END_GOAL_CONVERGENCE_RULE}\n"
     "- For spreadsheets and charts, ALWAYS report actual resolved labels and numeric values; "
     "NEVER reply with raw Excel cell ranges or formulas like `$B$1:$BC` or `=SUM(...)`.\n"
     "- Never fabricate numbers, policies, citations, or file contents.\n"
@@ -897,6 +898,14 @@ class SingleStepRouter:
             configurable = (config or {}).get("configurable") or {}
             scope: ToolRequestScope | None = configurable.get("scope")
 
+            resolved_collection: str | None = None
+            if req.rag_collection_name:
+                resolved_collection = req.rag_collection_name
+            elif req.workspace_id is not None:
+                resolved_collection = settings.workspace_collection_name(req.workspace_id)
+            elif req.user_id is not None:
+                resolved_collection = settings.user_collection_name(req.user_id)
+
             manifest = SourceManifest()
             conv_uuid: UUID | None = None
             if req.thread_id:
@@ -904,12 +913,16 @@ class SingleStepRouter:
                     conv_uuid = UUID(req.thread_id)
                 except (ValueError, TypeError):
                     conv_uuid = None
-            if req.user_id is not None and (req.document_ids or conv_uuid is not None):
+            if (req.user_id is not None or req.workspace_id is not None) and (
+                req.document_ids or conv_uuid is not None
+            ):
                 try:
                     manifest = await router._get_corrective_retriever().manifest_builder.build(
                         user_id=req.user_id,
                         document_ids=req.document_ids,
+                        collection_name=resolved_collection,
                         conversation_id=conv_uuid,
+                        workspace_id=req.workspace_id,
                     )
                 except Exception as exc:
                     logger.warning(
@@ -919,7 +932,7 @@ class SingleStepRouter:
                     )
 
             chunks: list[RetrievedChunk] = list(req.chunks)
-            if not chunks and req.user_id is not None:
+            if not chunks and (req.user_id is not None or req.workspace_id is not None):
                 retrieval_start = time.perf_counter()
                 doc_filenames = extract_manifest_filenames(manifest, req.inline_documents)
                 writer(
@@ -1006,6 +1019,8 @@ class SingleStepRouter:
                             hydrator=router._get_hydrator(),
                             manifest=manifest,
                             recent_turn_hints=recent_hints,
+                            collection_name=resolved_collection,
+                            workspace_id=req.workspace_id,
                             retrieve_top_k=router.retrieve_top_k,
                             rerank_max_k=router.rerank_max_k,
                             rerank_token_budget=router.rerank_token_budget,
@@ -1390,11 +1405,37 @@ class SingleStepRouter:
                 if directive.should_force_final_synthesis:
                     force_final = True
 
+            merged_chunks: list[RetrievedChunk] = list(state.get("chunks") or [])
+            if scope is not None and scope.registered_chunks:
+                seen_cids = {c.chunk_id for c in merged_chunks}
+                for rc in scope.registered_chunks:
+                    if rc.chunk_id not in seen_cids:
+                        merged_chunks.append(rc)
+                        seen_cids.add(rc.chunk_id)
+
+            updated_tools = filter_active_openai_tools(
+                state.get("selected_openai_tools"), scope
+            )
+            if scope is not None and scope.allowed_asset_keys:
+                present_tool_names = {
+                    str((t.get("function") or {}).get("name") or "")
+                    for t in updated_tools
+                }
+                if "inspect_image" not in present_tool_names:
+                    authorized_tools: list[ToolCatalogItem] = (
+                        configurable.get("authorized_tools") or []
+                    )
+                    inspect_item = next(
+                        (t for t in authorized_tools if t.tool_name == "inspect_image"),
+                        None,
+                    )
+                    if inspect_item is not None:
+                        updated_tools = [*updated_tools, inspect_item.to_openai_tool_schema()]
+
             return {
+                "chunks": merged_chunks,
                 "messages": messages,
-                "selected_openai_tools": filter_active_openai_tools(
-                    state.get("selected_openai_tools"), scope
-                ),
+                "selected_openai_tools": updated_tools,
                 "tool_traces": tool_traces,
                 "stagnation": stagnation,
                 "force_final_synthesis": force_final,
@@ -1510,6 +1551,7 @@ class SingleStepRouter:
             scope_type="workspace" if request.workspace_id is not None else "personal",
             user_id=request.user_id,
             workspace_id=request.workspace_id,
+            channel_id=request.channel_id,
             thread_id=request.thread_id,
             document_ids=request.document_ids,
         )
