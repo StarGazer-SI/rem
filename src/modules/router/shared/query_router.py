@@ -65,29 +65,84 @@ _PROJECT_ROOT = next(
 _PUNCT_STRIP_RE = re.compile(r"^[\s!?.:;,'\"-]+|[\s!?.:;,'\"-]+$")
 _WHITESPACE_RE = re.compile(r"\s+")
 _JSON_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+_ADDRESS_VOCATIVE_RE = re.compile(
+    r"^(?:(?:rem|ai|assistant|bot|there|everyone|all|team|buddy|friend)[,:\-\s]+)+"
+    r"|(?:[,:\-\s]+(?:rem|ai|assistant|bot|there|everyone|all|team|buddy|friend))+$",
+    re.IGNORECASE,
+)
+_TRIVIAL_PLEASANTRY_SET: frozenset[str] = frozenset(
+    {
+        "how are you",
+        "how are you doing",
+        "how r u",
+        "how you doing",
+        "how's it going",
+        "hows it going",
+        "how is it going",
+        "how's your day",
+        "hows your day",
+        "nice to meet you",
+        "good to see you",
+        "thanks",
+        "thank you",
+        "thank you so much",
+        "thanks a lot",
+        "thanks so much",
+        "thx",
+        "ty",
+        "ok thanks",
+        "okay thanks",
+        "cool thanks",
+        "great thanks",
+        "got it thanks",
+        "good job",
+        "well done",
+        "bye",
+        "goodbye",
+        "good bye",
+        "see you",
+        "see ya",
+        "later",
+        "take care",
+        "have a good day",
+        "have a nice day",
+    }
+)
 
 _ROUTER_SYSTEM_INSTRUCTION = (
-    "Classify the user's office chat query into the lightest capable route.\n"
+    "Classify the user's chat query into the LIGHTEST capable route. Never over-complicate simple queries.\n"
     "Routes:\n"
-    "- snapshot: greetings, pleasantries, rephrasing, basic math, static general knowledge needing no files/tools, "
-    "OR explaining/reading/analyzing a directly attached image (`has_inline_images=true`) when the user is not asking to cross-reference uploaded documents.\n"
-    "- single_step: direct question about internal docs, policies, tables, images, or prior thread details.\n"
-    "- multi_step: comparing/synthesizing multiple documents, revisions, or iterative multi-tool investigation.\n"
-    "- agentic: multi-deliverable workflows, drafting/editing workspace documents, or external side-effecting actions/HIL.\n"
-    "When unsure between snapshot and single_step, choose single_step. "
-    "Consider recent context hints so short follow-ups stay in the right tier."
+    "- snapshot: greetings, pleasantries, thanks, small talk, simple everyday facts or timeless general knowledge "
+    "(e.g., colors, capitals, basic science, common definitions/concepts, trivia), basic math, rephrasing, grammar, "
+    "general writing/coding help needing no uploaded files or tools, "
+    "OR explaining/reading a directly attached image (`has_inline_images=true`) when not cross-referencing uploaded documents.\n"
+    "- single_step: direct question that specifically asks about uploaded/internal documents, policies, runbooks, tables, "
+    "figures, or earlier thread specifics not answerable from general knowledge.\n"
+    "- multi_step: ONLY when explicitly comparing/synthesizing MULTIPLE documents or revisions, or conducting iterative multi-tool investigation. "
+    "NEVER choose multi_step for greetings, casual chat, or a single simple question.\n"
+    "- agentic: ONLY for multi-deliverable workflows, creating/editing Canvas documents, or external side-effecting tool actions/HIL. "
+    "NEVER choose agentic for greetings, casual chat, or simple Q&A.\n"
+    "CRITICAL: Always choose `snapshot` with high confidence (>=0.9) for greetings, pleasantries, and generic/timeless general-knowledge questions "
+    "(such as asking about colors, simple facts, definitions, or casual chat) — EVEN WHEN `has_pinned_documents=true` or recent turns discussed documents. "
+    "Only use `recent_turn_hints` to keep ambiguous short follow-ups (e.g. 'what about Q3?', 'expand point 2') in the right tier."
 )
 
 _ROUTER_SYSTEM_INSTRUCTION_WITH_WEB = (
-    "Classify the user's office chat query into the lightest capable route.\n"
+    "Classify the user's chat query into the LIGHTEST capable route. Never over-complicate simple queries.\n"
     "Routes:\n"
-    "- snapshot: greetings, pleasantries, rephrasing, basic math, timeless static general knowledge needing no files/web/tools, "
-    "OR explaining/reading/analyzing a directly attached image (`has_inline_images=true`) when the user is not asking to cross-reference uploaded documents.\n"
-    "- single_step: direct question about internal docs, policies, tables, images, prior thread details, OR current/live web updates, recent news, real-time external facts, or a URL pasted by the user.\n"
-    "- multi_step: comparing/synthesizing multiple documents or web sources, revisions, or iterative multi-tool investigation.\n"
-    "- agentic: multi-deliverable workflows, drafting/editing workspace documents, or external side-effecting actions/HIL.\n"
-    "When unsure between snapshot and single_step, choose single_step. "
-    "Consider recent context hints so short follow-ups stay in the right tier."
+    "- snapshot: greetings, pleasantries, thanks, small talk, simple everyday facts or timeless general knowledge "
+    "(e.g., colors, capitals, basic science, common definitions/concepts, trivia), basic math, rephrasing, grammar, "
+    "general writing/coding help needing no files/web/tools, "
+    "OR explaining/reading a directly attached image (`has_inline_images=true`) when not cross-referencing uploaded documents.\n"
+    "- single_step: direct question that specifically asks about uploaded/internal documents, policies, runbooks, tables, "
+    "figures, earlier thread specifics, a pasted URL, OR strictly time-sensitive/live external info (today's news, current prices, live weather, recent releases).\n"
+    "- multi_step: ONLY when explicitly comparing/synthesizing MULTIPLE documents or web sources, revisions, or conducting iterative multi-tool investigation. "
+    "NEVER choose multi_step for greetings, casual chat, or a single simple question.\n"
+    "- agentic: ONLY for multi-deliverable workflows, creating/editing Canvas documents, or external side-effecting tool actions/HIL. "
+    "NEVER choose agentic for greetings, casual chat, or simple Q&A.\n"
+    "CRITICAL: Always choose `snapshot` with high confidence (>=0.9) for greetings, pleasantries, and generic/timeless general-knowledge questions "
+    "(such as asking about colors, simple facts, definitions, or casual chat) — EVEN WHEN `has_pinned_documents=true` or recent turns discussed documents. "
+    "Only use `recent_turn_hints` to keep ambiguous short follow-ups (e.g. 'what about Q3?', 'expand point 2') in the right tier."
 )
 
 
@@ -236,6 +291,20 @@ class QueryRouter:
         stripped = _PUNCT_STRIP_RE.sub("", text.strip().lower())
         return _WHITESPACE_RE.sub(" ", stripped)
 
+    def _is_greeting_or_pleasantry(self, normalized: str) -> bool:
+        if not normalized or len(normalized) > 64:
+            return False
+        if normalized in GREETINGS_SET or normalized in _TRIVIAL_PLEASANTRY_SET:
+            return True
+        # Handle greetings/pleasantries addressed directly to Rem (e.g. "hello rem", "hi there", "thanks rem")
+        without_vocative = self._normalize_text(_ADDRESS_VOCATIVE_RE.sub("", normalized))
+        if without_vocative and (
+            without_vocative in GREETINGS_SET
+            or without_vocative in _TRIVIAL_PLEASANTRY_SET
+        ):
+            return True
+        return False
+
     @staticmethod
     def _build_user_payload(request: RoutingRequest) -> str:
         payload: dict[str, Any] = {"query": request.query}
@@ -321,7 +390,9 @@ class QueryRouter:
 
         # 2. 0 ms deterministic fast-paths on idle threads
         normalized = self._normalize_text(req.query)
-        is_greeting_hit = self.enable_greeting_fast_path and normalized in GREETINGS_SET
+        is_greeting_hit = self.enable_greeting_fast_path and self._is_greeting_or_pleasantry(
+            normalized
+        )
         if not normalized or is_greeting_hit:
             # If user attached a document with no/minimal text, route to single_step to inspect it.
             if req.has_inline_documents:

@@ -220,20 +220,42 @@ async def test_deberta_fails_closed_when_classifier_unavailable() -> None:
 
 
 @pytest.mark.asyncio
-async def test_workspace_query_router_disables_greetings_fast_path() -> None:
+async def test_workspace_query_router_fast_paths_direct_greetings_to_snapshot() -> None:
+    from modules.router.shared.schema import RoutingRequest
+    from modules.router.workspace_chat.query_router import (
+        WORKSPACE_ROUTER_SYSTEM_INSTRUCTION,
+        WORKSPACE_ROUTER_SYSTEM_INSTRUCTION_WITH_WEB,
+    )
+
     fake_client = SimpleNamespace(
         chat=SimpleNamespace(
             completions=SimpleNamespace(
-                create=AsyncMock(side_effect=RuntimeError("mocked"))
+                parse=AsyncMock(side_effect=AssertionError("LLM should not be called for direct greetings")),
+                create=AsyncMock(side_effect=AssertionError("LLM should not be called for direct greetings")),
             )
         )
     )
     ws_router = WorkspaceQueryRouter(client=fake_client)
-    assert ws_router.enable_greeting_fast_path is False
+    assert ws_router.enable_greeting_fast_path is True
 
-    # In Personal Chat, "hello" hits greeting fast-path (SNAPSHOT, confidence 1.0).
-    # In Workspace Chat, greetings fast-path is disabled so it goes through classification
-    # (and falls back safely to SINGLE_STEP on mocked LLM error).
-    decision = await ws_router.classify("hello")
-    assert decision.reason != "greeting_or_empty_fast_path"
-    assert decision.route == PipelineRoute.SINGLE_STEP
+    # Stage-0 suppresses unmentioned human greetings; any greeting that reaches WorkspaceQueryRouter
+    # was explicitly directed at Rem (e.g. `@rem hello`) and MUST hit 0ms SNAPSHOT even with pinned docs.
+    for greeting in ("hello", "hi rem", "good morning!", "thanks rem", "how are you?"):
+        decision = await ws_router.classify(
+            RoutingRequest(
+                query=greeting,
+                has_pinned_documents=True,
+                focus_topic_title="Platform Operations Runbook",
+                recent_turn_hints=["Discussed database recovery steps"],
+            )
+        )
+        assert decision.route == PipelineRoute.SNAPSHOT
+        assert decision.reason == "greeting_or_empty_fast_path"
+        assert decision.confidence == 1.0
+
+    # Router system instructions must explicitly keep trivial/generic queries on snapshot even with pinned docs
+    for prompt in (WORKSPACE_ROUTER_SYSTEM_INSTRUCTION, WORKSPACE_ROUTER_SYSTEM_INSTRUCTION_WITH_WEB):
+        assert "colors" in prompt.lower()
+        assert "has_pinned_documents=true" in prompt
+        assert "never choose multi_step for greetings" in prompt.lower()
+        assert "never choose agentic for greetings" in prompt.lower()

@@ -147,17 +147,25 @@ SessionFactory = Callable[[], AbstractAsyncContextManager[AsyncSession]]
 
 _SAFE_FILENAME_RE = re.compile(r"[^A-Za-z0-9._-]+")
 _REM_SPEAKER_PREFIX_RE = re.compile(r"^\s*\[(?:rem|ai|assistant)\]\s*:\s*", re.IGNORECASE)
-_LEADING_AI_MENTION_RE = re.compile(r"^(?:\s*@(?:rem|ai)\b[,:\-\s]*)+", re.IGNORECASE)
+_LEADING_AI_MENTION_RE = re.compile(
+    r"^(?:\s*@(?:rem|ai|assistant)\b[,:\-\s]*)+", re.IGNORECASE
+)
+_TRAILING_AI_MENTION_RE = re.compile(
+    r"(?:[,:\-\s]+@(?:rem|ai|assistant)\b)+[\s!?.]*$", re.IGNORECASE
+)
 _IMAGE_DISPLAY_INTENT_RE = re.compile(
     r"\b(?:send|show|display|share|view|attach|post|give)\b.{0,40}\b(?:image|picture|photo|screenshot|diagram|chart|figure)\b",
     re.IGNORECASE,
 )
+_REM_TYPING_USER_ID = "00000000-0000-0000-0000-000000000001"
+_REM_TYPING_HEARTBEAT_SEC = 3.0
 _BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
 
 
 def _clean_workspace_ai_query(text: str) -> str:
-    """Strip leading @rem/@ai trigger prefixes so RAG embedding/BM25 and routing see the clean question."""
+    """Strip leading/trailing @rem/@ai/@assistant trigger prefixes so routing and RAG see the clean question."""
     cleaned = _LEADING_AI_MENTION_RE.sub("", text or "").strip()
+    cleaned = _TRAILING_AI_MENTION_RE.sub("", cleaned).strip()
     return cleaned or (text or "").strip()
 
 
@@ -1656,23 +1664,21 @@ class WorkspaceService:
             last_read_turn_index=human_msg.turn_index,
         )
 
+        # Capture ORM scalar values & resolve names BEFORE committing so the channel
+        # turn_counter row lock is released immediately for true parallel messaging.
+        channel_id_val = channel.id
+        thread_id_val = thread.id if thread else None
+        channel_instructions = channel.custom_instructions
+        human_msg_id = human_msg.id
+        human_msg_turn_index = human_msg.turn_index
+        human_msg_content = human_msg.content
+        human_msg_reply_to = human_msg.reply_to_message_id
+
         all_uids = [user_id, *[m.sender_user_id for m in prior_msgs if m.sender_user_id]]
         display_names = await self.repo.resolve_display_names(all_uids)
         avatar_urls = await self.repo.resolve_avatar_urls([user_id])
         sender_name = display_names.get(user_id)
-        attachment_urls = await self._sign_attachment_urls(created_attachments)
-        human_item = self._message_to_item(
-            human_msg,
-            display_names,
-            avatar_urls=avatar_urls,
-            viewer_user_id=user_id,
-            attachments=created_attachments,
-            attachment_urls=attachment_urls,
-        )
-
-        # Stage-0 Engagement Gate (0ms overrides + DeBERTa zero-shot NLI)
-        # Note: @role mentions (e.g. @Finance) suppress unsolicited auto-engage just like @member mentions
-        ctx_messages = [
+        prior_ctx_messages = [
             EngagementContextMessage(
                 speaker_type=m.sender_type.value,  # type: ignore[arg-type]
                 sender_name=(
@@ -1685,6 +1691,49 @@ class WorkspaceService:
             for m in prior_msgs[-3:]
             if not m.is_deleted
         ]
+        attachment_urls = await self._sign_attachment_urls(created_attachments)
+        human_item = self._message_to_item(
+            human_msg,
+            display_names,
+            avatar_urls=avatar_urls,
+            viewer_user_id=user_id,
+            attachments=created_attachments,
+            attachment_urls=attachment_urls,
+        )
+
+        # Commit human message + attachments FIRST so concurrent users & rapid follow-ups
+        # never block on DeBERTa NLI inference or an in-flight AI reply.
+        await self.db.commit()
+
+        # Broadcast human message immediately to all WS room peers
+        await self._realtime_hub.broadcast_json(
+            channel_id_val,
+            {
+                "type": "message_created",
+                "workspaceId": str(workspace_id),
+                "channelId": str(channel_id_val),
+                "threadId": str(thread_id_val) if thread_id_val else None,
+                "payload": human_item.model_dump(mode="json", by_alias=True),
+            },
+        )
+
+        if schedule_background:
+            self._spawn_background(
+                self._get_memory_service().record_workspace_message(
+                    workspace_id=workspace_id,
+                    stream_id=stream_id,
+                    turn_index=human_msg_turn_index,
+                    message_id=human_msg_id,
+                    speaker_type="human",
+                    content=human_msg_content,
+                    sender_user_id=user_id,
+                    sender_name=sender_name,
+                    reply_to_message_id=human_msg_reply_to,
+                )
+            )
+
+        # Stage-0 Engagement Gate (0ms overrides + DeBERTa zero-shot NLI) — runs with ZERO DB locks held!
+        # Note: @role mentions (e.g. @Finance) suppress unsolicited auto-engage just like @member mentions
         decision = await self._get_query_router().evaluate_engagement(
             EngagementRequest(
                 stream_id=stream_id,
@@ -1698,12 +1747,12 @@ class WorkspaceService:
                 and not explicit_ai_mention,
                 reply_to_sender_type=reply_to_sender_type,  # type: ignore[arg-type]
                 has_pending_hil_for_sender=has_pending_hil_for_sender,
-                recent_messages=ctx_messages,
+                recent_messages=prior_ctx_messages,
             )
         )
         logger.info(
             "Workspace engagement gate channel={} stream={} engage={} source={} confidence={:.3f} reason={}",
-            channel.id,
+            channel_id_val,
             stream_id,
             decision.engage,
             decision.source,
@@ -1723,20 +1772,20 @@ class WorkspaceService:
             )
             assistant_placeholder = await self.repo.create_message(
                 workspace_id=workspace_id,
-                channel_id=channel.id,
-                thread_id=thread.id if thread else None,
+                channel_id=channel_id_val,
+                thread_id=thread_id_val,
                 sender_type=WorkspaceMessageSenderType.ASSISTANT,
                 sender_user_id=None,
-                reply_to_message_id=human_msg.id,
+                reply_to_message_id=human_msg_id,
                 content="",
                 status=WorkspaceMessageStatus.STREAMING,
                 metadata_json={"model_name": effective_model},
             )
             run = await self.repo.create_agent_run(
                 workspace_id=workspace_id,
-                channel_id=channel.id,
-                thread_id=thread.id if thread else None,
-                trigger_message_id=human_msg.id,
+                channel_id=channel_id_val,
+                thread_id=thread_id_val,
+                trigger_message_id=human_msg_id,
                 response_message_id=assistant_placeholder.id,
                 triggered_by_user_id=user_id,
                 trigger_source=decision.source,
@@ -1748,66 +1797,38 @@ class WorkspaceService:
             self._realtime_hub.create_run_stream(
                 run_id=run.id,
                 workspace_id=workspace_id,
-                channel_id=channel.id,
-                thread_id=thread.id if thread else None,
+                channel_id=channel_id_val,
+                thread_id=thread_id_val,
                 owner_user_id=user_id,
             )
+            await self.db.commit()
 
-        await self.db.commit()
-
-        # Broadcast human message immediately to all WS room peers
-        await self._realtime_hub.broadcast_json(
-            channel.id,
-            {
-                "type": "message_created",
-                "workspaceId": str(workspace_id),
-                "channelId": str(channel.id),
-                "threadId": str(thread.id) if thread else None,
-                "payload": human_item.model_dump(mode="json", by_alias=True),
-            },
-        )
-
-        if schedule_background:
-            self._spawn_background(
-                self._get_memory_service().record_workspace_message(
-                    workspace_id=workspace_id,
-                    stream_id=stream_id,
-                    turn_index=human_msg.turn_index,
-                    message_id=human_msg.id,
-                    speaker_type="human",
-                    content=human_msg.content,
-                    sender_user_id=user_id,
-                    sender_name=sender_name,
-                    reply_to_message_id=human_msg.reply_to_message_id,
-                )
-            )
-
-            if decision.engage and run_id is not None and assistant_msg_id is not None:
+            if schedule_background and run_id is not None and assistant_msg_id is not None:
                 queue_pos = self._realtime_hub.enqueue_stream_job(
                     stream_id,
                     lambda: self._execute_ai_run(
                         workspace_id=workspace_id,
-                        channel_id=channel.id,
-                        thread_id=thread.id if thread else None,
+                        channel_id=channel_id_val,
+                        thread_id=thread_id_val,
                         stream_id=stream_id,
                         run_id=run_id,
                         assistant_message_id=assistant_msg_id,
                         triggered_by_user_id=user_id,
                         sender_name=sender_name,
                         query_text=payload.content,
-                        channel_instructions=channel.custom_instructions,
+                        channel_instructions=channel_instructions,
                         model_name=effective_model,
                         has_pending_hil=has_pending_hil_for_sender,
                         explicit_attachment_doc_ids=effective_attachment_doc_ids,
                     ),
                 )
                 await self._realtime_hub.broadcast_json(
-                    channel.id,
+                    channel_id_val,
                     {
                         "type": "ai_run_queued",
                         "workspaceId": str(workspace_id),
-                        "channelId": str(channel.id),
-                        "threadId": str(thread.id) if thread else None,
+                        "channelId": str(channel_id_val),
+                        "threadId": str(thread_id_val) if thread_id_val else None,
                         "payload": {
                             "runId": str(run_id),
                             "messageId": str(assistant_msg_id),
@@ -2960,7 +2981,115 @@ class WorkspaceService:
     # Serialized AI Run Execution (Streams SSE RunHandle + WS Mirror)
     # ------------------------------------------------------------------
 
+    async def _broadcast_ai_typing(
+        self,
+        *,
+        workspace_id: UUID,
+        channel_id: UUID,
+        thread_id: UUID | None,
+        is_typing: bool,
+    ) -> None:
+        """Broadcast Rem's typing indicator over the channel WebSocket room."""
+        try:
+            await self._realtime_hub.broadcast_json(
+                channel_id,
+                {
+                    "type": "typing",
+                    "workspaceId": str(workspace_id),
+                    "channelId": str(channel_id),
+                    "threadId": str(thread_id) if thread_id else None,
+                    "payload": {
+                        "userId": _REM_TYPING_USER_ID,
+                        "displayName": "Rem",
+                        "isTyping": is_typing,
+                    },
+                },
+            )
+        except Exception as exc:
+            logger.debug(
+                "Workspace AI typing broadcast skipped channel={} ({}: {}).",
+                channel_id,
+                type(exc).__name__,
+                exc,
+            )
+
     async def _execute_ai_run(
+        self,
+        *,
+        workspace_id: UUID,
+        channel_id: UUID,
+        thread_id: UUID | None,
+        stream_id: UUID,
+        run_id: UUID,
+        assistant_message_id: UUID,
+        triggered_by_user_id: UUID,
+        sender_name: str | None,
+        query_text: str,
+        channel_instructions: str | None,
+        model_name: str | None,
+        has_pending_hil: bool = False,
+        resume_route: PipelineRoute | None = None,
+        hil_decision: HILResumeDecision | None = None,
+        checkpoint_state: dict[str, Any] | None = None,
+        regenerated_from_message_id: UUID | None = None,
+        explicit_attachment_doc_ids: list[UUID] | None = None,
+    ) -> None:
+        # Start Rem typing indicator immediately and refresh before the client 5s TTL expires
+        await self._broadcast_ai_typing(
+            workspace_id=workspace_id,
+            channel_id=channel_id,
+            thread_id=thread_id,
+            is_typing=True,
+        )
+
+        async def _typing_heartbeat() -> None:
+            try:
+                while True:
+                    await asyncio.sleep(_REM_TYPING_HEARTBEAT_SEC)
+                    await self._broadcast_ai_typing(
+                        workspace_id=workspace_id,
+                        channel_id=channel_id,
+                        thread_id=thread_id,
+                        is_typing=True,
+                    )
+            except asyncio.CancelledError:
+                return
+
+        typing_task = asyncio.create_task(_typing_heartbeat())
+        try:
+            await self._execute_ai_run_body(
+                workspace_id=workspace_id,
+                channel_id=channel_id,
+                thread_id=thread_id,
+                stream_id=stream_id,
+                run_id=run_id,
+                assistant_message_id=assistant_message_id,
+                triggered_by_user_id=triggered_by_user_id,
+                sender_name=sender_name,
+                query_text=query_text,
+                channel_instructions=channel_instructions,
+                model_name=model_name,
+                has_pending_hil=has_pending_hil,
+                resume_route=resume_route,
+                hil_decision=hil_decision,
+                checkpoint_state=checkpoint_state,
+                regenerated_from_message_id=regenerated_from_message_id,
+                explicit_attachment_doc_ids=explicit_attachment_doc_ids,
+            )
+        finally:
+            typing_task.cancel()
+            try:
+                await typing_task
+            except asyncio.CancelledError:
+                pass
+            await self._broadcast_ai_typing(
+                workspace_id=workspace_id,
+                channel_id=channel_id,
+                thread_id=thread_id,
+                is_typing=False,
+            )
+
+    async def _execute_ai_run_body(
         self,
         *,
         workspace_id: UUID,

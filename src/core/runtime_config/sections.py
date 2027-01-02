@@ -302,7 +302,7 @@ class WorkspaceEngagementExecConfig(BaseModel):
 
     auto_engage_threshold: float = Field(default=0.55, ge=0.0, le=1.0)
     context_window_messages: int = Field(default=3, ge=0, le=10)
-    cooldown_sec: float = Field(default=15.0, ge=0.0, le=300.0)
+    cooldown_sec: float = Field(default=0.0, ge=0.0, le=300.0)
     engage_label: str = Field(
         default="asking for help, an explanation, code, or a summary",
         min_length=3,

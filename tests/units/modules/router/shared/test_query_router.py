@@ -67,7 +67,21 @@ async def test_hil_lock_bypasses_greeting_fast_path_and_routes_to_agentic(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("greeting", ["", "   ", "Hello!!!", "Good morning?"])
+@pytest.mark.parametrize(
+    "greeting",
+    [
+        "",
+        "   ",
+        "Hello!!!",
+        "Good morning?",
+        "Hello Rem.",
+        "Hi there!",
+        "good morning rem",
+        "How are you?",
+        "thanks rem!",
+        "thank you so much",
+    ],
+)
 async def test_greeting_and_empty_fast_path_skips_llm(
     monkeypatch: pytest.MonkeyPatch,
     greeting: str,
@@ -75,7 +89,14 @@ async def test_greeting_and_empty_fast_path_skips_llm(
     client = _make_mock_client(monkeypatch)
     router = QueryRouter(client=client)
 
-    decision = await router.classify(RoutingRequest(query=greeting))
+    decision = await router.classify(
+        RoutingRequest(
+            query=greeting,
+            has_pinned_documents=True,
+            focus_topic_title="Quarterly Financial Report",
+            recent_turn_hints=["Checked Q3 revenue table"],
+        )
+    )
 
     assert decision.route == PipelineRoute.SNAPSHOT
     assert decision.confidence == 1.0

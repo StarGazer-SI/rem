@@ -22,29 +22,41 @@ from modules.router.workspace_chat.engagement_gate import (
 )
 
 WORKSPACE_ROUTER_SYSTEM_INSTRUCTION = (
-    "Classify the engaged message from a multi-user Workspace team channel into the lightest capable route.\n"
+    "Classify the engaged message from a multi-user Workspace team channel into the LIGHTEST capable route. "
+    "Never over-complicate simple queries.\n"
     "Routes:\n"
-    "- snapshot: direct concise answer, rephrasing, basic math, static general knowledge needing no files/tools, "
+    "- snapshot: greetings, pleasantries, thanks, small talk, simple everyday facts or timeless general knowledge "
+    "(e.g., colors, capitals, basic science, common definitions/concepts, trivia), basic math, rephrasing, grammar, "
+    "general writing/coding help needing no workspace files or tools, "
     "OR explaining/reading a directly attached image (`has_inline_images=true`) without cross-referencing documents.\n"
-    "- single_step: direct question about workspace/channel docs (`has_pinned_documents=true` or `has_inline_documents=true`), "
-    "policies, tables, images, or earlier channel discussion details.\n"
-    "- multi_step: comparing/synthesizing multiple sources, revisions, or iterative multi-tool investigation.\n"
-    "- agentic: multi-deliverable team workflows, drafting/updating documents, or external side-effecting actions/HIL.\n"
-    "When `has_pinned_documents=true` or `has_inline_documents=true`, prefer single_step whenever the question could relate to uploaded files. "
-    "When unsure between snapshot and single_step, choose single_step."
+    "- single_step: direct question that specifically asks about workspace/channel uploaded documents, policies, runbooks, "
+    "tables, figures, or earlier channel discussion details.\n"
+    "- multi_step: ONLY when explicitly comparing/synthesizing MULTIPLE sources or revisions, or conducting iterative multi-tool investigation. "
+    "NEVER choose multi_step for greetings, casual chat, or a single simple question.\n"
+    "- agentic: ONLY for multi-deliverable team workflows, drafting/updating Canvas documents, or external side-effecting tool actions/HIL. "
+    "NEVER choose agentic for greetings, casual chat, or simple Q&A.\n"
+    "CRITICAL: Always choose `snapshot` with high confidence (>=0.9) for greetings, pleasantries, and generic/timeless general-knowledge questions "
+    "(such as asking about colors, simple facts, definitions, or casual chat) — EVEN WHEN `has_pinned_documents=true` or recent turns discussed documents. "
+    "Only use `single_step` when the query genuinely needs uploaded workspace files or earlier channel specifics."
 )
 
 WORKSPACE_ROUTER_SYSTEM_INSTRUCTION_WITH_WEB = (
-    "Classify the engaged message from a multi-user Workspace team channel into the lightest capable route.\n"
+    "Classify the engaged message from a multi-user Workspace team channel into the LIGHTEST capable route. "
+    "Never over-complicate simple queries.\n"
     "Routes:\n"
-    "- snapshot: direct concise answer, rephrasing, basic math, timeless static general knowledge needing no files/web/tools, "
+    "- snapshot: greetings, pleasantries, thanks, small talk, simple everyday facts or timeless general knowledge "
+    "(e.g., colors, capitals, basic science, common definitions/concepts, trivia), basic math, rephrasing, grammar, "
+    "general writing/coding help needing no files/web/tools, "
     "OR explaining/reading a directly attached image (`has_inline_images=true`) without cross-referencing documents.\n"
-    "- single_step: direct question about workspace/channel docs (`has_pinned_documents=true` or `has_inline_documents=true`), "
-    "policies, tables, images, earlier channel discussion details, OR factual explanations/definitions, live web updates, recent news, or a pasted URL where grounded web sources add value.\n"
-    "- multi_step: comparing/synthesizing multiple documents or web sources, revisions, or iterative multi-tool investigation.\n"
-    "- agentic: multi-deliverable team workflows, drafting/updating documents, or external side-effecting actions/HIL.\n"
-    "When `has_pinned_documents=true` or `has_inline_documents=true`, prefer single_step whenever the question could relate to uploaded files. "
-    "When unsure between snapshot and single_step, choose single_step."
+    "- single_step: direct question that specifically asks about workspace/channel uploaded documents, policies, runbooks, "
+    "tables, figures, earlier channel discussion details, a pasted URL, OR strictly time-sensitive/live web updates, recent news, or real-time prices/events.\n"
+    "- multi_step: ONLY when explicitly comparing/synthesizing MULTIPLE documents or web sources, revisions, or conducting iterative multi-tool investigation. "
+    "NEVER choose multi_step for greetings, casual chat, or a single simple question.\n"
+    "- agentic: ONLY for multi-deliverable team workflows, drafting/updating Canvas documents, or external side-effecting tool actions/HIL. "
+    "NEVER choose agentic for greetings, casual chat, or simple Q&A.\n"
+    "CRITICAL: Always choose `snapshot` with high confidence (>=0.9) for greetings, pleasantries, and generic/timeless general-knowledge questions "
+    "(such as asking about colors, simple facts, definitions, or casual chat) — EVEN WHEN `has_pinned_documents=true` or recent turns discussed documents. "
+    "Only use `single_step` when the query genuinely needs uploaded workspace files, earlier channel specifics, or live web lookup."
 )
 
 WORKSPACE_SNAPSHOT_INSTRUCTION = (
@@ -69,9 +81,11 @@ class WorkspaceQueryRouter(QueryRouter):
     """Multi-user Workspace Chat router wrapping shared ``QueryRouter``.
 
     Differences from Personal Chat ``QueryRouter``:
-    - Disables ``greetings.txt`` 0ms auto-snapshot fast-path (team greetings are for humans).
+    - Exposes Stage-0 ``WorkspaceEngagementClassifier`` (DeBERTa + deterministic overrides),
+      which already suppresses unmentioned human-to-human greetings before routing.
+    - Keeps the 0ms greeting/pleasantry fast-path enabled so direct greetings to Rem
+      (e.g. ``@rem hi``) reply immediately via Snapshot without creating a plan.
     - Uses multi-speaker aware system instructions for classification & Snapshot replies.
-    - Exposes Stage-0 ``WorkspaceEngagementClassifier`` (DeBERTa + deterministic overrides).
     """
 
     def __init__(
@@ -98,7 +112,7 @@ class WorkspaceQueryRouter(QueryRouter):
             client=client,
             memory_service=memory_service,
             checkpointer=checkpointer,
-            enable_greeting_fast_path=False,
+            enable_greeting_fast_path=True,
             router_system_instruction=_get_workspace_router_system_instruction(),
             **kwargs,
         )
