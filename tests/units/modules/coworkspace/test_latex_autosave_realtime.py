@@ -664,3 +664,50 @@ async def test_leave_disconnect_flushes_dirty_live_draft_to_postgres(
     assert flushed_texts == ["Typed right before closing tab!"]
     assert cowork_realtime_hub.active_peer_count(doc_id) == 0
     assert doc_id not in cowork_realtime_hub._live_drafts
+
+
+@pytest.mark.asyncio
+async def test_autosave_draft_locks_row_and_recovers_from_concurrent_integrity_error() -> None:
+    from sqlalchemy.exc import IntegrityError
+
+    user_id = uuid4()
+    doc_id = uuid4()
+    rev_v1_agent = _make_rev(
+        doc_id=doc_id,
+        version_number=1,
+        content_text="Initial AI draft",
+        author_type=DocAuthorType.AGENT,
+        author_user_id=None,
+    )
+    rev_v2_user = _make_rev(
+        doc_id=doc_id,
+        version_number=2,
+        content_text="User edited text",
+        author_type=DocAuthorType.USER,
+        author_user_id=user_id,
+    )
+    doc = _make_doc(owner_user_id=user_id, current_revision=rev_v1_agent)
+
+    repo = _make_repo()
+    repo.lock_document_row = AsyncMock()
+    repo.get_document_by_id = AsyncMock(return_value=doc)
+
+    # Simulate another concurrent PUT/POST /draft committing v2 right before our INSERT
+    def _collide_once(**_kwargs):
+        doc.current_revision = rev_v2_user
+        doc.current_version = 2
+        raise IntegrityError("INSERT", {}, Exception("uq_doc_revisions_doc_version"))
+
+    repo.create_revision = AsyncMock(side_effect=_collide_once)
+    svc = CoWorkspaceService(repo=repo, s3_service=None)
+
+    res = await svc.autosave_draft(
+        owner_user_id=user_id,
+        document_id=doc_id,
+        payload=AutoSaveDraftRequest(content_text="User edited text", base_version=1),
+    )
+
+    assert res.version_number == 2
+    assert res.deduplicated is True
+    assert repo.lock_document_row.await_count == 2
+    repo.db.rollback.assert_awaited_once()

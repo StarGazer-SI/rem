@@ -3,6 +3,7 @@ from collections.abc import AsyncIterator
 from datetime import datetime, timezone
 import difflib
 import hashlib
+import inspect
 import json
 from pathlib import Path
 from typing import Any
@@ -12,7 +13,7 @@ from fastapi import Depends
 from fastapi.params import Depends as DependsParam
 from loguru import logger
 from sqlalchemy import inspect as sa_inspect
-from sqlalchemy.exc import NoInspectionAvailable
+from sqlalchemy.exc import IntegrityError, NoInspectionAvailable
 
 from core.settings import settings
 from database.s3_service import S3StorageService
@@ -820,116 +821,143 @@ class CoWorkspaceService:
     ) -> AutoSaveDraftResponse:
         """Lightweight Google Docs-style auto-save coalescing same-author edits within the window.
 
+        - Acquires a row-level ``FOR UPDATE`` lock on the document before deciding whether to
+          coalesce in place or insert revision ``v(N+1)``, eliminating concurrent ``PUT /draft``,
+          ``POST /draft`` (keepalive/beacon), and WebSocket ``draft_save`` unique-constraint races.
+        - Retries once cleanly on ``IntegrityError`` if a concurrent transaction still collides.
         - Updates the latest revision IN PLACE when authored by the same user within
           `COWORK_AUTOSAVE_COALESCE_SEC` (zero version history spam).
         - Creates a new immutable revision snapshot ONLY on author switch (User <-> AI or
           User A <-> User B), idle window expiry, or `force_checkpoint=True`.
         """
-        doc = await self._require_owned_doc(
-            owner_user_id=owner_user_id,
-            document_id=document_id,
-            include_current_revision=True,
-        )
-        self._assert_not_locked(doc)
-
-        curr_rev = _safe_rel(doc, "current_revision")
-        if curr_rev is None and doc.current_version >= 1:
-            curr_rev = await self.repo.get_revision_by_version(
-                document_id=doc.id,
-                version_number=doc.current_version,
-            )
-
-        if (
-            payload.base_hash
-            and curr_rev is not None
-            and curr_rev.content_hash != payload.base_hash
-        ):
-            raise ConflictException(
-                message="Document has been updated elsewhere. Refresh before saving.",
-                error_code="DRAFT_CONFLICT",
-            )
-
-        if (
-            payload.base_version is not None
-            and curr_rev is not None
-            and curr_rev.version_number > payload.base_version
-            and curr_rev.author_type == DocAuthorType.AGENT
-        ):
-            raise ConflictException(
-                message="Document was updated by AI since your last sync. Refresh before saving.",
-                error_code="DRAFT_CONFLICT",
-            )
-
         normalized_content = normalize_latex_markdown(payload.content_text or "")
         new_hash = _sha256_text(normalized_content)
-        title_changed = bool(
-            payload.title is not None and payload.title.strip() and payload.title.strip() != doc.title
-        )
-        now = datetime.now(timezone.utc)
 
-        if curr_rev is not None and curr_rev.content_hash == new_hash and not title_changed:
-            if not from_live_flush:
-                await cowork_realtime_hub.clear_live_draft(doc.id)
-            return AutoSaveDraftResponse(
-                document_id=doc.id,
-                version_number=curr_rev.version_number,
-                content_hash=curr_rev.content_hash,
-                coalesced=True,
-                deduplicated=True,
-                saved_at=getattr(doc, "updated_at", None) or now,
-                response_details=SchemaResponseDetails(
-                    status=True,
-                    description="Draft unchanged.",
-                    count=1,
-                ),
+        for attempt in range(2):
+            lock_fn = getattr(self.repo, "lock_document_row", None)
+            if callable(lock_fn):
+                lock_res = lock_fn(document_id=document_id)
+                if inspect.isawaitable(lock_res):
+                    await lock_res
+
+            doc = await self._require_owned_doc(
+                owner_user_id=owner_user_id,
+                document_id=document_id,
+                include_current_revision=True,
+            )
+            self._assert_not_locked(doc)
+
+            curr_rev = _safe_rel(doc, "current_revision")
+            if curr_rev is None and doc.current_version >= 1:
+                curr_rev = await self.repo.get_revision_by_version(
+                    document_id=doc.id,
+                    version_number=doc.current_version,
+                )
+
+            if (
+                payload.base_hash
+                and curr_rev is not None
+                and curr_rev.content_hash != payload.base_hash
+            ):
+                raise ConflictException(
+                    message="Document has been updated elsewhere. Refresh before saving.",
+                    error_code="DRAFT_CONFLICT",
+                )
+
+            if (
+                payload.base_version is not None
+                and curr_rev is not None
+                and curr_rev.version_number > payload.base_version
+                and curr_rev.author_type == DocAuthorType.AGENT
+            ):
+                raise ConflictException(
+                    message="Document was updated by AI since your last sync. Refresh before saving.",
+                    error_code="DRAFT_CONFLICT",
+                )
+
+            title_changed = bool(
+                payload.title is not None
+                and payload.title.strip()
+                and payload.title.strip() != doc.title
+            )
+            now = datetime.now(timezone.utc)
+
+            if curr_rev is not None and curr_rev.content_hash == new_hash and not title_changed:
+                if not from_live_flush:
+                    await cowork_realtime_hub.clear_live_draft(doc.id)
+                return AutoSaveDraftResponse(
+                    document_id=doc.id,
+                    version_number=curr_rev.version_number,
+                    content_hash=curr_rev.content_hash,
+                    coalesced=True,
+                    deduplicated=True,
+                    saved_at=getattr(doc, "updated_at", None) or now,
+                    response_details=SchemaResponseDetails(
+                        status=True,
+                        description="Draft unchanged.",
+                        count=1,
+                    ),
+                )
+
+            coalesce_sec = max(0, int(getattr(settings, "COWORK_AUTOSAVE_COALESCE_SEC", 600)))
+            last_activity = getattr(doc, "updated_at", None) or getattr(curr_rev, "created_at", None)
+            if last_activity is not None and last_activity.tzinfo is None:
+                last_activity = last_activity.replace(tzinfo=timezone.utc)
+            within_window = (
+                last_activity is not None
+                and (now - last_activity).total_seconds() <= coalesce_sec
+            )
+            can_coalesce = (
+                not payload.force_checkpoint
+                and curr_rev is not None
+                and curr_rev.author_type == DocAuthorType.USER
+                and curr_rev.author_user_id == owner_user_id
+                and within_window
             )
 
-        coalesce_sec = max(0, int(getattr(settings, "COWORK_AUTOSAVE_COALESCE_SEC", 600)))
-        last_activity = getattr(doc, "updated_at", None) or getattr(curr_rev, "created_at", None)
-        if last_activity is not None and last_activity.tzinfo is None:
-            last_activity = last_activity.replace(tzinfo=timezone.utc)
-        within_window = (
-            last_activity is not None
-            and (now - last_activity).total_seconds() <= coalesce_sec
-        )
-        can_coalesce = (
-            not payload.force_checkpoint
-            and curr_rev is not None
-            and curr_rev.author_type == DocAuthorType.USER
-            and curr_rev.author_user_id == owner_user_id
-            and within_window
-        )
+            try:
+                if title_changed and payload.title:
+                    await self.repo.update_document(doc, {"title": payload.title.strip()})
 
-        try:
-            if title_changed and payload.title:
-                await self.repo.update_document(doc, {"title": payload.title.strip()})
-
-            if can_coalesce and curr_rev is not None:
-                rev = await self.repo.update_revision_in_place(
-                    document=doc,
-                    revision=curr_rev,
-                    content_text=normalized_content,
-                    content_hash=new_hash,
-                    change_summary=payload.change_summary,
+                if can_coalesce and curr_rev is not None:
+                    rev = await self.repo.update_revision_in_place(
+                        document=doc,
+                        revision=curr_rev,
+                        content_text=normalized_content,
+                        content_hash=new_hash,
+                        change_summary=payload.change_summary,
+                    )
+                    coalesced = True
+                else:
+                    next_version = (curr_rev.version_number if curr_rev is not None else 0) + 1
+                    rev = await self.repo.create_revision(
+                        document=doc,
+                        version_number=next_version,
+                        author_type=DocAuthorType.USER,
+                        author_user_id=owner_user_id,
+                        source_message_id=None,
+                        change_summary=payload.change_summary or "Auto-saved draft",
+                        content_text=normalized_content,
+                        content_hash=new_hash,
+                    )
+                    coalesced = False
+                await self.repo.db.commit()
+                break
+            except IntegrityError:
+                await self.repo.db.rollback()
+                if attempt == 0:
+                    logger.info(
+                        "Concurrent draft revision collision for doc={}; retrying once.",
+                        document_id,
+                    )
+                    continue
+                raise ConflictException(
+                    message="Document was updated concurrently. Please retry saving.",
+                    error_code="DRAFT_CONFLICT",
                 )
-                coalesced = True
-            else:
-                next_version = (curr_rev.version_number if curr_rev is not None else 0) + 1
-                rev = await self.repo.create_revision(
-                    document=doc,
-                    version_number=next_version,
-                    author_type=DocAuthorType.USER,
-                    author_user_id=owner_user_id,
-                    source_message_id=None,
-                    change_summary=payload.change_summary or "Auto-saved draft",
-                    content_text=normalized_content,
-                    content_hash=new_hash,
-                )
-                coalesced = False
-            await asyncio.shield(self.repo.db.commit())
-        except Exception:
-            await self.repo.db.rollback()
-            raise
+            except Exception:
+                await self.repo.db.rollback()
+                raise
 
         if not from_live_flush:
             await cowork_realtime_hub.clear_live_draft(doc.id)

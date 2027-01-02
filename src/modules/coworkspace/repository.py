@@ -100,6 +100,16 @@ class CoWorkspaceRepository:
         await self.db.flush()
         return rev
 
+    async def lock_document_row(self, *, document_id: UUID) -> None:
+        """Acquire a row-level ``FOR UPDATE`` lock on ``WorkspaceDocument`` to serialize concurrent writes."""
+        stmt = (
+            select(WorkspaceDocument.id)
+            .where(WorkspaceDocument.id == document_id)
+            .with_for_update()
+            .limit(1)
+        )
+        await self.db.execute(stmt)
+
     async def get_document_by_id(
         self,
         *,
