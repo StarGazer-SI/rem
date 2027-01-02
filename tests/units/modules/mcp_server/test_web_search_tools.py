@@ -524,9 +524,11 @@ def test_source_priority_enforced_across_all_non_snapshot_prompts() -> None:
         assert SOURCE_PRIORITY_RULE in prompt
 
     # QueryRouter switches cleanly based on live web availability
-    assert "web updates" in _get_router_system_instruction().lower()
+    assert "web sources" in _get_router_system_instruction().lower()
+    assert "pasted url" in _get_router_system_instruction().lower()
     web_connectivity_guard.mark_offline("offline test")
-    assert "web updates" not in _get_router_system_instruction().lower()
+    assert "web sources" not in _get_router_system_instruction().lower()
+    assert "pasted url" not in _get_router_system_instruction().lower()
 
     # Friendly SSE progress labels never leak raw tool names
     ev_start = format_client_step_event("step_started", {"step": "tool_call", "tool_name": "web_search"})
